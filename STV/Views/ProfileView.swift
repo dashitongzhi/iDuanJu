@@ -24,6 +24,8 @@ struct ProfileView: View {
                     link("观看历史", "clock.arrow.circlepath", .history, trailing: library.continueWatching.isEmpty ? nil : "\(library.continueWatching.count)")
                     link("剧星榜", "star.circle", .actorRank)
                     link("我的收藏", "heart", .favorites, trailing: "\(library.favorites.count)")
+                    link("红果账号同步", "arrow.triangle.2.circlepath", .hongguoAccount,
+                         trailing: HGAccountSync.shared.active ? "已登录" : nil)
                 }
                 .background(STVTheme.surface, in: RoundedRectangle(cornerRadius: 14))
                 .padding(.horizontal, 16)
@@ -50,7 +52,7 @@ struct ProfileView: View {
                 }
                 .background(STVTheme.surface, in: RoundedRectangle(cornerRadius: 14))
                 .padding(.horizontal, 16)
-                Text(message ?? "所有数据由本机直连上游，观看记录和收藏只保存在本机。\n\(Self.versionText)")
+                Text(message ?? "未启用红果账号同步时，观看记录和收藏保存在本机。\n\(Self.versionText)")
                     .font(.caption).foregroundStyle(STVTheme.secondary).padding(.horizontal, 16)
             }.padding(.vertical, 12)
         }

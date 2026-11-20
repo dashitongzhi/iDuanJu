@@ -545,7 +545,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 tech = nil; videoSize = .zero; audioOptions = []; subtitleOptions = []; audioSelected = nil; subtitleSelected = nil; subtitleText = nil
                 thumbnails.attach(Self.thumbnailAsset(src, stream: chosen[i]))
                 var start: Double?
-                if let p = LibraryStore.shared.progress(for: series), p.episodeIndex == i, p.seconds > 3,
+                if let p = LibraryStore.shared.progress(for: series), p.resumeIndex(in: episodes) == i, p.seconds > 3,
                    p.duration <= 0 || p.seconds < p.duration - 5 { start = p.seconds }
                 let title = detail?.title ?? series.title
                 next.onFailed = { [weak self, weak next] err in
@@ -980,6 +980,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             if rec.cover.isEmpty { rec.cover = d.cover }
             if rec.episodeCount == 0 { rec.episodeCount = max(d.totalEps, d.episodes.count) }
         }
-        LibraryStore.shared.record(rec, index: i, ep: episodes[i].ep, seconds: seconds, duration: duration)
+        let episode = episodes[i]
+        let episodeID = rec.source == .hongguo && !episode.vid.isEmpty ? episode.vid : nil
+        LibraryStore.shared.record(rec, index: i, ep: episode.ep, episodeID: episodeID, seconds: seconds, duration: duration)
     }
 }

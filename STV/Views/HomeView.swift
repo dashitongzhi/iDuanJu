@@ -706,7 +706,7 @@ struct HomeContinueRow: View {
                             NavigationLink(value: Route.series(p.series)) { card(p) }
                                 .buttonStyle(PressScale(scale: 0.98))
                                 .contextMenu { Button("删除观看记录", systemImage: "trash", role: .destructive) { LibraryStore.shared.removeProgress(p.series) } }
-                            NavigationLink(value: Route.play(p.series, p.episodeIndex)) { playButton }
+                            NavigationLink(value: Route.play(p.series, nil)) { playButton }
                                 .buttonStyle(PressScale()).padding(.trailing, 12)
                                 .accessibilityLabel("继续播放 \(p.series.title)")
                         }

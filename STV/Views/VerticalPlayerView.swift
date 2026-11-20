@@ -978,7 +978,7 @@ struct PlayerScreen: View {
             try Task.checkCancellation()
             loadError = nil
             guard !d.episodes.isEmpty else { throw ProviderError.upstream("暂无可播放分集") }
-            let start = min(max(0, startIndex ?? (shortFixture ? Int(ProcessInfo.processInfo.environment["STV_FX_START"] ?? "") : nil) ?? library.progress(for: series)?.episodeIndex ?? 0), d.episodes.count - 1)
+            let start = min(max(0, startIndex ?? (shortFixture ? Int(ProcessInfo.processInfo.environment["STV_FX_START"] ?? "") : nil) ?? library.progress(for: series)?.resumeIndex(in: d.episodes) ?? 0), d.episodes.count - 1)
             co.detail = d
             co.select(start)
             flashChrome()

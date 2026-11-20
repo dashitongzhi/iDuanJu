@@ -3,6 +3,7 @@ import SwiftUI
 /// Four independent navigation stacks hosted by the system tab bar.
 /// Pushed pages hide the tab bar; returning to a root restores it.
 struct RootTabView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var tab = Int(ProcessInfo.processInfo.environment["STV_TAB"] ?? "") ?? 0
     @State private var paths = [NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath()]
     var body: some View {
@@ -37,6 +38,10 @@ struct RootTabView: View {
         }
         // Cold start: restore a saved TDLib login (no network login, nothing is sent).
         .task { await TDLibService.shared.bootstrap() }
+        .task { HGAccountSync.shared.refreshIfDue() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { HGAccountSync.shared.refreshIfDue() }
+        }
     }
 }
 private struct Stack<V: View>: View {

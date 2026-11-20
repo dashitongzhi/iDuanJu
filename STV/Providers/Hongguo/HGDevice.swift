@@ -43,7 +43,7 @@ struct HGDevice: Codable {
         var s = String(Int.random(in: 1...9)); while s.count < n { s += String(Int.random(in: 0...9)) }; return s
     }
 
-    static func register(session: URLSession) async throws -> HGDevice {
+    static func register(session: URLSession, persist: Bool = true) async throws -> HGDevice {
         var dev = HGDevice(deviceId: randomDigits(19), iid: randomDigits(19), cdid: uuid4(),
                            openudid: Bytes.hex(Bytes.random(8)), sessionEntropy: Bytes.hex(Bytes.random(20)), registeredAt: nil)
         let query = "aid=8662&app_name=novelread&version_code=\(versionCode)&version_name=\(appVersion)" +
@@ -79,7 +79,7 @@ struct HGDevice: Codable {
         }
         dev.deviceId = did; dev.iid = iid
         dev.registeredAt = Date().timeIntervalSince1970
-        dev.save()
+        if persist { dev.save() }
         return dev
     }
 }

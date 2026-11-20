@@ -70,6 +70,7 @@ enum Route: Hashable {
     case actorRank
     case favorites
     case history
+    case hongguoAccount
     case sources
     case licenses
     case channels
@@ -110,6 +111,7 @@ extension View {
             case .actorRank: ActorRankView()
             case .favorites: LibraryListView(kind: .favorites)
             case .history: LibraryListView(kind: .history)
+            case .hongguoAccount: HGAccountSyncView()
             case .sources: SourcesView()
             case .licenses: LicensesView()
             case .channels: ChannelFeedView()

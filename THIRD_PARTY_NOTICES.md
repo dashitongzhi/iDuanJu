@@ -81,6 +81,12 @@ The Argus 551 framing and Ladon implementation in `HGPlayerSign.swift` (`playbac
 which credits fqapp / N3urda/hongguoTV. The test vectors in `STVTests/PrefetchTests.swift` match that JS signer.
 Source reference: https://github.com/zfdang/hongguo-open-player/commit/3f687c5
 
+## Hongguo account library
+The Swift account library follows the QR authorization and cloud library behavior documented by
+[aston314/hongguo-tv](https://github.com/aston314/hongguo-tv/blob/main/docs/account-sync.md)
+and the reference QR flow in [account_scan.go](https://github.com/aston314/hongguo-tv/blob/main/core/cmd/hongguotv/account_scan.go).
+Account authorization is independent of the playback session. No account or credential is distributed.
+
 ## License compatibility
 ### Current Hongguo player signer (2026-11-16)
 

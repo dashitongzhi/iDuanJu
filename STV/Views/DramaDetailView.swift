@@ -121,7 +121,7 @@ struct DramaDetailView: View {
     @ViewBuilder private var playBar: some View {
         if let d = detail, !d.episodes.isEmpty, actionsOut {
             HStack(spacing: 10) {
-                NavigationLink(value: Route.play(series, library.progress(for: series)?.episodeIndex)) {
+                NavigationLink(value: Route.play(series, nil)) {
                     PillButtonLabel(title: playTitle, icon: "play.fill", tone: .ink, expand: true)
                 }
                 .buttonStyle(PressScale(scale: 0.98))
@@ -208,7 +208,7 @@ struct DramaDetailView: View {
         stats(d).padding(.top, 18)
 
         HStack(spacing: 12) {
-            NavigationLink(value: Route.play(series, library.progress(for: series)?.episodeIndex)) {
+            NavigationLink(value: Route.play(series, nil)) {
                 PillButtonLabel(title: playTitle, icon: "play.fill", tone: .ink, height: 50, expand: true)
             }
             .buttonStyle(PressScale(scale: 0.98))
@@ -324,9 +324,10 @@ struct DramaDetailView: View {
             .padding(.top, 12)
         }
         if range.end >= range.start {
+            let resumeIndex = resume?.resumeIndex(in: d.episodes)
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 8) {
                 ForEach(range.start...range.end, id: \.self) { i in
-                    let on = resume?.episodeIndex == i
+                    let on = resumeIndex == i
                     NavigationLink(value: Route.play(series, i)) {
                         Text("\(d.episodes[i].ep)")
                             .font(.system(size: 15, weight: .semibold))
@@ -479,9 +480,9 @@ struct DramaDetailView: View {
     }
 
     private func selectResumeGroup() {
-        guard let d = detail, let r = library.progress(for: series) else { return }
+        guard let d = detail, let index = library.progress(for: series)?.resumeIndex(in: d.episodes) else { return }
         let ranges = EpisodeGroups.ranges(total: d.episodes.count)
-        if let i = ranges.firstIndex(where: { r.episodeIndex >= $0.start && r.episodeIndex <= $0.end }) {
+        if let i = ranges.firstIndex(where: { index >= $0.start && index <= $0.end }) {
             group = i
         }
     }
@@ -494,7 +495,7 @@ struct DramaDetailView: View {
             selectResumeGroup()
             if series.source == .hongguo {
                 // Warm the play URL of the episode a tap would open (resume point, else episode 1).
-                let i = library.progress(for: series)?.episodeIndex ?? 0
+                let i = library.progress(for: series)?.resumeIndex(in: d.episodes) ?? 0
                 if d.episodes.indices.contains(i) { HongguoClient.shared.prefetch(vids: [d.episodes[i].vid]) }
                 // Second pass: cast / tags / rating from the official site.
                 if let e = await Catalog.enriched(series, d), detail?.seriesId == e.seriesId { detail = e }
