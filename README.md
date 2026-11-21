@@ -10,17 +10,16 @@
 
 ## 此 Fork 的 iOS 调整
 
-- 首页、搜索、找剧和我的使用系统 Tab 栏。进入详情或播放器后隐藏，返回根页面后恢复。
+- 已同步上游 `1.6 b20`：包含 **MPVKit** 播放内核、**TVBox** 点播/直播中心、红果 1080p 取流修复与网页兜底、详情页封面降采样与横竖屏性能优化。
+- iOS 部署目标保持为 **iOS 18.0**，不额外引入旧系统悬浮栏兼容路径。
+- 首页、TVBox、找剧、搜索和我的使用系统原生 Tab 栏（5 个 Tab）。进入详情或播放器后隐藏，返回根页面后恢复。
 - 播放器保留上下滑切集，关闭剧集列表的系统轻点顶部回滚，避免误跳到第一集。
 - 新保存的红果观看记录会按分集 ID 续播，目录顺序改变时仍能找回对应分集。既有本机记录兼容读取。
 - 「我的 → 红果账号同步」支持扫码连接同一账号，读取收藏与观看记录；写回在首次成功读取后可选开启。未登录的本机记录单独保留，清空观看历史仅影响本机。
 
-## 播放内核（AetherEngine）
+## 播放内核（MPVKit）
 
-- 默认使用 **AetherEngine 7.62.0**（LGPL-3.0，附 App Store / DRM 例外条款），以 SwiftPM 静态链接、未修改。
-- 它带的 **FFmpeg（LGPL-2.1，未启用 GPL / version3 组件）** 及 libzvbi、dav1d、zimg 以**动态框架**形式放在
-  `STV.app/Frameworks/AetherLib*.framework`，没有并入主程序，可以替换 / 重新链接。各组件许可全文见
-  `STV/Resources/Licenses/` 和 App 内「开源许可」，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- 默认使用 **MPVKit**（配合 AVPlayer 兜底），以 SwiftPM 接入、未修改。各组件许可与声明见 `STV/Resources/Licenses/`、App 内「开源许可」及 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ## 免责声明
 

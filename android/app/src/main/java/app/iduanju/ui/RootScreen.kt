@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
@@ -19,7 +20,10 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import dev.chrisbanes.haze.hazeSource
 import app.iduanju.ui.category.CategoryScreen
+import app.iduanju.ui.components.GlassNavigationRail
 import app.iduanju.ui.components.GlassTabBar
+import app.iduanju.ui.components.LayoutMetrics
+import app.iduanju.ui.components.LocalLayoutMetrics
 import app.iduanju.ui.detail.DetailScreen
 import app.iduanju.ui.home.HomeScreen
 import app.iduanju.ui.player.PlayerScreen
@@ -40,12 +44,46 @@ fun RootScreen(initialRoute: String? = null) {
     var novelImmersive by remember { mutableStateOf(false) }
     val back = nav.currentBackStackEntryAsState().value
     val route = back?.destination?.route ?: "home"
-    LaunchedEffect(route) { when(route) { "home" -> tab=0; "search" -> tab=1; "category" -> tab=2; "profile" -> tab=3 } }
-    val atRoot = route in setOf("home", "search", "category", "profile")
+    LaunchedEffect(route) { when (route) { "home" -> tab = 0; "tvbox" -> tab = 1; "category" -> tab = 2; "profile" -> tab = 3 } }
+    val atRoot = route in setOf("home", "tvbox", "search", "category", "profile")
     /** Backdrop for the floating tab bar's blur (Haze): everything the NavHost draws. */
     val haze = androidx.compose.runtime.remember { dev.chrisbanes.haze.HazeState() }
+    val cfg = androidx.compose.ui.platform.LocalConfiguration.current
 
-    Box(Modifier.fillMaxSize()) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val metrics = remember(maxWidth, maxHeight, cfg.smallestScreenWidthDp) {
+            LayoutMetrics(
+                widthDp = maxWidth.value.toInt(),
+                heightDp = maxHeight.value.toInt(),
+                smallestWidthDp = cfg.smallestScreenWidthDp,
+            )
+        }
+        val showChromeNav = atRoot && !(route == "home" && novelImmersive)
+        val navItems = listOf<Pair<String, @Composable (Boolean) -> Unit>>(
+            "首页" to { on -> Icon(Icons.Filled.Home, null, Modifier.size(20.dp), tint = if (on) IdjThemeColors.text else IdjThemeColors.secondary) },
+            "TVBox" to { on -> Icon(Icons.Filled.LiveTv, null, Modifier.size(20.dp), tint = if (on) IdjThemeColors.text else IdjThemeColors.secondary) },
+            "找剧" to { on -> Icon(Icons.Filled.GridView, null, Modifier.size(20.dp), tint = if (on) IdjThemeColors.text else IdjThemeColors.secondary) },
+            "我的" to { on -> Icon(Icons.Filled.Person, null, Modifier.size(20.dp), tint = if (on) IdjThemeColors.text else IdjThemeColors.secondary) },
+        )
+        val onSelectTab: (Int) -> Unit = {
+            tab = it
+            nav.navigate(listOf("home", "tvbox", "category", "profile")[it]) {
+                popUpTo(nav.graph.startDestinationId) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+        val onSelectSearch: () -> Unit = {
+            nav.navigate("search") {
+                popUpTo(nav.graph.startDestinationId) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+        val searchIcon: @Composable (Boolean) -> Unit = { on ->
+            Icon(Icons.Filled.Search, null, Modifier.size(22.dp), tint = if (on) IdjThemeColors.accent else IdjThemeColors.text)
+        }
+
         // "home/<source>" (我的 → Telegram 频道 / 漫画) switches to the 首页 tab and shows that source page.
         val navigate: (String) -> Unit = { r ->
             if (r.startsWith("home/")) {
@@ -54,9 +92,88 @@ fun RootScreen(initialRoute: String? = null) {
                 nav.navigate("home") { popUpTo(nav.graph.startDestinationId) { saveState = true }; launchSingleTop = true; restoreState = true }
             } else nav.navigate(r)
         }
-        androidx.compose.runtime.CompositionLocalProvider(LocalNavigate provides navigate) {
-            NavHost(nav, startDestination = "home", modifier = Modifier.fillMaxSize().hazeSource(haze)) {
+        androidx.compose.runtime.CompositionLocalProvider(
+            LocalNavigate provides navigate,
+            LocalLayoutMetrics provides metrics,
+        ) {
+            Row(Modifier.fillMaxSize()) {
+                if (showChromeNav && metrics.useRail) {
+                    GlassNavigationRail(
+                        selected = tab,
+                        items = navItems,
+                        onSelect = onSelectTab,
+                        searchSelected = route == "search",
+                        onSearch = onSelectSearch,
+                        searchIcon = searchIcon,
+                        haze = haze,
+                    )
+                }
+                NavHost(nav, startDestination = "home", modifier = Modifier.weight(1f).fillMaxHeight().hazeSource(haze)) {
                 composable("home") { HomeScreen(onOpenDetail = { nav.navigate("detail/$it") }, onSearch = { nav.navigate("search") }, onPlay = { nav.navigate("player/$it/0") }, onOpenManga = { nav.navigate("manga/" + android.net.Uri.encode(it)) }, onImmersiveChanged = { novelImmersive = it }) }
+                composable("tvbox") {
+                    app.iduanju.tvbox.TVBoxHubScreen(
+                        onOpenConfig = { nav.navigate("tvbox/config") },
+                        onOpenVodPlayer = { siteKey, sid, title, cover, ep ->
+                            nav.navigate(
+                                "tvbox/vod/${android.net.Uri.encode(siteKey)}/${android.net.Uri.encode(sid)}/$ep?title=${android.net.Uri.encode(title)}&cover=${android.net.Uri.encode(cover)}",
+                            )
+                        },
+                        onOpenLivePlayer = { repoId, liveId, chIdx ->
+                            nav.navigate("tvbox/live/${android.net.Uri.encode(repoId)}/${android.net.Uri.encode(liveId)}/$chIdx")
+                        },
+                    )
+                }
+                composable("tvbox/config") {
+                    app.iduanju.tvbox.TVBoxConfigScreen(
+                        onBack = { nav.popBackStack() },
+                        onOpenLive = { repoId, liveId ->
+                            nav.navigate("tvbox/live/${android.net.Uri.encode(repoId)}/${android.net.Uri.encode(liveId)}/0")
+                        },
+                    )
+                }
+                composable(
+                    "tvbox/vod/{siteKey}/{sid}/{ep}?title={title}&cover={cover}",
+                    arguments = listOf(
+                        navArgument("siteKey") { type = NavType.StringType },
+                        navArgument("sid") { type = NavType.StringType },
+                        navArgument("ep") { type = NavType.IntType },
+                        navArgument("title") { defaultValue = "" },
+                        navArgument("cover") { defaultValue = "" },
+                    ),
+                ) { e ->
+                    val args = requireNotNull(e.arguments)
+                    app.iduanju.tvbox.TVBoxVodPlayerScreen(
+                        siteKey = args.getString("siteKey").orEmpty(),
+                        seriesId = args.getString("sid").orEmpty(),
+                        initialTitle = args.getString("title").orEmpty(),
+                        initialCover = args.getString("cover").orEmpty(),
+                        startEp = args.getInt("ep"),
+                        onBack = { nav.popBackStack() },
+                        onSwitchSiteSeries = { newSiteKey, newSid, title, cover ->
+                            nav.navigate(
+                                "tvbox/vod/${android.net.Uri.encode(newSiteKey)}/${android.net.Uri.encode(newSid)}/0?title=${android.net.Uri.encode(title)}&cover=${android.net.Uri.encode(cover)}",
+                            ) {
+                                popUpTo("tvbox/vod/{siteKey}/{sid}/{ep}?title={title}&cover={cover}") { inclusive = true }
+                            }
+                        },
+                    )
+                }
+                composable(
+                    "tvbox/live/{repoId}/{liveId}/{chIdx}",
+                    arguments = listOf(
+                        navArgument("repoId") { type = NavType.StringType },
+                        navArgument("liveId") { type = NavType.StringType },
+                        navArgument("chIdx") { type = NavType.IntType },
+                    ),
+                ) { e ->
+                    val args = requireNotNull(e.arguments)
+                    app.iduanju.tvbox.TVBoxLivePlayerScreen(
+                        repoId = args.getString("repoId").orEmpty(),
+                        liveId = args.getString("liveId").orEmpty(),
+                        startChannelIndex = args.getInt("chIdx"),
+                        onBack = { nav.popBackStack() },
+                    )
+                }
                 composable("search") { SearchScreen(onOpenDetail = { nav.navigate("detail/$it") }) }
                 composable("category") { CategoryScreen(onOpenDetail = { nav.navigate("detail/$it") }) }
                 composable("library/{kind}") { e -> app.iduanju.ui.library.LibraryListScreen(e.arguments!!.getString("kind")!!, onBack = { nav.popBackStack() }, onOpenDetail = { nav.navigate("detail/$it") }) }
@@ -104,25 +221,16 @@ fun RootScreen(initialRoute: String? = null) {
                     )
                 }
             }
-
+            }
         }
-        if (atRoot && !(route == "home" && novelImmersive)) {
+        if (showChromeNav && !metrics.useRail) {
             GlassTabBar(
                 selected = tab,
-                items = listOf(
-                    "首页" to { on -> Icon(Icons.Filled.Home, null, Modifier.size(20.dp), tint = if (on) IdjThemeColors.text else IdjThemeColors.secondary) },
-                    "搜索" to { on -> Icon(Icons.Filled.Search, null, Modifier.size(20.dp), tint = if (on) IdjThemeColors.text else IdjThemeColors.secondary) },
-                    "找剧" to { on -> Icon(Icons.Filled.GridView, null, Modifier.size(20.dp), tint = if (on) IdjThemeColors.text else IdjThemeColors.secondary) },
-                    "我的" to { on -> Icon(Icons.Filled.Person, null, Modifier.size(20.dp), tint = if (on) IdjThemeColors.text else IdjThemeColors.secondary) },
-                ),
-                onSelect = {
-                    tab = it
-                    nav.navigate(listOf("home", "search", "category", "profile")[it]) {
-                        popUpTo(nav.graph.startDestinationId) { saveState = true }
-                        launchSingleTop = true
-                        restoreState = true
-                    }
-                },
+                items = navItems,
+                onSelect = onSelectTab,
+                searchSelected = route == "search",
+                onSearch = onSelectSearch,
+                searchIcon = searchIcon,
                 haze = haze,
                 modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 4.dp),
             )

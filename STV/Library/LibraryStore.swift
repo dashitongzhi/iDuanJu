@@ -1,5 +1,5 @@
 import Foundation
-import Observation
+import Combine
 
 struct WatchProgress: Codable, Hashable, Identifiable {
     var series: HGSeries
@@ -25,11 +25,11 @@ struct WatchProgress: Codable, Hashable, Identifiable {
 }
 
 /// Guest watch history and favorites, with an isolated Hongguo account library when signed in.
-@MainActor @Observable
-final class LibraryStore {
+@MainActor
+final class LibraryStore: ObservableObject {
     static let shared = LibraryStore()
 
-    private var localProgress: [String: WatchProgress] = [:]
+    @Published private var localProgress: [String: WatchProgress] = [:]
     var progress: [String: WatchProgress] {
         let account = HGAccountSync.shared
         guard account.active else { return localProgress }
@@ -37,14 +37,14 @@ final class LibraryStore {
             .merging(account.state.progress, uniquingKeysWith: { _, cloud in cloud })
     }
     /// Every favorite incl. hidden sources; UI reads `favorites`, which hides locked/disabled sites.
-    private var localFavorites: [HGSeries] = []
+    @Published private var localFavorites: [HGSeries] = []
     var allFavorites: [HGSeries] {
         let account = HGAccountSync.shared
         guard account.active else { return localFavorites }
         return account.state.favorites + localFavorites.filter { $0.source != .hongguo }
     }
     var favorites: [HGSeries] { allFavorites.filter { SourceGate.shared.isVisible($0) } }
-    private(set) var searchHistory: [String] = []
+    @Published private(set) var searchHistory: [String] = []
 
     private let d = UserDefaults.standard
     private init() {
