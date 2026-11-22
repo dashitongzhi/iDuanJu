@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "id": "com.idj.bundled.picacg",
+  "name": "哔咔漫画 (PicACG)",
+  "version": "1.0.0",
+  "author": { "name": "i短剧" },
+  "description": "哔咔漫画（PicACG）聚合插件。支持账号登录、我的收藏、24小时/7日/30日热榜与画质选择（凭据仅存设备钥匙串）。",
+  "type": "comic",
+  "adult": true,
+  "language": ["zh"],
+  "minAppVersion": "1.5",
+  "entry": "main.js",
+  "permissions": {
+    "http": ["picaapi.picacomic.com", "api.go2778.com", "bika-api.xyz"],
+    "media": ["*.picacomic.com", "*.wikawika.xyz", "*.tipatipa.xyz", "*.diwodiwo.xyz", "*.picacg.com", "*.go2778.com", "picaapi.picacomic.com"],
+    "cloudflare": false,
+    "storage": true,
+    "login": true
+  },
+  "capabilities": ["home", "category", "search", "detail", "pages"],
+  "settings": [
+    { "key": "mirror", "name": "分流", "type": "select", "default": "自动", "options": ["自动", "picaapi.picacomic.com", "api.go2778.com", "bika-api.xyz"] },
+    { "key": "quality", "name": "画质", "type": "select", "default": "original", "options": ["original", "high", "medium", "low"] },
+    { "key": "email", "name": "账号（邮箱/用户名）", "type": "text", "default": "" },
+    { "key": "password", "name": "密码（存钥匙串）", "type": "secret", "default": "" }
+  ]
+}

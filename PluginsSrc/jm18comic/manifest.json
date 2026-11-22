@@ -2,9 +2,9 @@
   "schema": 1,
   "id": "com.idj.bundled.jm18comic",
   "name": "18comic 禁漫",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": { "name": "i短剧" },
-  "description": "18comic（禁漫天堂）中文成人漫画。自动轮换镜像（发布页 jmcomicgo.org），Cloudflare 在本插件独立的隐藏网页里验证，图片分段由 App 原生还原。",
+  "description": "18comic（禁漫天堂）中文成人漫画。支持账号登录与我的收藏、排行榜、JM 车牌号直达、自动轮换镜像（发布页 jmcomicgo.org），Cloudflare 在本插件独立的隐藏网页里验证，图片分段由 App 原生还原。",
   "type": "comic",
   "adult": true,
   "language": ["zh"],
@@ -15,11 +15,13 @@
     "media": ["*.18comic.ink", "*.18comic.vip", "*.jmcomic-zzz.one", "*.jmcomic-zzz.org", "*.comic18j-nini.com", "*.comic18j-nico.site", "*.comic18j-ada.work", "18comic.ink", "18comic.vip"],
     "cloudflare": true,
     "storage": true,
-    "login": false
+    "login": true
   },
   "capabilities": ["home", "category", "search", "detail", "pages"],
   "settings": [
     { "key": "mirror", "name": "镜像", "type": "select", "default": "自动",
-      "options": ["自动", "18comic.ink", "18comic.vip", "jmcomic-zzz.one", "jmcomic-zzz.org", "comic18j-nini.com", "comic18j-nico.site", "comic18j-ada.work"] }
+      "options": ["自动", "18comic.ink", "18comic.vip", "jmcomic-zzz.one", "jmcomic-zzz.org", "comic18j-nini.com", "comic18j-nico.site", "comic18j-ada.work"] },
+    { "key": "username", "name": "账号（可选，用于自动登录）", "type": "text", "default": "" },
+    { "key": "password", "name": "密码（存钥匙串，可选）", "type": "secret", "default": "" }
   ]
 }

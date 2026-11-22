@@ -74,8 +74,14 @@ struct PluginsView: View {
                                     Text(b.manifest.description ?? "").font(.caption).foregroundStyle(STVTheme.secondary).lineLimit(2)
                                 }
                                 Spacer()
-                                if store.plugin(b.manifest.id) != nil { Text("已安装").font(.caption).foregroundStyle(STVTheme.secondary) }
-                                else {
+                                if let installed = store.plugin(b.manifest.id) {
+                                    if PluginManifest.compare(b.manifest.version, installed.manifest.version) > 0 {
+                                        Button("更新 \(b.manifest.version)") { prepare { try PluginInstaller.prepare(bundle: b.data, origin: "内置：" + b.name) } }
+                                            .buttonStyle(.bordered).tint(STVTheme.accent).accessibilityIdentifier("plugins.bundled.\(b.name)")
+                                    } else {
+                                        Text("已安装").font(.caption).foregroundStyle(STVTheme.secondary)
+                                    }
+                                } else {
                                     Button("安装") { prepare { try PluginInstaller.prepare(bundle: b.data, origin: "内置：" + b.name) } }
                                         .buttonStyle(.bordered).tint(STVTheme.accent).accessibilityIdentifier("plugins.bundled.\(b.name)")
                                 }
@@ -440,9 +446,10 @@ struct PluginDetailView: View {
     @State private var confirmUninstall = false
     @State private var message: String?
     @State private var secretDrafts: [String: String] = [:]
-    @State private var verify: URL?
+    @State private var verify: VerifyTarget?
 
     var body: some View {
+        let _ = store.revision
         Group {
             if let p = store.plugin(id) { content(p) } else { Text("插件已卸载").foregroundStyle(STVTheme.secondary) }
         }
@@ -477,8 +484,23 @@ struct PluginDetailView: View {
                 Button("添加域名…") { newDomain = ""; askDomain = true }
             } header: { Text("可访问的域名") } footer: { Text("站点换了新镜像时，可以在这里手动授权新域名（只允许 example.com 或 *.example.com）。") }
             Section("数据") {
-                if p.manifest.allowsCF, let host = p.manifest.httpDomains.first(where: { !$0.hasPrefix("*") }), let u = URL(string: "https://\(host)/") {
-                    Button("打开验证页（Cloudflare / 登录）") { verify = u }
+                if let u = store.loginWebURL(id) {
+                    Button {
+                        verify = VerifyTarget(url: u, title: "登录 · \(u.host ?? p.manifest.name)")
+                    } label: {
+                        HStack {
+                            Text("登录账号（独立浏览器）")
+                            Spacer()
+                            if store.hasLoginSession(id) {
+                                Text("已有凭据").font(.caption).foregroundStyle(STVTheme.secondary)
+                            }
+                        }
+                    }
+                }
+                if p.manifest.allowsCF, let u = store.preferredWebURL(id) {
+                    Button(p.manifest.allowsLogin ? "打开验证页（Cloudflare）" : "打开验证页（Cloudflare / 登录）") {
+                        verify = VerifyTarget(url: u, title: "验证 · \(u.host ?? p.manifest.name)")
+                    }
                 }
                 Button("清除 cookie 与存储") { store.clearData(id); message = "已清除" }
                 NavigationLink("运行日志") { PluginLogView(id: id) }.accessibilityIdentifier("plugin.logs")
@@ -496,12 +518,19 @@ struct PluginDetailView: View {
         .confirmationDialog("卸载后会删除脚本、设置、cookie 和存储", isPresented: $confirmUninstall, titleVisibility: .visible) {
             Button("卸载", role: .destructive) { store.uninstall(id); dismiss() }
         }
-        .sheet(item: Binding(get: { verify.map(VerifyTarget.init) }, set: { verify = $0?.url })) { t in
-            PluginVerifySheet(pluginID: id, url: t.url) { verify = nil; Task { await store.importWebCookies(id) } }
+        .sheet(item: $verify) { t in
+            PluginVerifySheet(pluginID: id, url: t.url, title: t.title) {
+                verify = nil
+                message = "已从独立浏览器同步 Cookie"
+            }
         }
     }
 
-    private struct VerifyTarget: Identifiable { let url: URL; var id: String { url.absoluteString } }
+    private struct VerifyTarget: Identifiable {
+        let url: URL
+        let title: String?
+        var id: String { url.absoluteString + "|" + (title ?? "") }
+    }
 
     @ViewBuilder private func settingRow(_ p: InstalledPlugin, _ s: PluginManifest.Setting) -> some View {
         switch s.type {
@@ -510,9 +539,23 @@ struct PluginDetailView: View {
                 ForEach(s.options ?? [], id: \.self) { Text($0).tag($0) }
             }
         case "secret":
+            let saved = PluginSecrets.get(id, s.key) != nil
             HStack {
-                SecureField(s.name + (PluginSecrets.get(id, s.key) == nil ? "" : "（已保存）"), text: Binding(get: { secretDrafts[s.key] ?? "" }, set: { secretDrafts[s.key] = $0 }))
-                Button("保存") { store.setSetting(id, s.key, secretDrafts[s.key] ?? ""); secretDrafts[s.key] = nil; message = "已保存到钥匙串（插件只看到占位符）" }
+                SecureField(s.name + (saved ? "（已保存）" : ""), text: Binding(get: { secretDrafts[s.key] ?? "" }, set: { secretDrafts[s.key] = $0 }))
+                Button("保存") {
+                    let val = secretDrafts[s.key] ?? ""
+                    guard !val.isEmpty else { return }
+                    store.setSetting(id, s.key, val)
+                    secretDrafts[s.key] = nil
+                    message = "已保存到钥匙串（插件只看到占位符）"
+                }.buttonStyle(.borderless).disabled((secretDrafts[s.key] ?? "").isEmpty)
+                if saved {
+                    Button("清除", role: .destructive) {
+                        store.setSetting(id, s.key, "")
+                        secretDrafts[s.key] = nil
+                        message = "已从钥匙串清除 \(s.name)"
+                    }.buttonStyle(.borderless)
+                }
             }
         default:
             TextField(s.name, text: Binding(get: { p.settings[s.key] ?? s.default ?? "" }, set: { store.setSetting(id, s.key, $0) }))

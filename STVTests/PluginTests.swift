@@ -269,7 +269,7 @@ final class PluginTests: XCTestCase {
 
     func testBundledPluginsValidate() throws {
         let b = PluginInstaller.bundled()
-        XCTAssertEqual(Set(b.map(\.manifest.id)), ["com.idj.bundled.manga18fx", "com.idj.bundled.komikindo", "com.idj.bundled.jm18comic"])
+        XCTAssertEqual(Set(b.map(\.manifest.id)), ["com.idj.bundled.manga18fx", "com.idj.bundled.komikindo", "com.idj.bundled.jm18comic", "com.idj.bundled.picacg", "com.idj.bundled.ehentai"])
         for x in b {
             XCTAssertTrue(x.manifest.adult, "\(x.name) must sit behind the adult switch")
             let p = try PluginInstaller.prepare(bundle: x.data, origin: "test")
@@ -458,6 +458,301 @@ final class PluginTests: XCTestCase {
         XCTAssertEqual(segs, [4, 6, 4])
         XCTAssertEqual(PluginMedia.parse(pages[0])?.transform?["type"] as? String, "stripes")
         XCTAssertTrue(PluginMedia.parse(pages[0])?.url.host?.hasSuffix("18comic.ink") ?? false)
+    }
+
+    func testCookieJarPersistsSessionCookies() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("jar-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("cookies.plist")
+        let jar1 = PluginCookieJar(file: file)
+        jar1.store(["Set-Cookie": "AVS=sess123; Path=/; HttpOnly"], for: URL(string: "https://18comic.ink/login")!)
+        XCTAssertEqual(jar1.cookies(for: URL(string: "https://18comic.ink/user")!).first?.value, "sess123")
+
+        let jar2 = PluginCookieJar(file: file)
+        let loaded = jar2.cookies(for: URL(string: "https://18comic.ink/user/favorite/albums")!)
+        XCTAssertEqual(loaded.map(\.name), ["AVS"])
+        XCTAssertEqual(loaded.first?.value, "sess123")
+    }
+
+    func testSecretSettingsVisibilityAndJSONSubstitution() async throws {
+        let pid = "com.test.secret.\(UUID().uuidString)"
+        let m = Self.manifest(id: pid, extra: [
+            "settings": [
+                ["key": "username", "name": "User", "type": "text", "default": "alice"],
+                ["key": "secretKey", "name": "Secret", "type": "secret", "default": ""]
+            ]
+        ])
+        defer { PluginSecrets.removeAll(pid, keys: ["secretKey"]) }
+        PluginSecrets.set(pid, "secretKey", nil)
+        let p = try instance(manifest: m)
+        defer { p.shutdown() }
+
+        let emptyVal = try await p.evalForTest("host.settings.secretKey") as? String
+        XCTAssertEqual(emptyVal, "", "unset secret must expose empty string so scripts can check truthiness")
+
+        PluginSecrets.set(pid, "secretKey", "pw!123")
+        // host.settings is evaluated once at plugin load (PluginStore.setSetting unloads the instance on change).
+        let p2 = try instance(manifest: m)
+        defer { p2.shutdown() }
+        let handle = try await p2.evalForTest("host.settings.secretKey") as? String
+        XCTAssertEqual(handle, "@@secret:secretKey@@")
+
+        var bodies: [String] = []
+        PluginFixtures.responder = { req in
+            bodies.append(String(decoding: req.httpBody ?? Data(), as: UTF8.self))
+            return PluginFixtures.Reply(status: 200, body: Data("ok".utf8))
+        }
+        _ = try await p2.evalForTest("""
+        (async () => {
+          await host.http.request({ url: 'https://example.com/a', method: 'POST', bodyType: 'form', body: { u: host.settings.username, p: host.settings.secretKey } });
+          await host.http.request({ url: 'https://example.com/b', method: 'POST', bodyType: 'json', body: { user: host.settings.username, nested: { pass: host.settings.secretKey } } });
+          return true;
+        })()
+        """)
+        XCTAssertEqual(bodies.count, 2)
+        XCTAssertTrue(bodies[0].contains("p=pw%21123"), "form body got: \(bodies[0])")
+        XCTAssertTrue(bodies[1].contains("\"pass\":\"pw!123\""), "json body got: \(bodies[1])")
+    }
+
+    @MainActor func testJM18comicIDDirectSearchAndRankings() async throws {
+        var requestedURLs: [String] = []
+        PluginFixtures.responder = { req in
+            let u = req.url?.absoluteString ?? ""
+            requestedURLs.append(u)
+            if u.hasPrefix("https://18comic.ink/album/") {
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "text/html; charset=utf-8"], body: Self.fixture("jm/album.html"))
+            }
+            if u.hasPrefix("https://18comic.ink/albums") {
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "text/html; charset=utf-8"], body: Self.fixture("jm/albums.html"))
+            }
+            return PluginFixtures.Reply(status: 404, body: Data())
+        }
+        let src = try install("jm18comic")
+        let p = JSComicProvider(source: src)
+
+        let direct = try await p.search("JM1254979", page: 1)
+        XCTAssertEqual(direct.items.count, 1)
+        XCTAssertEqual(direct.items.first?.mangaId, "1254979")
+        XCTAssertEqual(direct.items.first?.latest, "JM1254979")
+        XCTAssertFalse(direct.hasMore)
+
+        let week = try await p.list(MangaCategory(id: "mv_w", title: "周榜"), page: 1)
+        XCTAssertGreaterThan(week.items.count, 20)
+        XCTAssertTrue(requestedURLs.contains { $0.contains("/albums?o=mv&t=w&page=1") })
+
+        let month = try await p.list(MangaCategory(id: "mv_m", title: "月榜"), page: 1)
+        XCTAssertGreaterThan(month.items.count, 20)
+        XCTAssertTrue(requestedURLs.contains { $0.contains("/albums?o=mv&t=m&page=1") })
+    }
+
+    @MainActor func testJM18comicFavoritesRequireLoginWhenUnauthenticated() async throws {
+        let src = try install("jm18comic")
+        let pid = src.pluginID!
+        PluginStore.shared.setSetting(pid, "username", "")
+        PluginStore.shared.setSetting(pid, "password", "")
+        PluginStore.shared.setSetting(pid, "mirror", "18comic.ink")
+        defer { PluginStore.shared.setSetting(pid, "mirror", "自动") }
+
+        PluginFixtures.responder = { req in
+            let u = req.url?.absoluteString ?? ""
+            if u.hasPrefix("https://18comic.ink/user/favorite/albums") {
+                let html = "<html><head><title>會員登錄 - 禁漫天堂</title></head><body><form action='/login'></form></body></html>"
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "text/html; charset=utf-8"], body: Data(html.utf8))
+            }
+            return PluginFixtures.Reply(status: 404, body: Data())
+        }
+
+        let p = JSComicProvider(source: src)
+        do {
+            _ = try await p.list(MangaCategory(id: "my:fav", title: "我的收藏"), page: 1)
+            XCTFail("expected E_LOGIN_REQUIRED")
+        } catch let pe as PluginError {
+            XCTAssertEqual(pe.code, "E_LOGIN_REQUIRED")
+            XCTAssertEqual(pe.rawMessage, "https://18comic.ink/login")
+            XCTAssertEqual(pe.verifyTarget(for: pid)?.url.absoluteString, "https://18comic.ink/login")
+        }
+    }
+
+    @MainActor func testJM18comicAutoLoginWithSecretPassword() async throws {
+        let src = try install("jm18comic")
+        let pid = src.pluginID!
+        PluginStore.shared.setSetting(pid, "mirror", "18comic.ink")
+        PluginStore.shared.setSetting(pid, "username", "alice")
+        PluginStore.shared.setSetting(pid, "password", "s3cr3t!")
+        defer {
+            PluginStore.shared.setSetting(pid, "mirror", "自动")
+            PluginStore.shared.setSetting(pid, "username", "")
+            PluginStore.shared.setSetting(pid, "password", "")
+        }
+
+        var loggedIn = false
+        var loginBody = ""
+        PluginFixtures.responder = { req in
+            let u = req.url?.absoluteString ?? ""
+            if u == "https://18comic.ink/login", req.httpMethod == "POST" {
+                loginBody = String(decoding: req.httpBody ?? Data(), as: UTF8.self)
+                loggedIn = true
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "application/json"], body: Data(#"{"status":1,"errors":"/"}"#.utf8))
+            }
+            if u.hasPrefix("https://18comic.ink/user/favorite/albums") {
+                if !loggedIn {
+                    let html = "<html><head><title>會員登錄 - 禁漫天堂</title></head><body>禁漫天堂 請先登入</body></html>"
+                    return PluginFixtures.Reply(status: 200, headers: ["content-type": "text/html; charset=utf-8"], body: Data(html.utf8))
+                }
+                let favHTML = """
+                <html><head><title>我的收藏 - 禁漫天堂</title></head><body>
+                <a href="/logout">登出</a>
+                <div class="list-col"><a href="/album/555666/test"><img data-original="https://18comic.ink/media/albums/555666.jpg" title="收藏示例本子"></a>
+                <div class="video-title">收藏示例本子</div><span class="label-category">同人</span></div>
+                </body></html>
+                """
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "text/html; charset=utf-8"], body: Data(favHTML.utf8))
+            }
+            return PluginFixtures.Reply(status: 404, body: Data())
+        }
+
+        let p = JSComicProvider(source: src)
+        let fav = try await p.list(MangaCategory(id: "my:fav", title: "我的收藏"), page: 1)
+        XCTAssertTrue(loggedIn)
+        XCTAssertTrue(loginBody.contains("username=alice"), "loginBody: \(loginBody)")
+        XCTAssertTrue(loginBody.contains("password=s3cr3t%21"), "loginBody: \(loginBody)")
+        XCTAssertTrue(loginBody.contains("submit_login=1"), "loginBody: \(loginBody)")
+        XCTAssertEqual(fav.items.map(\.mangaId), ["555666"])
+        XCTAssertEqual(fav.items.first?.title, "收藏示例本子")
+    }
+
+    @MainActor func testPicACGSignInHMACAndFavorites() async throws {
+        let src = try install("picacg")
+        let pid = src.pluginID!
+        PluginStore.shared.setSetting(pid, "mirror", "picaapi.picacomic.com")
+        PluginStore.shared.setSetting(pid, "email", "")
+        PluginStore.shared.setSetting(pid, "password", "")
+        defer {
+            PluginStore.shared.setSetting(pid, "mirror", "自动")
+            PluginStore.shared.setSetting(pid, "email", "")
+            PluginStore.shared.setSetting(pid, "password", "")
+        }
+
+        let p = JSComicProvider(source: src)
+        do {
+            _ = try await p.list(MangaCategory(id: "my:fav", title: "我的收藏"), page: 1)
+            XCTFail("expected E_LOGIN_REQUIRED")
+        } catch let pe as PluginError {
+            XCTAssertEqual(pe.code, "E_LOGIN_REQUIRED")
+            XCTAssertNil(pe.verifyTarget(for: pid), "API-only login should not open a WebView")
+        }
+
+        PluginStore.shared.setSetting(pid, "email", "bika@example.com")
+        PluginStore.shared.setSetting(pid, "password", "picaSecret!")
+        var signInReq: URLRequest?
+        var favAuthHeader: String?
+        PluginFixtures.responder = { req in
+            let u = req.url?.absoluteString ?? ""
+            if u == "https://picaapi.picacomic.com/auth/sign-in", req.httpMethod == "POST" {
+                signInReq = req
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "application/json"],
+                                            body: Data(#"{"code":200,"data":{"token":"tok123"}}"#.utf8))
+            }
+            if u.hasPrefix("https://picaapi.picacomic.com/users/favourite") {
+                favAuthHeader = req.value(forHTTPHeaderField: "authorization")
+                let json = #"{"code":200,"data":{"comics":{"page":1,"pages":1,"docs":[{"_id":"c101","title":"哔咔示例","author":"画师A","categories":["同人"],"tags":["全彩"],"finished":true,"thumb":{"fileServer":"https://storage1.picacomic.com","path":"cover.jpg"}}]}}}"#
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "application/json"], body: Data(json.utf8))
+            }
+            if u == "https://picaapi.picacomic.com/comics/c101" {
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "application/json"],
+                                            body: Data(#"{"code":200,"data":{"comic":{"_id":"c101","title":"哔咔示例","description":"简介","author":"画师A","finished":true,"categories":["同人"],"tags":["全彩"],"thumb":{"fileServer":"https://storage1.picacomic.com","path":"cover.jpg"}}}}"#.utf8))
+            }
+            if u.hasPrefix("https://picaapi.picacomic.com/comics/c101/eps") {
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "application/json"],
+                                            body: Data(#"{"code":200,"data":{"eps":{"page":1,"pages":1,"docs":[{"order":1,"title":"第1话"}]}}}"#.utf8))
+            }
+            if u.hasPrefix("https://picaapi.picacomic.com/comics/c101/order/1/pages") {
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "application/json"],
+                                            body: Data(#"{"code":200,"data":{"pages":{"page":1,"pages":1,"docs":[{"media":{"fileServer":"https://storage1.picacomic.com","path":"p1.jpg"}}]}}}"#.utf8))
+            }
+            return PluginFixtures.Reply(status: 404, body: Data())
+        }
+
+        let fav = try await p.list(MangaCategory(id: "my:fav", title: "我的收藏"), page: 1)
+        XCTAssertEqual(signInReq?.value(forHTTPHeaderField: "api-key"), "C69BAF41DA5ABD1FFEDC6D2FEA56B")
+        XCTAssertEqual(signInReq?.value(forHTTPHeaderField: "signature")?.count, 64)
+        let bodyStr = String(decoding: signInReq?.httpBody ?? Data(), as: UTF8.self)
+        XCTAssertTrue(bodyStr.contains("\"password\":\"picaSecret!\""), "sign-in body: \(bodyStr)")
+        XCTAssertEqual(favAuthHeader, "tok123")
+        XCTAssertEqual(fav.items.map(\.mangaId), ["c101"])
+        XCTAssertEqual(PluginMedia.parse(fav.items[0].cover)?.url.absoluteString, "https://storage1.picacomic.com/static/cover.jpg")
+
+        let d = try await p.detail(fav.items[0])
+        XCTAssertEqual(d.chapters.map(\.chapterId), ["c101:1"])
+        let pages = try await p.pages(d.item, d.chapters[0])
+        XCTAssertEqual(PluginMedia.parse(pages[0])?.url.absoluteString, "https://storage1.picacomic.com/static/p1.jpg")
+    }
+
+    @MainActor func testEHentaiHomeDetailAndLazyResolveImage() async throws {
+        let src = try install("ehentai")
+        let pid = src.pluginID!
+        let p = JSComicProvider(source: src)
+
+        PluginFixtures.responder = { req in
+            let u = req.url?.absoluteString ?? ""
+            if u == "https://e-hentai.org/" || u == "https://e-hentai.org" {
+                let html = """
+                <html><body><table class="itg"><tr>
+                <td class="gl2c"><div class="cn">Doujinshi</div><div class="glthumb"><img data-src="https://ehgt.org/t/1.jpg"></div></td>
+                <td class="gl3c"><a href="https://e-hentai.org/g/3123456/abcdef1234/"><div class="glink">EH 示例画廊</div></a><div class="gt" title="parody:test">test</div></td>
+                </tr></table></body></html>
+                """
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "text/html; charset=utf-8"], body: Data(html.utf8))
+            }
+            if u.hasPrefix("https://e-hentai.org/favorites.php") {
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "text/html; charset=utf-8"],
+                                            body: Data("<html><body>This page requires you to log on.</body></html>".utf8))
+            }
+            if u == "https://e-hentai.org/g/3123456/abcdef1234/" {
+                let html = """
+                <html><body>
+                <h1 id="gn">EH Sample</h1><h1 id="gj">EH 示例画廊</h1>
+                <div id="gd1"><div style="background:transparent url(https://ehgt.org/t/1.jpg) 0 0 no-repeat"></div></div>
+                <div id="gdn"><a href="#">UploaderA</a></div>
+                <div id="taglist"><a href="#">artist:sample</a></div>
+                </body></html>
+                """
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "text/html; charset=utf-8"], body: Data(html.utf8))
+            }
+            if u == "https://e-hentai.org/g/3123456/abcdef1234/?p=0" {
+                let html = #"<html><body><div id="gdt"><a href="https://e-hentai.org/s/a1b2c3d4e5/3123456-1">1</a></div></body></html>"#
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "text/html; charset=utf-8"], body: Data(html.utf8))
+            }
+            if u == "https://e-hentai.org/s/a1b2c3d4e5/3123456-1" {
+                let html = #"<html><body><div id="i3"><img id="img" src="https://node1.hath.network/h/img1.jpg"></div></body></html>"#
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "text/html; charset=utf-8"], body: Data(html.utf8))
+            }
+            if u == "https://node1.hath.network/h/img1.jpg" {
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "image/jpeg"], body: Data("FAKEJPEG".utf8))
+            }
+            return PluginFixtures.Reply(status: 404, body: Data())
+        }
+
+        let home = try await p.list(MangaCategory(id: JSComicProvider.homeID, title: ""), page: 1)
+        XCTAssertEqual(home.items.map(\.mangaId), ["3123456/abcdef1234"])
+        XCTAssertEqual(home.items.first?.title, "EH 示例画廊")
+
+        do {
+            _ = try await p.list(MangaCategory(id: "my:fav", title: "我的收藏"), page: 1)
+            XCTFail("expected E_LOGIN_REQUIRED")
+        } catch let pe as PluginError {
+            XCTAssertEqual(pe.code, "E_LOGIN_REQUIRED")
+            XCTAssertEqual(pe.verifyTarget(for: pid)?.url.absoluteString, "https://forums.e-hentai.org/index.php?act=Login&CODE=00")
+        }
+
+        let d = try await p.detail(home.items[0])
+        XCTAssertEqual(d.item.author, "UploaderA")
+        let pages = try await p.pages(d.item, d.chapters[0])
+        XCTAssertEqual(pages.count, 1)
+        XCTAssertEqual(PluginMedia.parse(pages[0])?.transform?["type"] as? String, "resolve")
+        let imgData = try await PluginMedia.load(pages[0])
+        XCTAssertEqual(String(decoding: imgData, as: UTF8.self), "FAKEJPEG")
     }
 
     // MARK: JM stripes (native)

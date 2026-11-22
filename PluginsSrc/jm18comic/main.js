@@ -19,6 +19,71 @@ function looksOK(res) {
 }
 function isSite(body) { return /禁漫|18comic|jmcomic/i.test(String(body || '')); 
 }
+function hasCredentials() {
+  return Boolean(String(host.settings.username || '').trim() && String(host.settings.password || ''));
+}
+function isLoginPage(res) {
+  const url = String((res && res.url) || '');
+  const body = String((res && res.body) || '');
+  if (/^https?:\/\/[^/]+\/login(?:[?#]|$)/i.test(url)) return true;
+  if ((res && (res.status === 401 || res.status === 403)) && isSite(body)) return true;
+  if (/<title>[^<]*(?:會員登錄|会员登录|會員登入|会员登入|Login)[^<]*<\/title>/i.test(body)) return true;
+  return false;
+}
+function needsFavAuth(res) {
+  const body = String((res && res.body) || '');
+  if (/href="\/logout"/i.test(body)) return false;
+  if (/暫無收藏|暂无收藏|目前沒有收藏|沒有收藏/i.test(body)) return false;
+  const doc = host.html.parse(body, res.url);
+  if (doc.select('div.list-col').length || doc.select('a[href^="/album/"] img').length) return false;
+  return true;
+}
+
+async function tryAutoLogin(base) {
+  if (!hasCredentials()) return false;
+  const username = String(host.settings.username || '').trim();
+  const password = String(host.settings.password || '');
+  try {
+    const res = await host.http.request({
+      url: base + '/login',
+      method: 'POST',
+      bodyType: 'form',
+      body: {
+        username,
+        password,
+        submit_login: '1',
+        login_remember: 'on',
+        id_remember: '1'
+      },
+      headers: {
+        Referer: base + '/login',
+        'X-Requested-With': 'XMLHttpRequest'
+      },
+      timeout: 15000
+    });
+    const text = String(res.body || '').trim();
+    if (text.startsWith('{')) {
+      try {
+        const data = JSON.parse(text);
+        if (Number(data.status) === 1) {
+          host.log('自动登录成功');
+          return true;
+        }
+        host.log('自动登录失败：' + (data.errors || data.msg || ('status=' + data.status)));
+        return false;
+      } catch (_) {}
+    }
+    if (res.status >= 200 && res.status < 400 && !isLoginPage(res)) {
+      host.log('自动登录完成');
+      return true;
+    }
+    host.log('自动登录未成功（HTTP ' + res.status + '）');
+    return false;
+  } catch (e) {
+    host.log('自动登录异常：' + e.message);
+    return false;
+  }
+}
 
 async function discover() {
   try {
@@ -36,21 +101,29 @@ async function discover() {
 }
 
 /** GET path on a working mirror; returns { res, base }. */
-async function fetchPage(path) {
+async function fetchPage(path, opts = {}) {
   let lastErr = null;
   const tried = {};
+  const requireAuth = Boolean(opts && opts.requireAuth);
+  const checkAuth = (res) => isLoginPage(res) || (requireAuth && needsFavAuth(res));
   const attempt = async (list) => {
     for (const d of list) {
       if (tried[d]) continue;
       tried[d] = 1;
       const base = 'https://' + d;
       try {
-        const res = await host.http.request({ url: base + path, headers: { Referer: base + '/' }, timeout: 15000 });
+        let res = await host.http.request({ url: base + path, headers: { Referer: base + '/' }, timeout: 15000 });
         if (res.status === 404 && isSite(res.body)) throw host.error('E_NOT_FOUND', '页面不存在：' + path);
+        if (checkAuth(res)) {
+          if (await tryAutoLogin(base)) {
+            res = await host.http.request({ url: base + path, headers: { Referer: base + '/' }, timeout: 15000 });
+          }
+          if (checkAuth(res)) throw host.error('E_LOGIN_REQUIRED', base + '/login');
+        }
         if (looksOK(res)) { if (!setting()) host.storage.set('mirror', d); return { res, base }; }
         lastErr = host.error('E_HTTP', d + ' 返回 HTTP ' + res.status);
       } catch (e) {
-        if (e.code === 'E_NOT_FOUND') throw e;
+        if (e.code === 'E_NOT_FOUND' || e.code === 'E_LOGIN_REQUIRED') throw e;
         lastErr = e;
         host.log(d + ' 不可用：' + (e.code || '') + ' ' + e.message);
       }
@@ -61,7 +134,7 @@ async function fetchPage(path) {
   if (r) return r;
   throw lastErr || host.error('E_HTTP', '所有镜像都不可用');
 }
-async function getDoc(path) { const { res, base } = await fetchPage(path); return { doc: host.html.parse(res.body, res.url), body: res.body, base }; }
+async function getDoc(path, opts) { const { res, base } = await fetchPage(path, opts); return { doc: host.html.parse(res.body, res.url), res, body: res.body, base }; }
 
 function abs(base, u) {
   if (!u) return '';
@@ -93,14 +166,35 @@ function parseCards(doc, base) {
   }
   return items.filter(i => i.title);
 }
+function parseFavoriteFallback(doc, base) {
+  const items = [], seen = {};
+  for (const a of doc.select('a[href^="/album/"]')) {
+    const m = a.attr('href').match(/^\/album\/(\d+)/);
+    if (!m || seen[m[1]]) continue;
+    const img = a.selectFirst('img');
+    if (!img) continue;
+    seen[m[1]] = 1;
+    const title = clean(img.attr('title') || img.attr('alt') || a.attr('title') || a.text());
+    if (!title) continue;
+    items.push({
+      id: m[1],
+      title,
+      cover: abs(base, img.attr('data-original') || img.attr('src')),
+      remarks: '',
+      tags: []
+    });
+  }
+  return items;
+}
 function hasNext(doc, page) {
   return doc.select('a.prevnext').some(a => a.attr('href').includes('page=' + (page + 1)));
 }
 
 const CATEGORIES = [
-  ['mr', '最新'], ['mv', '最多观看'], ['tf', '最多爱心'],
+  ['mr', '最新'], ['mv', '最多观看'], ['mv_w', '周榜'], ['mv_m', '月榜'], ['tf', '最多爱心'],
+  ['my:fav', '我的收藏'],
   ['c:doujin', '同人'], ['c:single', '单本'], ['c:short', '短篇'], ['c:hanman', '韩漫'], ['c:meiman', '美漫'], ['c:another', '其他']
-].map(([id, name]) => ({ id, name, isRank: id === 'mv' || id === 'tf' }));
+].map(([id, name]) => ({ id, name, isRank: id === 'mv' || id === 'mv_w' || id === 'mv_m' || id === 'tf' }));
 
 /** 公开 JM 算法（JMComic-Crawler-Python, MIT）：分段数 */
 function segments(scrambleId, aid, filename) {
@@ -111,6 +205,38 @@ function segments(scrambleId, aid, filename) {
   return (h.charCodeAt(h.length - 1) % x) * 2 + 2;
 }
 
+async function fetchDetail(id) {
+  if (!/^\d+$/.test(String(id))) throw host.error('E_NOT_FOUND', '无效的本子 id');
+  const { doc, res, base } = await getDoc('/album/' + id + '/');
+  if (/\/error\//i.test(String(res.url || ''))) throw host.error('E_NOT_FOUND', '本子不存在：JM' + id);
+  const h1 = doc.selectFirst('h1#book-name') || doc.selectFirst('h1');
+  const img = doc.selectFirst('#album_photo_cover img');
+  const epLinks = doc.select('.episode a[data-album]');
+  if (!h1 && !img && !epLinks.length) throw host.error('E_NOT_FOUND', '本子不存在：JM' + id);
+  let desc = '';
+  for (const h of doc.select('h2.p-t-5')) { const t = clean(h.text()); if (t.startsWith('敘述') || t.startsWith('叙述')) { desc = t.replace(/^敘述：|^叙述：/, ''); break; } }
+  const chapters = [], seen = {};
+  for (const a of epLinks) {
+    const pid = a.attr('data-album');
+    if (!/^\d+$/.test(pid) || seen[pid]) continue;
+    seen[pid] = 1;
+    const h3 = a.selectFirst('h3');
+    chapters.push({ id: pid, name: clean(h3 ? h3.text() : a.text()).replace(/\s.*$/, '') || ('第' + (chapters.length + 1) + '話'), idx: Number(a.attr('data-index') || chapters.length) });
+  }
+  chapters.sort((x, y) => x.idx - y.idx);
+  const tags = [...new Set(doc.select('span[data-type="tags"] a').map(a => clean(a.text())).filter(Boolean))];
+  const authors = [...new Set(doc.select('span[data-type="author"] a').map(a => clean(a.text())).filter(Boolean))];
+  return {
+    title: h1 ? clean(h1.text()) : id,
+    cover: img ? abs(base, img.attr('data-original') || img.attr('src')) : '',
+    desc,
+    author: authors.join(' / '),
+    tags,
+    status: '',
+    chapters: chapters.length ? chapters.map(c => ({ id: c.id, name: c.name })) : [{ id: String(id), name: '第1話' }]
+  };
+}
+
 export default {
   async home() {
     const { doc, base } = await getDoc('/albums?o=mr&page=1');
@@ -118,45 +244,51 @@ export default {
   },
 
   async category({ id, page = 1 }) {
-    const path = id.startsWith('c:') ? '/albums/' + id.slice(2) + '?o=mr&page=' + page : '/albums?o=' + encodeURIComponent(id) + '&page=' + page;
+    if (id === 'my:fav') {
+      const { doc, base } = await getDoc('/user/favorite/albums?page=' + page, { requireAuth: true });
+      let items = parseCards(doc, base);
+      if (!items.length) items = parseFavoriteFallback(doc, base);
+      return { items, hasMore: items.length > 0 && hasNext(doc, page) };
+    }
+    let path;
+    if (id.startsWith('c:')) path = '/albums/' + id.slice(2) + '?o=mr&page=' + page;
+    else if (id === 'mv_w') path = '/albums?o=mv&t=w&page=' + page;
+    else if (id === 'mv_m') path = '/albums?o=mv&t=m&page=' + page;
+    else path = '/albums?o=' + encodeURIComponent(id) + '&page=' + page;
     const { doc, base } = await getDoc(path);
     const items = parseCards(doc, base);
     return { items, hasMore: items.length > 0 && hasNext(doc, page) };
   },
 
   async search({ keyword, page = 1 }) {
-    const { doc, base } = await getDoc('/search/photos?search_query=' + encodeURIComponent(keyword) + '&page=' + page);
+    const kw = String(keyword || '').trim();
+    const jm = page === 1 && kw.match(/^(?:jm)?\s*(\d{4,8})$/i);
+    if (jm) {
+      const aid = jm[1];
+      try {
+        const d = await fetchDetail(aid);
+        return {
+          items: [{
+            id: aid,
+            title: d.title || ('JM' + aid),
+            cover: d.cover || '',
+            author: d.author || '',
+            tags: d.tags || [],
+            remarks: 'JM' + aid
+          }],
+          hasMore: false
+        };
+      } catch (e) {
+        if (e.code !== 'E_NOT_FOUND') throw e;
+      }
+    }
+    const { doc, base } = await getDoc('/search/photos?search_query=' + encodeURIComponent(kw) + '&page=' + page);
     const items = parseCards(doc, base);
     return { items, hasMore: items.length > 0 && hasNext(doc, page) };
   },
 
   async detail({ id }) {
-    if (!/^\d+$/.test(String(id))) throw host.error('E_NOT_FOUND', '无效的本子 id');
-    const { doc, base } = await getDoc('/album/' + id + '/');
-    const h1 = doc.selectFirst('h1#book-name') || doc.selectFirst('h1');
-    const img = doc.selectFirst('#album_photo_cover img');
-    let desc = '';
-    for (const h of doc.select('h2.p-t-5')) { const t = clean(h.text()); if (t.startsWith('敘述') || t.startsWith('叙述')) { desc = t.replace(/^敘述：|^叙述：/, ''); break; } }
-    const chapters = [], seen = {};
-    for (const a of doc.select('.episode a[data-album]')) {
-      const pid = a.attr('data-album');
-      if (!/^\d+$/.test(pid) || seen[pid]) continue;
-      seen[pid] = 1;
-      const h3 = a.selectFirst('h3');
-      chapters.push({ id: pid, name: clean(h3 ? h3.text() : a.text()).replace(/\s.*$/, '') || ('第' + (chapters.length + 1) + '話'), idx: Number(a.attr('data-index') || chapters.length) });
-    }
-    chapters.sort((x, y) => x.idx - y.idx);
-    const tags = [...new Set(doc.select('span[data-type="tags"] a').map(a => clean(a.text())).filter(Boolean))];
-    const authors = [...new Set(doc.select('span[data-type="author"] a').map(a => clean(a.text())).filter(Boolean))];
-    return {
-      title: h1 ? clean(h1.text()) : id,
-      cover: img ? abs(base, img.attr('data-original') || img.attr('src')) : '',
-      desc,
-      author: authors.join(' / '),
-      tags,
-      status: '',
-      chapters: chapters.length ? chapters.map(c => ({ id: c.id, name: c.name })) : [{ id: String(id), name: '第1話' }]
-    };
+    return fetchDetail(id);
   },
 
   async pages({ chapterId }) {
@@ -169,7 +301,12 @@ export default {
     const seen = {};
     const urls = doc.select('img[data-original*="/media/photos/"]').map(i => abs(base, i.attr('data-original')))
       .filter(u => /^https:\/\//.test(u) && !seen[u] && (seen[u] = 1));
-    if (!urls.length) throw host.error('E_PARSE', '章节里没有找到图片（可能需要登录或镜像异常）');
+    if (!urls.length) {
+      if (/登入後觀看|登录后观看|請登入|请登录|會員專屬|会员专属/.test(body)) {
+        throw host.error('E_LOGIN_REQUIRED', base + '/login');
+      }
+      throw host.error('E_PARSE', '章节里没有找到图片（可能需要登录或镜像异常）');
+    }
     return {
       headers: { Referer: base + '/' },
       images: urls.map(url => {

@@ -39,6 +39,9 @@
      - `STV/Views/VerticalPlayerView.swift`
 3. **播放器防误触顶部回滚**
    - 保留 `STV/Views/VerticalPlayerView.swift` 中的 `EpisodeFeedScrollConfiguration`（挂载在 `LazyVStack(...).scrollTargetLayout()` 上，禁用剧集纵向 `UIScrollView.scrollsToTop`），以及 `STVUITests/PlayerUITests.swift` 中的 `testTopEdgeTapsKeepCurrentEpisode()`。
+4. **内置漫画插件与插件登录/验证引导**
+   - 保留新增内置漫画插件 `ehentai`、`picacg` 及增强版 `jm18comic`（`PluginsSrc/ehentai/*`、`PluginsSrc/picacg/*`、`PluginsSrc/jm18comic/*`、`STV/Resources/Plugins/{ehentai,picacg,jm18comic}.idjplugin`）。
+   - 保留宿主插件框架扩展（`STV/Plugins/PluginCF.swift`、`PluginManifest.swift`、`PluginNet.swift`、`PluginProviders.swift`、`PluginRuntime.swift`、`PluginStore.swift`、`STV/Views/PluginViews.swift`、`STV/Manga/MangaViews.swift`、`STVTests/PluginTests.swift`）：独立浏览器登录页与会话 Cookie 持久化、允许 `authorization` 请求头、密钥清除、内置插件同 ID 升级提示及漫画页登录/验证引导操作条。
 
 ---
 

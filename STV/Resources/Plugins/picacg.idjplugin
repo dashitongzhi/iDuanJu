@@ -1,0 +1,91 @@
+{
+ "manifest": {
+  "schema": 1,
+  "id": "com.idj.bundled.picacg",
+  "name": "哔咔漫画 (PicACG)",
+  "version": "1.0.0",
+  "author": {
+   "name": "i短剧"
+  },
+  "description": "哔咔漫画（PicACG）聚合插件。支持账号登录、我的收藏、24小时/7日/30日热榜与画质选择（凭据仅存设备钥匙串）。",
+  "type": "comic",
+  "adult": true,
+  "language": [
+   "zh"
+  ],
+  "minAppVersion": "1.5",
+  "entry": "main.js",
+  "permissions": {
+   "http": [
+    "picaapi.picacomic.com",
+    "api.go2778.com",
+    "bika-api.xyz"
+   ],
+   "media": [
+    "*.picacomic.com",
+    "*.wikawika.xyz",
+    "*.tipatipa.xyz",
+    "*.diwodiwo.xyz",
+    "*.picacg.com",
+    "*.go2778.com",
+    "picaapi.picacomic.com"
+   ],
+   "cloudflare": false,
+   "storage": true,
+   "login": true
+  },
+  "capabilities": [
+   "home",
+   "category",
+   "search",
+   "detail",
+   "pages"
+  ],
+  "settings": [
+   {
+    "key": "mirror",
+    "name": "分流",
+    "type": "select",
+    "default": "自动",
+    "options": [
+     "自动",
+     "picaapi.picacomic.com",
+     "api.go2778.com",
+     "bika-api.xyz"
+    ]
+   },
+   {
+    "key": "quality",
+    "name": "画质",
+    "type": "select",
+    "default": "original",
+    "options": [
+     "original",
+     "high",
+     "medium",
+     "low"
+    ]
+   },
+   {
+    "key": "email",
+    "name": "账号（邮箱/用户名）",
+    "type": "text",
+    "default": ""
+   },
+   {
+    "key": "password",
+    "name": "密码（存钥匙串）",
+    "type": "secret",
+    "default": ""
+   }
+  ],
+  "integrity": {
+   "files": {
+    "main.js": "sha256-BBcONgSdlmWSBNRalLZDwPlabiZdGceSHh5K+W6oyHk="
+   }
+  }
+ },
+ "files": {
+  "main.js": "// 哔咔漫画（PicACG）· i短剧 idj1 漫画插件\nconst MIRRORS = ['picaapi.picacomic.com', 'api.go2778.com', 'bika-api.xyz'];\nconst API_KEY = 'C69BAF41DA5ABD1FFEDC6D2FEA56B';\nconst HMAC_SECRET = '~d}$Q7$eIni=V)9\\\\RK/P.RM4;9[7|@/CA}b~OW!3?EV`:<>M7pddUBL5n|0/*Cn';\n\nfunction selectedMirror() {\n  const m = String(host.settings.mirror || '').trim();\n  return m && m !== '自动' ? m : '';\n}\n\nfunction candidates() {\n  const fixed = selectedMirror();\n  if (fixed) return [fixed];\n  const last = host.storage.get('mirror');\n  return (last ? [last] : []).concat(MIRRORS.filter(d => d !== last));\n}\n\nfunction quality() {\n  return String(host.settings.quality || 'original').trim() || 'original';\n}\n\nfunction signHeaders(path, method, token) {\n  const ts = String(Math.floor(Date.now() / 1000));\n  const nonce = host.crypto.randomHex(16);\n  const cleanPath = String(path).replace(/^\\//, '');\n  const raw = (cleanPath + ts + nonce + method.toUpperCase() + API_KEY).toLowerCase();\n  const signature = host.crypto.hmac('sha256', HMAC_SECRET, raw, { out: 'hex' });\n  const h = {\n    'api-key': API_KEY,\n    accept: 'application/vnd.picacomic.com.v1+json',\n    'app-channel': '2',\n    'app-version': '2.2.1.2.3.3',\n    'app-uuid': 'defaultUuid',\n    'app-platform': 'android',\n    'app-build-version': '44',\n    'image-quality': quality(),\n    nonce,\n    time: ts,\n    signature,\n    'User-Agent': 'okhttp/3.8.1'\n  };\n  if (token) h.authorization = token;\n  return h;\n}\n\nfunction credentials() {\n  const email = String(host.settings.email || '').trim();\n  const password = String(host.settings.password || '');\n  return { email, password, ok: Boolean(email && password) };\n}\n\nasync function rawRequest(base, path, method, body, token) {\n  const cleanPath = String(path).replace(/^\\//, '');\n  const opt = {\n    url: base + '/' + cleanPath,\n    method,\n    headers: signHeaders(cleanPath, method, token),\n    responseType: 'text',\n    timeout: 15000\n  };\n  if (body !== undefined) {\n    opt.bodyType = 'json';\n    opt.body = body;\n  }\n  const res = await host.http.request(opt);\n  let json = null;\n  try { json = JSON.parse(res.body); } catch (_) {}\n  return { res, json };\n}\n\nasync function signIn() {\n  const { email, password, ok } = credentials();\n  if (!ok) throw host.error('E_LOGIN_REQUIRED', '请在「账号设置」填写哔咔账号（邮箱）和密码');\n  let lastErr = null;\n  for (const d of candidates()) {\n    const base = 'https://' + d;\n    try {\n      const { res, json } = await rawRequest(base, 'auth/sign-in', 'POST', { email, password }, '');\n      if (json && Number(json.code) === 200 && json.data && json.data.token) {\n        host.storage.set('token', json.data.token);\n        host.storage.set('tokenEmail', email);\n        if (!selectedMirror()) host.storage.set('mirror', d);\n        host.log('哔咔登录成功');\n        return json.data.token;\n      }\n      if (res.status === 400 || res.status === 401 || (json && [400, 401, 1004].includes(Number(json.code)))) {\n        throw host.error('E_LOGIN_REQUIRED', '哔咔账号或密码错误：' + ((json && json.message) || res.status));\n      }\n      lastErr = host.error('E_HTTP', d + ' 登录返回 HTTP ' + res.status);\n    } catch (e) {\n      if (e.code === 'E_LOGIN_REQUIRED') throw e;\n      lastErr = e;\n    }\n  }\n  throw lastErr || host.error('E_NETWORK', '哔咔分流均不可用');\n}\n\nasync function getToken() {\n  const { email, ok } = credentials();\n  const saved = host.storage.get('token');\n  const savedEmail = host.storage.get('tokenEmail');\n  if (saved && (!ok || savedEmail === email)) return saved;\n  return signIn();\n}\n\nasync function api(path, opts = {}) {\n  const method = (opts.method || 'GET').toUpperCase();\n  let token = await getToken();\n  let lastErr = null;\n  for (const d of candidates()) {\n    const base = 'https://' + d;\n    try {\n      let { res, json } = await rawRequest(base, path, method, opts.body, token);\n      if (res.status === 401 || (json && Number(json.code) === 401)) {\n        host.storage.remove('token');\n        token = await signIn();\n        ({ res, json } = await rawRequest(base, path, method, opts.body, token));\n      }\n      if (res.status === 401 || (json && Number(json.code) === 401)) {\n        throw host.error('E_LOGIN_REQUIRED', '登录已失效，请检查哔咔账号密码');\n      }\n      if (res.status === 404 || (json && Number(json.code) === 404)) {\n        throw host.error('E_NOT_FOUND', '内容不存在');\n      }\n      if (json && Number(json.code) === 200) {\n        if (!selectedMirror()) host.storage.set('mirror', d);\n        return json.data || {};\n      }\n      lastErr = host.error('E_HTTP', (json && json.message) || (d + ' HTTP ' + res.status));\n    } catch (e) {\n      if (e.code === 'E_LOGIN_REQUIRED' || e.code === 'E_NOT_FOUND') throw e;\n      lastErr = e;\n      host.log(d + ' 请求失败：' + e.message);\n    }\n  }\n  throw lastErr || host.error('E_HTTP', '所有哔咔分流都不可用');\n}\n\nfunction imgURL(thumb) {\n  if (!thumb || !thumb.path) return '';\n  const server = String(thumb.fileServer || '').replace(/^http:\\/\\//, 'https://').replace(/\\/+$/, '');\n  const p = String(thumb.path).replace(/^\\/+/, '');\n  if (!server) return '';\n  if (/^https?:\\/\\//i.test(p)) return p.replace(/^http:\\/\\//, 'https://');\n  if (server.endsWith('/static') || p.startsWith('static/')) return server + '/' + p;\n  return server + '/static/' + p;\n}\n\nfunction mapComic(c) {\n  if (!c || !c._id) return null;\n  const tags = Array.isArray(c.tags) ? c.tags : [];\n  const cats = Array.isArray(c.categories) ? c.categories : [];\n  return {\n    id: String(c._id),\n    title: String(c.title || ''),\n    cover: imgURL(c.thumb),\n    author: String(c.author || ''),\n    tags: [...new Set(cats.concat(tags))].slice(0, 20),\n    remarks: c.finished ? '已完结' : (c.pagesCount ? c.pagesCount + 'P' : '')\n  };\n}\n\nfunction mapPage(data) {\n  const docs = (data && data.comics && Array.isArray(data.comics.docs)) ? data.comics.docs : (Array.isArray(data && data.comics) ? data.comics : []);\n  const page = Number((data && data.comics && data.comics.page) || 1);\n  const pages = Number((data && data.comics && data.comics.pages) || 1);\n  return {\n    items: docs.map(mapComic).filter(i => i && i.title),\n    hasMore: page < pages\n  };\n}\n\nconst CATEGORIES = [\n  ['rank:H24', '24h热榜', true],\n  ['rank:D7', '7日榜', true],\n  ['rank:D30', '30日榜', true],\n  ['my:fav', '我的收藏', false],\n  ['cat:大家都在看', '大家都在看', false],\n  ['cat:那年今天', '那年今天', false],\n  ['cat:CG雜圖', 'CG杂图', false],\n  ['cat:單行本', '单行本', false],\n  ['cat:短篇', '短篇', false],\n  ['cat:全彩', '全彩', false],\n  ['cat:長篇', '长篇', false],\n  ['cat:同人', '同人', false],\n  ['cat:純愛', '纯爱', false],\n  ['cat:韓漫', '韩漫', false]\n].map(([id, name, isRank]) => ({ id, name, isRank }));\n\nexport default {\n  async home() {\n    const data = await api('comics/leaderboard?tt=H24&ct=VC');\n    const items = (Array.isArray(data.comics) ? data.comics : []).map(mapComic).filter(i => i && i.title);\n    return { categories: CATEGORIES, items, hasMore: false };\n  },\n\n  async category({ id, page = 1 }) {\n    if (id.startsWith('rank:')) {\n      if (page > 1) return { items: [], hasMore: false };\n      const tt = id.slice(5);\n      const data = await api('comics/leaderboard?tt=' + encodeURIComponent(tt) + '&ct=VC');\n      const items = (Array.isArray(data.comics) ? data.comics : []).map(mapComic).filter(i => i && i.title);\n      return { items, hasMore: false };\n    }\n    if (id === 'my:fav') {\n      const data = await api('users/favourite?s=dd&page=' + page);\n      return mapPage(data);\n    }\n    const c = id.startsWith('cat:') ? id.slice(4) : id;\n    const data = await api('comics?page=' + page + '&c=' + encodeURIComponent(c) + '&s=dd');\n    return mapPage(data);\n  },\n\n  async search({ keyword, page = 1 }) {\n    const data = await api('comics/advanced-search?page=' + page, {\n      method: 'POST',\n      body: { keyword: String(keyword || '').trim(), sort: 'dd' }\n    });\n    return mapPage(data);\n  },\n\n  async detail({ id }) {\n    const cid = encodeURIComponent(String(id));\n    const data = await api('comics/' + cid);\n    const c = data.comic || {};\n    const eps = [];\n    let p = 1, totalPages = 1;\n    while (p <= totalPages && p <= 10) {\n      const ed = await api('comics/' + cid + '/eps?page=' + p);\n      const block = ed.eps || {};\n      totalPages = Number(block.pages || 1);\n      for (const ep of (block.docs || [])) {\n        eps.push({ id: id + ':' + ep.order, name: String(ep.title || ('第' + ep.order + '话')), order: Number(ep.order || 0) });\n      }\n      p += 1;\n    }\n    eps.sort((a, b) => a.order - b.order);\n    return {\n      title: String(c.title || id),\n      cover: imgURL(c.thumb),\n      desc: String(c.description || ''),\n      author: String(c.author || ''),\n      tags: [...new Set((c.categories || []).concat(c.tags || []))],\n      status: c.finished ? 'completed' : 'ongoing',\n      chapters: eps.length ? eps.map(e => ({ id: e.id, name: e.name })) : [{ id: id + ':1', name: '第1话' }]\n    };\n  },\n\n  async pages({ chapterId }) {\n    const parts = String(chapterId).split(':');\n    const cid = parts[0], order = parts[1] || '1';\n    if (!cid) throw host.error('E_NOT_FOUND', '无效的章节 id');\n    const urls = [];\n    let p = 1, totalPages = 1;\n    while (p <= totalPages && p <= 30) {\n      const data = await api('comics/' + encodeURIComponent(cid) + '/order/' + encodeURIComponent(order) + '/pages?page=' + p);\n      const block = data.pages || {};\n      totalPages = Number(block.pages || 1);\n      for (const doc of (block.docs || [])) {\n        const u = imgURL(doc.media);\n        if (u) urls.push(u);\n      }\n      p += 1;\n    }\n    if (!urls.length) throw host.error('E_PARSE', '章节里没有找到图片');\n    return { images: urls.map(url => ({ url })) };\n  }\n};\n"
+ }
+}

@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "id": "com.idj.bundled.ehentai",
+  "name": "E-Hentai / ExHentai",
+  "version": "1.0.0",
+  "author": { "name": "i短剧" },
+  "description": "E-Hentai 与 ExHentai（里站）漫画客户端插件。支持独立浏览器登录、我的收藏、关注、热门榜单与按页懒加载解析大图。",
+  "type": "comic",
+  "adult": true,
+  "language": ["zh", "ja", "en"],
+  "minAppVersion": "1.5",
+  "entry": "main.js",
+  "permissions": {
+    "http": ["e-hentai.org", "exhentai.org", "forums.e-hentai.org", "api.e-hentai.org"],
+    "media": ["*.e-hentai.org", "*.exhentai.org", "*.hath.network", "e-hentai.org", "exhentai.org", "ehgt.org", "*.ehgt.org"],
+    "cloudflare": true,
+    "storage": true,
+    "login": true
+  },
+  "capabilities": ["home", "category", "search", "detail", "pages", "resolveImage"],
+  "settings": [
+    { "key": "site", "name": "站点", "type": "select", "default": "自动（已登录优先里站）", "options": ["自动（已登录优先里站）", "E-Hentai (表站)", "ExHentai (里站)"] },
+    { "key": "f_cats", "name": "分类过滤", "type": "select", "default": "全部", "options": ["全部", "仅 Manga / Doujinshi", "排除 Non-H"] }
+  ]
+}
