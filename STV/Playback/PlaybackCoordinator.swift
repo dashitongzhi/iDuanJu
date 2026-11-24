@@ -71,10 +71,36 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private var wantsPlayback = true
     private var transportPaused = false
     var paused: Bool { !wantsPlayback || interrupted || transportPaused || current.flatMap { errors[$0] } != nil }
-    /// Active playback rate (1.0 default). Locked rate persists after speed-gesture ends.
-    @Published private(set) var playbackRate: Double = 1.0
-    /// Non-nil when user locked a non-1x rate via speed gesture.
-    @Published private(set) var lockedRate: Double? = nil
+    /// Active playback rate (persisted across sessions; 1.0 default). Locked rate persists after speed-gesture ends.
+    @Published private(set) var playbackRate: Double = {
+        let saved = UserDefaults.standard.double(forKey: "stv.player.rate")
+        return saved > 0 ? PlaybackCoordinator.nearestStep(saved) : 1.0
+    }()
+    /// Non-nil when user locked a non-1x rate via speed gesture or speed panel.
+    @Published private(set) var lockedRate: Double? = {
+        let saved = UserDefaults.standard.double(forKey: "stv.player.rate")
+        let r = saved > 0 ? PlaybackCoordinator.nearestStep(saved) : 1.0
+        return r == 1.0 ? nil : r
+    }()
+    /// 0 = off, -1 = pause after current episode, >0 = countdown minutes.
+    @Published private(set) var sleepMode: Int = 0
+    private var sleepTimerTask: Task<Void, Never>?
+    private var mediaPrefetchTask: Task<Void, Never>?
+    private var onSleepTriggered: ((String) -> Void)?
+    /// GPU sharpening level (0 = off, 1 = standard, 2 = strong), persisted across sessions.
+    @Published var enhanceLevel: Int = UserDefaults.standard.integer(forKey: "stv.player.enhance") {
+        didSet {
+            UserDefaults.standard.set(enhanceLevel, forKey: "stv.player.enhance")
+            engine.setSharpen(enhanceLevel)
+        }
+    }
+    /// SDR-to-HDR inverse tone mapping, persisted across sessions (auto-bypassed for native HDR/DV).
+    @Published var sdrToHdr: Bool = UserDefaults.standard.bool(forKey: "stv.player.sdrToHdr") {
+        didSet {
+            UserDefaults.standard.set(sdrToHdr, forKey: "stv.player.sdrToHdr")
+            engine.setSdrToHdr(sdrToHdr && tech?.hdr != true)
+        }
+    }
     @Published private(set) var pipPossible = false
     /// Design v3 chrome: rendered video size, tech strip, audio / subtitle options, auto-advance.
     @Published private(set) var videoSize: CGSize = .zero
@@ -91,6 +117,13 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     @Published var autoNext: Bool = UserDefaults.standard.object(forKey: "stv.player.autoNext") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoNext, forKey: "stv.player.autoNext") }
     }
+    /// 播完连刷推荐: auto-recommend and continue into the next drama after the finale ends.
+    @Published var autoNextDrama: Bool = UserDefaults.standard.object(forKey: "stv.player.autoNextDrama") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoNextDrama, forKey: "stv.player.autoNextDrama") }
+    }
+    /// True once the final episode finished playing with `autoNextDrama` enabled (triggers countdown card).
+    @Published private(set) var finaleEnded = false
+    func clearFinale() { if finaleEnded { finaleEnded = false } }
     let thumbnails = PlayerThumbnailer()
     /// Time under the finger while the progress bar is dragged (time row follows it).
     @Published var scrubPreview: Double?
@@ -252,6 +285,12 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     func teardown() {
         activation = UUID()
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        mediaPrefetchTask?.cancel()
+        mediaPrefetchTask = nil
+        sleepMode = 0
+        onSleepTriggered = nil
         save(force: true)
         pip?.delegate = nil
         pipObservation = nil
@@ -286,6 +325,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         mpv?.stop()
         readyIndex = nil
         current = nil
+        finaleEnded = false
         backgrounded = false
         interrupted = false
         recoverInterruptedTransport = false
@@ -294,6 +334,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         tasks.removeAll()
         prefetchTokens.values.forEach { LocalHLSProxy.shared.release($0) }
         prefetchTokens.removeAll()
+        firstFrames.removeAll()
         prebuffer = nil
         if audioSessionActive {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -458,12 +499,30 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     func lockRate(_ rate: Double) {
         let r = Self.nearestStep(rate)
         lockedRate = r == 1.0 ? nil : r
+        UserDefaults.standard.set(r, forKey: "stv.player.rate")
         applyRate(r)
     }
 
     func unlockRate() {
         lockedRate = nil
+        UserDefaults.standard.set(1.0, forKey: "stv.player.rate")
         applyRate(1.0)
+    }
+
+    func setSleepTimer(_ mode: Int, onTriggered: ((String) -> Void)? = nil) {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepMode = mode
+        onSleepTriggered = onTriggered
+        guard mode > 0 else { return }
+        sleepTimerTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(mode * 60)) } catch { return }
+            guard let self, self.sleepMode == mode else { return }
+            self.sleepMode = 0
+            self.sleepTimerTask = nil
+            self.setPaused(true)
+            self.onSleepTriggered?("定时关闭已暂停")
+        }
     }
 
     func restoreLockedOrNormal() {
@@ -488,8 +547,12 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     // MARK: Activation
 
-    func select(_ index: Int?) {
+    /// True when the latest episode change came from automatic next-episode advance (keeps playback chrome hidden).
+    private(set) var lastAdvanceWasAuto = false
+
+    func select(_ index: Int?, autoAdvance: Bool = false) {
         guard let index, index != current, episodes.indices.contains(index) else { return }
+        lastAdvanceWasAuto = autoAdvance
         current = index
         wantsPlayback = true
         transportPaused = false
@@ -499,6 +562,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// Last frame of the episode being left, shown over the (cleared) video surface until the next one is
     /// ready, so switching never flashes black.
     @Published private(set) var heldFrame: (image: UIImage, index: Int)?
+    /// Pre-decoded opening video frame (frame 0) of nearby episodes so swiping reveals real video frames
+    /// (Douyin-style) instead of a drama poster cover, and bridges the ~30 ms local-file open with zero flash.
+    @Published private(set) var firstFrames: [Int: UIImage] = [:]
     /// The feed calls this once the swipe has settled on a ready episode.
     func releaseHeldFrame() { if heldFrame != nil { heldFrame = nil } }
 
@@ -509,6 +575,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         activation = token
         if let r = readyIndex, heldFrame == nil, let img = Self.snapshot(engine.surface) { heldFrame = (img, r) }
         readyIndex = nil
+        finaleEnded = false
         if pipActive { continuePiP = true }
         // A source/renderer reload can deactivate the shared session independently of this flag.
         // The next play must acquire it again rather than trust the previous episode's value.
@@ -524,10 +591,13 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             LocalHLSProxy.shared.release(tok); prefetchTokens[k] = nil; prepared[k] = nil
         }
         prebuffer = nil
-        for k in prepared.keys where abs(k - i) > 1 {
+        for k in prepared.keys where abs(k - i) > 2 {
             prepared[k] = nil
             streams[k] = nil
             chosen[k] = nil
+        }
+        for k in firstFrames.keys where abs(k - i) > 2 {
+            firstFrames[k] = nil
         }
         errors[i] = nil
         verifyTargets[i] = nil
@@ -546,7 +616,17 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 guard activation == token else { return }
                 let next = chooseEngine(i, src)
                 switchEngine(to: next)
-                tech = nil; videoSize = .zero; audioOptions = []; subtitleOptions = []; audioSelected = nil; subtitleSelected = nil; subtitleText = nil
+                audioOptions = []; subtitleOptions = []; audioSelected = nil; subtitleSelected = nil; subtitleText = nil
+                if case .file(let localURL) = src, firstFrames[i] == nil {
+                    Task { [weak self] in
+                        if let frame = await Self.extractFirstFrame(from: localURL) {
+                            await MainActor.run {
+                                guard let self, self.activation == token else { return }
+                                self.firstFrames[i] = frame
+                            }
+                        }
+                    }
+                }
                 thumbnails.attach(Self.thumbnailAsset(src, stream: chosen[i]))
                 var start: Double?
                 if let p = LibraryStore.shared.progress(for: series), p.resumeIndex(in: episodes) == i, p.seconds > 3,
@@ -558,7 +638,20 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 }
                 next.onEnded = { [weak self, weak next] in
                     guard let self, let next, self.activation == token, self.engine === next, self.current == i else { return }
-                    if self.wantsPlayback, i + 1 < self.episodes.count, self.autoNext { self.select(i + 1) } else { self.setPaused(true) }
+                    if self.sleepMode == -1 {
+                        self.sleepMode = 0
+                        self.setPaused(true)
+                        self.onSleepTriggered?("本集已播完，定时暂停")
+                        return
+                    }
+                    if self.wantsPlayback, i + 1 < self.episodes.count, self.autoNext {
+                        self.select(i + 1, autoAdvance: true)
+                    } else if self.wantsPlayback, i + 1 >= self.episodes.count, self.autoNextDrama, !self.series.source.isLongVideo, self.sourceResolver == nil {
+                        self.setPaused(true)
+                        self.finaleEnded = true
+                    } else {
+                        self.setPaused(true)
+                    }
                 }
                 do {
                     try await next.load(src, stream: chosen[i], start: start, title: title)
@@ -579,12 +672,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 refreshPiP()
                 if wantsPlayback, !interrupted { play() }
                 if pipActive, engine.pipIdentity == pipIdentity { continuePiP = false }
-                if episodes.indices.contains(i + 1) {
-                    Task { [weak self] in
-                        guard let self, self.activation == token else { return }
-                        _ = try? await self.prepare(i + 1)
-                    }
-                }
+                scheduleShortDramaPrefetch(after: i, token: token)
                 if series.source == .hongguo {
                     // Warm play URLs for the next few episodes (180 s cache) so swipes resolve instantly.
                     let next = episodes.indices.filter { $0 > i && $0 <= i + 3 }.map { episodes[$0].vid }
@@ -598,6 +686,52 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 cancelPiPHandover()
             }
         }
+    }
+
+    /// Pre-downloads and decrypts the next 1–2 short-drama episodes to local disk so episode transitions
+    /// open from `.file(...)` immediately without network stall or loading flash.
+    private func scheduleShortDramaPrefetch(after i: Int, token: UUID) {
+        mediaPrefetchTask?.cancel()
+        mediaPrefetchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !self.series.source.isLongVideo, self.sourceResolver == nil {
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled, self.activation == token else { return }
+                for target in [i + 1, i + 2] where self.episodes.indices.contains(target) {
+                    guard !Task.isCancelled, self.activation == token else { return }
+                    _ = try? await self.prepare(target)
+                    guard !Task.isCancelled, self.activation == token,
+                          let stream = self.chosen[target],
+                          stream.kind == .mp4Cenc || (stream.kind == .mp4Clear && !stream.url.hasPrefix("tdfile://") && !stream.url.hasPrefix("file://")) else {
+                        continue
+                    }
+                    let vid = self.episodes[target].vid
+                    if let local = try? await EpisodePlaybackLoader.playableFile(vid: vid, stream: stream) {
+                        guard !Task.isCancelled, self.activation == token else { return }
+                        if let oldTok = self.prefetchTokens.removeValue(forKey: target) {
+                            LocalHLSProxy.shared.release(oldTok)
+                        }
+                        self.prepared[target] = .file(local)
+                        if self.firstFrames[target] == nil, let frame = await Self.extractFirstFrame(from: local) {
+                            guard !Task.isCancelled, self.activation == token else { return }
+                            self.firstFrames[target] = frame
+                        }
+                    }
+                }
+            } else if self.episodes.indices.contains(i + 1) {
+                _ = try? await self.prepare(i + 1)
+            }
+        }
+    }
+
+    private nonisolated static func extractFirstFrame(from url: URL) async -> UIImage? {
+        let asset = AVURLAsset(url: url)
+        let gen = AVAssetImageGenerator(asset: asset)
+        gen.appliesPreferredTrackTransform = true
+        gen.requestedTimeToleranceBefore = .zero
+        gen.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+        guard let cg = try? await gen.image(at: .zero).image else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     /// MPVKit unless the user chose the system player, the source needs AVPlayer (resource-loader AES,
@@ -617,6 +751,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             engine = next
         }
         engine.fill = fill
+        engine.setSharpen(enhanceLevel)
+        engine.setSdrToHdr(sdrToHdr && tech?.hdr != true)
         bindTransportRequests(engine)
         if engineKind != next.kind { engineKind = next.kind }
     }
@@ -731,6 +867,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 guard let u = URL(string: s.url) else { throw ProviderError.invalid(s.url) }
                 return .remote(u, s.headers)
             case .mp4Clear, .hls, .hlsAES:
+                if s.kind == .mp4Clear, !series.source.isLongVideo,
+                   let f = EpisodePlaybackLoader.cachedFile(vid: ep.vid, stream: s) {
+                    return .file(f)
+                }
                 let budget = bypass ? 0 : BufferSettings.budget(for: series.source)
                 if budget > 0, let proxied = await self?.prebuffered(s, budget: budget, index: i) { return proxied }
                 if viaMPV, s.kind != .mp4Clear, s.key.isEmpty {
@@ -943,7 +1083,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             Task { [weak self] in
                 let t = await eng.tech(stream: stream)
                 guard let self, self.engine === eng else { return }
-                if t != self.tech { self.tech = t }
+                if t != self.tech {
+                    self.tech = t
+                    self.engine.setSdrToHdr(self.sdrToHdr && !t.hdr)
+                }
                 self.refreshMediaOptions()
                 self.refreshPiP()
                 self.publishNowPlaying()

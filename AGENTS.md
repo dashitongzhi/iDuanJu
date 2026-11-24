@@ -23,6 +23,7 @@
    - 推送进入详情或播放器时隐藏 TabBar，返回根页面恢复（`.toolbar(path.isEmpty ? .visible : .hidden, for: .tabBar)`）。
    - 外层保留 `GeometryReader` 注入 `.environment(\.layoutMetrics, ...)`（供上游详情/列表响应式布局读取），并保留冷启动与切前台时触发 `HGAccountSync.shared.refreshIfDue()`。
 2. **红果账号同步与按分集 ID 续播**
+   - 同步上游时不引入上游网页版红果扫码登录（`HongguoWebAccount` / `HongguoLoginView`），继续只使用私人库原生的 `HGAccountSync`（支持收藏 + 历史双向同步与访客记录隔离）。
    - 以下 5 个纯新增文件未经明确要求**不得修改**：
      - `STV/Library/HGAccountSync.swift`
      - `STV/Providers/Hongguo/HGAccountCloud.swift`
