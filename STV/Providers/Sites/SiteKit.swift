@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 // Multi-source long-video sites (MissAV / Jable / SupJav / Hanime1).
 // Site parsing is ported from UAV-Downloader (Apache-2.0, https://github.com/Alos21750/UAV-Downloader);
@@ -119,11 +120,14 @@ actor SiteHTTP {
     static let userAgent = HuangguoClient.userAgent
 
     private let session: URLSession
+    static let mirrorCooldown: TimeInterval = 90
 
     /// `protocolClasses` lets unit tests stub the network while keeping the real cookie jar.
     init(protocolClasses: [AnyClass]? = nil) {
         let c = URLSessionConfiguration.default
-        c.timeoutIntervalForRequest = 12
+        c.timeoutIntervalForRequest = 10
+        c.timeoutIntervalForResource = 25
+        c.httpMaximumConnectionsPerHost = 8
         c.httpCookieStorage = .shared
         c.httpShouldSetCookies = true
         c.httpCookieAcceptPolicy = .always
@@ -131,11 +135,41 @@ actor SiteHTTP {
         session = URLSession(configuration: c)
     }
     private var preferred: [DramaSource: String] = [:]
+    private var cooldownUntil: [String: Date] = [:]
+    private var inflight: [String: Task<(String, Int, [AnyHashable: Any]), Error>] = [:]
     /// Sources whose pages only load through the WebView (URLSession fingerprint rejected).
     private var webFetch: Set<DramaSource> = []
     private var cache: [String: (Date, String)] = [:]
 
     struct Response { let base: String; let url: String; let text: String }
+
+    func setPreferred(_ base: String, for source: DramaSource) {
+        preferred[source] = base
+        cooldownUntil[base] = nil
+    }
+
+    func preferredMirror(for source: DramaSource) -> String? {
+        preferred[source]
+    }
+
+    func resetTransientFailures() {
+        cooldownUntil.removeAll()
+    }
+
+    func orderedMirrors(for source: DramaSource, mirrors: [String], now: Date = Date()) -> [String] {
+        var baseOrder = mirrors
+        if let p = preferred[source], let i = baseOrder.firstIndex(of: p) {
+            baseOrder.remove(at: i)
+            baseOrder.insert(p, at: 0)
+        }
+        var active: [String] = []
+        var cooled: [String] = []
+        for m in baseOrder {
+            if let until = cooldownUntil[m], until > now { cooled.append(m) }
+            else { active.append(m) }
+        }
+        return active + cooled
+    }
 
     static func looksLikeChallenge(status: Int, headers: [AnyHashable: Any], body: String) -> Bool {
         CFDetect.isChallenge(status: status, headers: headers, body: body)
@@ -145,13 +179,12 @@ actor SiteHTTP {
     func get(_ source: DramaSource, mirrors: [String], path: String, headers: [String: String] = [:], ttl: TimeInterval = 120) async throws -> Response {
         var headers = headers
         if headers["User-Agent"] == nil { headers["User-Agent"] = source.userAgent }
-        var order = mirrors
-        if let p = preferred[source], let i = order.firstIndex(of: p) { order.remove(at: i); order.insert(p, at: 0) }
+        let order = orderedMirrors(for: source, mirrors: mirrors)
         var challenge: String?
         var last: Error = ProviderError.upstream("\(source.label) 所有镜像均不可用")
         for base in order {
             let url = path.hasPrefix("http") ? path : base + path
-            if let (t, s) = cache[url], Date().timeIntervalSince(t) < ttl { return Response(base: base, url: url, text: s) }
+            if ttl > 0, let (t, s) = cache[url], Date().timeIntervalSince(t) < ttl { return Response(base: base, url: url, text: s) }
             if webFetch.contains(source), let text = await CFSolverHook.fetch(source, url),
                !Self.looksLikeChallenge(status: 200, headers: [:], body: text) {
                 cache[url] = (Date(), text)
@@ -161,16 +194,25 @@ actor SiteHTTP {
                 let (text, status, hdrs) = try await raw(url, referer: base + "/", headers: headers)
                 if Self.looksLikeChallenge(status: status, headers: hdrs, body: text) {
                     SiteLog.add("[\(source.label)] CF \(status) \(url) · UA \(SiteLog.shortUA(headers["User-Agent"] ?? "")) · cookies \(CFCookies.names(for: url).joined(separator: ","))")
+                    cooldownUntil[base] = Date().addingTimeInterval(Self.mirrorCooldown)
                     challenge = challenge ?? url
                     last = SiteError.needsVerification(source, url)
                     continue
                 }
-                guard (200..<300).contains(status) else { last = ProviderError.upstream("HTTP \(status)"); continue }
+                guard (200..<300).contains(status) else {
+                    cooldownUntil[base] = Date().addingTimeInterval(Self.mirrorCooldown)
+                    last = ProviderError.upstream("HTTP \(status)")
+                    continue
+                }
+                cooldownUntil[base] = nil
                 preferred[source] = base
                 cache[url] = (Date(), text)
                 if cache.count > 80 { cache.removeAll() }
                 return Response(base: base, url: url, text: text)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
+                cooldownUntil[base] = Date().addingTimeInterval(Self.mirrorCooldown)
                 last = error
             }
             if path.hasPrefix("http") { break }
@@ -207,12 +249,25 @@ actor SiteHTTP {
         return nil
     }
 
-    func raw(_ url: String, referer: String?, headers: [String: String] = [:], method: String = "GET", body: Data? = nil) async throws -> (String, Int, [AnyHashable: Any]) {
+    func raw(_ url: String, referer: String?, headers: [String: String] = [:], method: String = "GET", body: Data? = nil, timeout: TimeInterval? = nil) async throws -> (String, Int, [AnyHashable: Any]) {
         if let fx = SiteFixtures.lookup(url) { return (fx, 200, [:]) }
+        if method == "GET", body == nil {
+            let key = "\(url)|\(referer ?? "")|\(headers["User-Agent"] ?? "")"
+            if let existing = inflight[key] { return try await existing.value }
+            let task = Task { try await self.fetchRaw(url, referer: referer, headers: headers, method: method, body: body, timeout: timeout) }
+            inflight[key] = task
+            defer { inflight[key] = nil }
+            return try await task.value
+        }
+        return try await fetchRaw(url, referer: referer, headers: headers, method: method, body: body, timeout: timeout)
+    }
+
+    private func fetchRaw(_ url: String, referer: String?, headers: [String: String], method: String, body: Data?, timeout: TimeInterval?) async throws -> (String, Int, [AnyHashable: Any]) {
         guard let u = URL(string: url) else { throw ProviderError.invalid("bad url \(url)") }
         var r = URLRequest(url: u)
         r.httpMethod = method
         r.httpBody = body
+        if let timeout { r.timeoutInterval = timeout }
         r.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         r.setValue("zh-CN,zh;q=0.9,en;q=0.6", forHTTPHeaderField: "Accept-Language")
         if let referer { r.setValue(referer, forHTTPHeaderField: "Referer") }
@@ -256,7 +311,43 @@ actor SiteHTTP {
         return String(decoding: d.prefix(65_536), as: UTF8.self)
     }
 
-    func clearPreferred() { preferred = [:]; cache = [:] }
+    func clearPreferred() { preferred = [:]; cache = [:]; cooldownUntil = [:] }
+}
+
+/// Watches OS network / VPN-proxy route switches via `NWPathMonitor` and clears transient mirror cooldowns
+/// so previously failed nodes recover immediately after proxy or network changes.
+final class SiteNetworkMonitor: @unchecked Sendable {
+    static let shared = SiteNetworkMonitor()
+    private let queue = DispatchQueue(label: "stv.net.monitor")
+    private let lock = NSLock()
+    private var monitor: NWPathMonitor?
+    private var lastSignature: String?
+
+    func start() {
+        lock.lock(); defer { lock.unlock() }
+        guard monitor == nil else { return }
+        let m = NWPathMonitor()
+        monitor = m
+        m.pathUpdateHandler = { [weak self] path in
+            self?.handle(path)
+        }
+        m.start(queue: queue)
+    }
+
+    private func handle(_ path: NWPath) {
+        let ifaces = path.availableInterfaces.map(\.name).joined(separator: ",")
+        let sig = "\(path.status)|\(ifaces)|\(path.usesInterfaceType(.other))"
+        lock.lock()
+        let prev = lastSignature
+        lastSignature = sig
+        lock.unlock()
+        guard let prev, prev != sig, path.status == .satisfied else { return }
+        Task {
+            await SiteHTTP.shared.resetTransientFailures()
+            await MissAVSite.shared.clearTransientState()
+            SiteLog.add("[网络] 检测到网络或代理路由切换，已重置节点冷却状态")
+        }
+    }
 }
 
 /// DEBUG-only offline fixtures for simulator tests when the Mac cannot reach the sites:

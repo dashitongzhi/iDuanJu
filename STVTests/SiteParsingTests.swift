@@ -222,6 +222,25 @@ final class SiteParsingTests: XCTestCase {
         XCTAssertEqual(s3?.host, "c.surrit.com")
         XCTAssertEqual(s3?.uuid, uuid2)
     }
+
+    func testMissAVStreamsFromMaster() {
+        let master = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720
+        720p/video.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1920x1080
+        1080p/video.m3u8
+        """
+        let hdr = ["Referer": "https://missav.ws/", "Origin": "https://missav.ws"]
+        let streams = MissAVProvider.streamsFromMaster(master, root: "https://c.surrit.com/2ba5ef29-fbef-4950-8043-ab1bd9c039f9", headers: hdr)
+        XCTAssertEqual(streams.map(\.quality), ["1080P", "720P", "自动"])
+        XCTAssertEqual(streams.map(\.url), [
+            "https://c.surrit.com/2ba5ef29-fbef-4950-8043-ab1bd9c039f9/1080p/video.m3u8",
+            "https://c.surrit.com/2ba5ef29-fbef-4950-8043-ab1bd9c039f9/720p/video.m3u8",
+            "https://c.surrit.com/2ba5ef29-fbef-4950-8043-ab1bd9c039f9/playlist.m3u8",
+        ])
+        XCTAssertEqual(streams[0].headers, hdr)
+    }
 }
 
 /// Live reachability/stream table (`TEST_RUNNER_STV_LIVE_SITES=1`). Prints one row per site; asserts only

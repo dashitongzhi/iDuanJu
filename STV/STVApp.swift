@@ -6,6 +6,7 @@ struct STVApp: App {
     @ObservedObject private var statusBar = StatusBarGate.shared
     init() {
         CFSolver.install()
+        SiteNetworkMonitor.shared.start()
         // Load plugin / 采集站 indexes before anything reads `Sites.all` or `SourceGate`.
         MainActor.assumeIsolated { _ = CMSStore.shared; _ = PluginStore.shared }
     }

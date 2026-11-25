@@ -42,11 +42,11 @@ final class PlayerEngineTests: XCTestCase {
         XCTAssertTrue(MediaTrack.title(name: "", language: "jpn", codec: "aac", channels: 6, index: 1).hasSuffix("AAC 5.1"))
     }
 
-    func testEngineSettingDefaultsToMPV() {
+    func testEngineSettingDefaultsToAVPlayer() {
         let d = UserDefaults.standard
         let old = d.object(forKey: PlayerEngineSettings.key)
         defer { d.set(old, forKey: PlayerEngineSettings.key) }
         d.removeObject(forKey: PlayerEngineSettings.key)
-        XCTAssertEqual(PlayerEngineSettings.preferred, ProcessInfo.processInfo.environment["STV_ENGINE"] == "avplayer" ? .avplayer : .mpv)
+        XCTAssertEqual(PlayerEngineSettings.preferred, ProcessInfo.processInfo.environment["STV_ENGINE"] == "mpv" ? .mpv : .avplayer)
     }
 }

@@ -13,10 +13,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     enum Source { case file(URL), stream(HLSPlayback, String), direct(URL), remote(URL, [String: String]) }
 
     private static func mp4AssetOptions(headers: [String: String] = [:]) -> [String: Any]? {
-        var o: [String: Any] = [:]
-        if #available(iOS 17.0, *) { o[AVURLAssetOverrideMIMETypeKey] = "video/mp4" }
+        var o: [String: Any] = [AVURLAssetOverrideMIMETypeKey: "video/mp4"]
         if !headers.isEmpty { o["AVURLAssetHTTPHeaderFieldsKey"] = headers }
-        return o.isEmpty ? nil : o
+        return o
     }
 
     /// AVPlayerItem for a source. Progressive MP4s get an explicit out-of-band MIME type so AVFoundation

@@ -163,11 +163,28 @@ struct MissAVProvider: SiteProvider {
         text.contains("#EXTM3U") && (text.contains("#EXTINF") || text.contains("#EXT-X-STREAM-INF") || text.contains("#EXT-X-TARGETDURATION"))
     }
 
+    /// Extracts sorted quality variants plus the `自动` master stream from a master `#EXTM3U` playlist.
+    static func streamsFromMaster(_ master: String, root: String, headers: [String: String]) -> [HGStream] {
+        guard isPlaylist(master) else { return [] }
+        let masterURL = "\(root)/playlist.m3u8"
+        var byHeight: [Int: String] = [:]
+        for v in HLSPlaylist.variants(master, masterURL) where v.height > 0 {
+            if byHeight[v.height] == nil { byHeight[v.height] = v.url }
+        }
+        var out = byHeight.keys.sorted(by: >).map { h in
+            HGStream(streamId: "missav-\(h)p", quality: "\(h)P", url: byHeight[h]!, key: "", height: h, kind: .hls, headers: headers)
+        }
+        if !out.isEmpty {
+            out.append(HGStream(streamId: "missav-auto", quality: "自动", url: masterURL, key: "", kind: .hls, headers: headers))
+        }
+        return out
+    }
+
     /// 1080P/720P/480P/360P variants that actually answer across candidate CDN hosts, plus the master as 自动.
     static func streams(uuid: String, site: String, preferredHost: String? = nil) async -> [HGStream] {
         let hdr = ["Referer": site + "/", "Origin": site, "User-Agent": DramaSource.missav.userAgent]
         var hosts: [String] = []
-        for candidate in [preferredHost, Self.videoHost, "c.surrit.com"] {
+        for candidate in [preferredHost, "c.surrit.com", Self.videoHost] {
             guard let host = candidate?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                   !host.isEmpty, !hosts.contains(host) else { continue }
             hosts.append(host)
@@ -175,34 +192,27 @@ struct MissAVProvider: SiteProvider {
         let fixed = [1080, 720, 480, 360]
         for host in hosts {
             let root = "https://\(host)/\(uuid)"
-            let probes: [(Int, String)] = [(0, "\(root)/playlist.m3u8")] + fixed.map { ($0, "\(root)/\($0)p/video.m3u8") }
+            let masterURL = "\(root)/playlist.m3u8"
+            if let master = try? await SiteHTTP.shared.probe(masterURL, headers: hdr, timeout: 4) {
+                let fast = streamsFromMaster(master, root: root, headers: hdr)
+                if !fast.isEmpty { return fast }
+            }
             var ok: [Int: String] = [:]
-            var master = ""
             await withTaskGroup(of: (Int, String, String?).self) { g in
-                for (height, url) in probes {
+                for height in fixed {
+                    let url = "\(root)/\(height)p/video.m3u8"
                     g.addTask {
-                        let t = try? await SiteHTTP.shared.probe(url, headers: hdr, timeout: 6)
+                        let t = try? await SiteHTTP.shared.probe(url, headers: hdr, timeout: 4)
                         return (height, url, t)
                     }
                 }
                 for await (height, url, text) in g {
                     guard let text, isPlaylist(text) else { continue }
-                    if height == 0 { master = text } else { ok[height] = url }
+                    ok[height] = url
                 }
             }
-            // Heights listed in the master but not in the fixed probe set (e.g. 540p) are trusted from the master.
-            if !master.isEmpty, let base = URL(string: "\(root)/playlist.m3u8") {
-                for v in HLSPlaylist.variants(master, base.absoluteString) {
-                    let height = v.height
-                    guard height > 0, ok[height] == nil, !fixed.contains(height) else { continue }
-                    ok[height] = v.url
-                }
-            }
-            var out = ok.keys.sorted(by: >).map { h in
+            let out = ok.keys.sorted(by: >).map { h in
                 HGStream(streamId: "missav-\(h)p", quality: "\(h)P", url: ok[h]!, key: "", height: h, kind: .hls, headers: hdr)
-            }
-            if !master.isEmpty {
-                out.append(HGStream(streamId: "missav-auto", quality: "自动", url: "\(root)/playlist.m3u8", key: "", kind: .hls, headers: hdr))
             }
             if !out.isEmpty { return out }
         }
@@ -254,6 +264,10 @@ actor MissAVSite {
     /// Last probe result per mirror, for 片源管理 / debugging.
     private(set) var report: [String: String] = [:]
 
+    func currentPicked() -> String? { picked }
+
+    func clearTransientState() { probing = nil }
+
     func prefer(_ site: String) {
         guard MissAVProvider.mirrors.contains(site) else { return }
         picked = site
@@ -298,35 +312,92 @@ actor MissAVSite {
         return site
     }
 
+    private struct MirrorOutcome: Sendable {
+        let index: Int
+        let base: String
+        let statusLabel: String
+        let ok: Bool
+        let challengedURL: String?
+        let ms: Int?
+    }
+
+    private static func probeOne(index: Int, base: String, timeout: TimeInterval) async -> MirrorOutcome {
+        let url = base + MissAVProvider.probePath
+        let start = ContinuousClock.now
+        do {
+            let (text, status, hdrs) = try await SiteHTTP.shared.raw(url, referer: base + "/", headers: MissAVProvider.headers, timeout: timeout)
+            let dur = start.duration(to: .now)
+            let ms = max(1, Int(dur.components.seconds) * 1000 + Int(dur.components.attoseconds / 1_000_000_000_000_000))
+            if (200..<300).contains(status), looksLikeList(text) {
+                return MirrorOutcome(index: index, base: base, statusLabel: "OK", ok: true, challengedURL: nil, ms: ms)
+            }
+            if isChallenge(text) || SiteHTTP.looksLikeChallenge(status: status, headers: hdrs, body: text) {
+                SiteLog.add("[MissAV] 探测 \(base) → Cloudflare \(status) · cookies \(CFCookies.names(for: url).joined(separator: ","))")
+                return MirrorOutcome(index: index, base: base, statusLabel: "Cloudflare \(status)", ok: false, challengedURL: url, ms: ms)
+            }
+            return MirrorOutcome(index: index, base: base, statusLabel: "HTTP \(status)", ok: false, challengedURL: nil, ms: ms)
+        } catch {
+            SiteLog.add("[MissAV] 探测 \(base) → \(error.localizedDescription)")
+            let msg = (error as? URLError).map { "网络错误 \($0.code.rawValue)" } ?? error.localizedDescription
+            return MirrorOutcome(index: index, base: base, statusLabel: msg, ok: false, challengedURL: nil, ms: nil)
+        }
+    }
+
+    /// Happy Eyeballs staggered concurrent mirror race; returns the first healthy mirror immediately.
     private static func probeAll(solved: Bool = false) async throws -> ProbeResult {
         var rep: [String: String] = [:]
-        var challenged: String?
-        for base in MissAVProvider.mirrors {
-            let url = base + MissAVProvider.probePath
-            do {
-                let (text, status, hdrs) = try await SiteHTTP.shared.raw(url, referer: base + "/", headers: MissAVProvider.headers)
-                if (200..<300).contains(status), looksLikeList(text) {
-                    rep[base] = "OK"
-                    SiteLog.add("[MissAV] 选中镜像 \(base)")
-                    return ProbeResult(site: base, report: rep)
+        var challengedByIdx: (Int, String)?
+        let winner: MirrorOutcome? = await withTaskGroup(of: MirrorOutcome?.self) { g in
+            for (i, base) in MissAVProvider.mirrors.enumerated() {
+                g.addTask {
+                    if i > 0 { try? await Task.sleep(for: .milliseconds(i * 180)) }
+                    guard !Task.isCancelled else { return nil }
+                    return await probeOne(index: i, base: base, timeout: 6)
                 }
-                if isChallenge(text) || SiteHTTP.looksLikeChallenge(status: status, headers: hdrs, body: text) {
-                    rep[base] = "Cloudflare \(status)"
-                    SiteLog.add("[MissAV] 探测 \(base) → Cloudflare \(status) · cookies \(CFCookies.names(for: url).joined(separator: ","))")
-                    challenged = challenged ?? url
-                } else {
-                    rep[base] = "HTTP \(status)"
-                }
-            } catch {
-                SiteLog.add("[MissAV] 探测 \(base) → \(error.localizedDescription)")
-                rep[base] = (error as? URLError).map { "网络错误 \($0.code.rawValue)" } ?? error.localizedDescription
             }
+            for await outcome in g {
+                guard let o = outcome else { continue }
+                rep[o.base] = o.statusLabel
+                if o.ok {
+                    g.cancelAll()
+                    return o
+                }
+                if let ch = o.challengedURL, challengedByIdx == nil || o.index < challengedByIdx!.0 {
+                    challengedByIdx = (o.index, ch)
+                }
+            }
+            return nil
         }
-        if let challenged {
+        if let winner {
+            SiteLog.add("[MissAV] 选中镜像 \(winner.base)（\(winner.ms ?? 0)ms）")
+            return ProbeResult(site: winner.base, report: rep)
+        }
+        if let (_, challenged) = challengedByIdx {
             if !solved, await CFSolverHook.solve(.missav, challenged) { return try await probeAll(solved: true) }
             throw SiteError.needsVerification(.missav, challenged)
         }
         throw ProviderError.upstream("MissAV 所有镜像均不可用：" + MissAVProvider.mirrors.map { "\(URL(string: $0)?.host ?? $0) \(rep[$0] ?? "-")" }.joined(separator: "；"))
+    }
+
+    /// Concurrent full benchmark across all mirrors (for settings speed-test UI); prefers the fastest healthy mirror.
+    func benchmarkAll(timeout: TimeInterval = 5) async -> [(mirror: String, status: String, ms: Int?)] {
+        let outcomes = await withTaskGroup(of: MirrorOutcome.self) { g in
+            for (i, base) in MissAVProvider.mirrors.enumerated() {
+                g.addTask { await Self.probeOne(index: i, base: base, timeout: timeout) }
+            }
+            var list: [MirrorOutcome] = []
+            for await o in g { list.append(o) }
+            return list.sorted { $0.index < $1.index }
+        }
+        var rep: [String: String] = [:]
+        for o in outcomes { rep[o.base] = o.statusLabel }
+        report = rep
+        if let fastest = outcomes.filter(\.ok).min(by: { ($0.ms ?? .max) < ($1.ms ?? .max) }) {
+            prefer(fastest.base)
+            await SiteHTTP.shared.setPreferred(fastest.base, for: .missav)
+            SiteLog.add("[MissAV] 测速优选 \(fastest.base)（\(fastest.ms ?? 0)ms）")
+        }
+        return outcomes.map { ($0.base, $0.statusLabel, $0.ms) }
     }
 
     struct ProbeResult: Sendable {

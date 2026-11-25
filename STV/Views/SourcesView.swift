@@ -9,6 +9,9 @@ struct SourcesView: View {
     @State private var cacheBytes: Int64 = 0
     @State private var adStrip = HLSAdFilter.enabled
     @State private var engineKind = PlayerEngineSettings.preferred
+    @State private var testingRoutes = false
+    @State private var routeResults: [(name: String, detail: String, ok: Bool)] = []
+    @State private var currentMissAVMirror: String? = nil
 
     var body: some View {
         ScrollView {
@@ -40,6 +43,73 @@ struct SourcesView: View {
                     }
                     Text("开启后，该站会出现在「发现」顶部标签和「搜索」结果来源里；关闭后收藏、观看记录仍保留在本机，只是不再显示。所有请求由本机直连站点，部分站点需要先在内置浏览器完成一次 Cloudflare 验证。")
                         .font(.caption).foregroundStyle(STVTheme.secondary).padding(.horizontal, 16)
+                    group("连接与线路") {
+                        Button { Task { await runRouteSpeedTest() } } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "speedometer").frame(width: 24).foregroundStyle(STVTheme.accent)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(testingRoutes ? "正在测速并优选线路…" : "一键测速并优选线路").foregroundStyle(STVTheme.text)
+                                    Text("并发测试红果与已开启片源，自动切换延迟最低的可用节点")
+                                        .font(.caption).foregroundStyle(STVTheme.secondary)
+                                }
+                                Spacer()
+                                if testingRoutes { ProgressView() } else { chevron }
+                            }.padding(14)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(testingRoutes)
+
+                        if !routeResults.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(Array(routeResults.enumerated()), id: \.offset) { _, row in
+                                    HStack(spacing: 8) {
+                                        Circle().fill(row.ok ? Color.green : Color.orange).frame(width: 6, height: 6)
+                                        Text(row.name).font(.caption.weight(.semibold)).foregroundStyle(STVTheme.text)
+                                        Spacer()
+                                        Text(row.detail).font(.caption2).foregroundStyle(row.ok ? STVTheme.accent : STVTheme.secondary).lineLimit(1)
+                                    }
+                                }
+                            }.padding(.horizontal, 14).padding(.bottom, 12)
+                        }
+
+                        if gate.enabled.contains(.missav) {
+                            Menu {
+                                Button("自动竞速优选") {
+                                    Task {
+                                        await MissAVSite.shared.reset()
+                                        if let picked = try? await MissAVSite.shared.current() {
+                                            currentMissAVMirror = picked
+                                            message = "MissAV 已重置并自动选路：\(URL(string: picked)?.host ?? picked)"
+                                        } else {
+                                            currentMissAVMirror = nil
+                                            message = "MissAV 已重置为自动竞速优选"
+                                        }
+                                    }
+                                }
+                                ForEach(MissAVProvider.mirrors, id: \.self) { m in
+                                    let host = URL(string: m)?.host ?? m
+                                    Button {
+                                        Task {
+                                            await MissAVSite.shared.prefer(m)
+                                            await SiteHTTP.shared.setPreferred(m, for: .missav)
+                                            currentMissAVMirror = m
+                                            message = "MissAV 线路已切换为 \(host)"
+                                        }
+                                    } label: {
+                                        if currentMissAVMirror == m { Label(host, systemImage: "checkmark") }
+                                        else { Text(host) }
+                                    }
+                                }
+                            } label: {
+                                HStack {
+                                    label("MissAV 线路", "arrow.triangle.branch",
+                                          sub: currentMissAVMirror.flatMap { URL(string: $0)?.host } ?? "自动竞速优选（点击切换）")
+                                    Spacer()
+                                    chevron
+                                }.padding(14)
+                            }
+                        }
+                    }
                     group("播放设置") {
                         VStack(alignment: .leading, spacing: 10) {
                             label("长视频预缓冲", "arrow.down.circle", sub: "播放时从当前位置向后预先下载到本机，弱网下拖动/连续观看更流畅；短剧仍按预加载后续 3–4 集")
@@ -91,7 +161,113 @@ struct SourcesView: View {
         .navigationTitle("片源管理")
         .navigationBarTitleDisplayMode(.inline)
         .task { if gate.lockEnabled { await gate.unlock() } }
-        .task { cacheBytes = await Task.detached { PrefetchStore.shared.totalBytes() }.value }
+        .task {
+            cacheBytes = await Task.detached { PrefetchStore.shared.totalBytes() }.value
+            currentMissAVMirror = await MissAVSite.shared.currentPicked()
+        }
+    }
+
+    private func runRouteSpeedTest() async {
+        testingRoutes = true
+        defer { testingRoutes = false }
+        await SiteHTTP.shared.resetTransientFailures()
+
+        let checkMissAV = gate.enabled.contains(.missav)
+        let checkJable = gate.enabled.contains(.jable)
+        let checkHuangguo = gate.huangguo
+        var collected: [(Int, (name: String, detail: String, ok: Bool))] = []
+
+        await withTaskGroup(of: (Int, (name: String, detail: String, ok: Bool)).self) { g in
+            g.addTask {
+                let start = ContinuousClock.now
+                var req = URLRequest(url: URL(string: "https://api5-normal-sinfonlinec.fqnovel.com/")!, timeoutInterval: 5)
+                req.httpMethod = "HEAD"
+                do {
+                    _ = try await URLSession.shared.data(for: req)
+                    return (0, ("红果短剧", "直连可达 · \(Self.elapsedMs(since: start))ms", true))
+                } catch {
+                    return (0, ("红果短剧", error.localizedDescription, false))
+                }
+            }
+            if checkMissAV {
+                g.addTask {
+                    let rows = await MissAVSite.shared.benchmarkAll(timeout: 5)
+                    let okRows = rows.filter { $0.status == "OK" }
+                    if let best = okRows.min(by: { ($0.ms ?? .max) < ($1.ms ?? .max) }) {
+                        await MainActor.run { currentMissAVMirror = best.mirror }
+                        let host = URL(string: best.mirror)?.host ?? best.mirror
+                        return (1, ("MissAV", "最优 \(host) · \(best.ms ?? 0)ms（可用 \(okRows.count)/\(rows.count)）", true))
+                    }
+                    let cf = rows.contains { $0.status.hasPrefix("Cloudflare") }
+                    return (1, ("MissAV", cf ? "需 Cloudflare 验证（\(okRows.count)/\(rows.count)）" : "全部镜像不可达", false))
+                }
+            }
+            if checkJable {
+                g.addTask {
+                    let res = await Self.probeFastestMirror(
+                        mirrors: JableProvider.mirrors,
+                        path: "/latest-updates/",
+                        headers: ["User-Agent": DramaSource.jable.userAgent]
+                    )
+                    if let res {
+                        await SiteHTTP.shared.setPreferred(res.mirror, for: .jable)
+                        let host = URL(string: res.mirror)?.host ?? res.mirror
+                        return (2, ("Jable", "最优 \(host) · \(res.ms)ms", true))
+                    }
+                    return (2, ("Jable", "镜像不可达或需验证", false))
+                }
+            }
+            if checkHuangguo {
+                g.addTask {
+                    let cands = Array(HuangguoClient.mirrorCandidates().prefix(4))
+                    let res = await Self.probeFastestMirror(
+                        mirrors: cands,
+                        path: "/api/videos/category/ai-duanju?sort=hot&page=1&size=1",
+                        headers: ["User-Agent": HuangguoClient.userAgent],
+                        validate: { status, body in HuangguoClient.isAICatalogResponse(status: status, data: Data(body.utf8)) }
+                    )
+                    if let res {
+                        UserDefaults.standard.set(res.mirror, forKey: HuangguoClient.baseKey)
+                        let host = URL(string: res.mirror)?.host ?? res.mirror
+                        return (3, ("黄果 AI 站", "最优 \(host) · \(res.ms)ms", true))
+                    }
+                    return (3, ("黄果 AI 站", "当前候选镜像不可用", false))
+                }
+            }
+            for await item in g { collected.append(item) }
+        }
+        routeResults = collected.sorted { $0.0 < $1.0 }.map(\.1)
+        message = "测速完成，已自动优选可用线路"
+    }
+
+    private static func elapsedMs(since start: ContinuousClock.Instant) -> Int {
+        let dur = start.duration(to: .now)
+        return max(1, Int(dur.components.seconds) * 1000 + Int(dur.components.attoseconds / 1_000_000_000_000_000))
+    }
+
+    private static func probeFastestMirror(
+        mirrors: [String],
+        path: String,
+        headers: [String: String],
+        validate: (@Sendable (Int, String) -> Bool)? = nil
+    ) async -> (mirror: String, ms: Int)? {
+        await withTaskGroup(of: (mirror: String, ms: Int)?.self) { g in
+            for m in mirrors {
+                g.addTask {
+                    let start = ContinuousClock.now
+                    guard let (body, status, hdrs) = try? await SiteHTTP.shared.raw(m + path, referer: m + "/", headers: headers, timeout: 5) else { return nil }
+                    guard (200..<300).contains(status), !SiteHTTP.looksLikeChallenge(status: status, headers: hdrs, body: body) else { return nil }
+                    if let validate, !validate(status, body) { return nil }
+                    return (m, elapsedMs(since: start))
+                }
+            }
+            var best: (mirror: String, ms: Int)?
+            for await item in g {
+                guard let item else { continue }
+                if best == nil || item.ms < best!.ms { best = item }
+            }
+            return best
+        }
     }
 
     static func rootDomain(_ s: DramaSource) -> String {
@@ -135,7 +311,7 @@ struct SourcesView: View {
     static func note(_ s: DramaSource) -> String {
         switch s {
         case .jable: "HLS 直连 · 镜像 jable.tv / fs1.app"
-        case .missav: "HLS 1080P/720P/480P/360P · 5 个镜像自动探测（.fans/.media 免验证）"
+        case .missav: "HLS 多画质 · 原站优先 + 6 镜像并发竞速"
         case .hanime1: "MP4 直链（带签名）· 常需 Cloudflare 验证"
         case .supjav: "多线路（FST/VOE/TV/ST…，不含 LUC）· HLS 经本机代理去伪装头"
         case .eporner: "官方公开 API · HLS + MP4 多画质 · 大陆直连可达"
