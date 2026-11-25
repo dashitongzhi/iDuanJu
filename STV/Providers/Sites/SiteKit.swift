@@ -124,9 +124,11 @@ actor SiteHTTP {
 
     /// `protocolClasses` lets unit tests stub the network while keeping the real cookie jar.
     init(protocolClasses: [AnyClass]? = nil) {
-        let c = URLSessionConfiguration.default
-        c.timeoutIntervalForRequest = 10
-        c.timeoutIntervalForResource = 25
+        let c = URLSessionConfiguration.ephemeral
+        c.urlCache = nil
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.timeoutIntervalForRequest = 15
+        c.timeoutIntervalForResource = 30
         c.httpMaximumConnectionsPerHost = 8
         c.httpCookieStorage = .shared
         c.httpShouldSetCookies = true
@@ -141,7 +143,20 @@ actor SiteHTTP {
     private var webFetch: Set<DramaSource> = []
     private var cache: [String: (Date, String)] = [:]
 
-    struct Response { let base: String; let url: String; let text: String }
+    struct Response: Sendable { let base: String; let url: String; let text: String }
+
+    private struct MirrorAttempt: Sendable {
+        let base: String
+        let url: String
+        let response: Response?
+        let challengeURL: String?
+        let error: Error?
+    }
+
+    private enum RaceEvent: Sendable {
+        case attempt(MirrorAttempt)
+        case hedge
+    }
 
     func setPreferred(_ base: String, for source: DramaSource) {
         preferred[source] = base
@@ -175,48 +190,110 @@ actor SiteHTTP {
         CFDetect.isChallenge(status: status, headers: headers, body: body)
     }
 
+    private func attemptMirror(source: DramaSource, base: String, path: String, headers: [String: String], timeout: TimeInterval?) async -> MirrorAttempt {
+        let url = path.hasPrefix("http") ? path : base + path
+        do {
+            let (text, status, hdrs) = try await raw(url, referer: base + "/", headers: headers, timeout: timeout)
+            if Self.looksLikeChallenge(status: status, headers: hdrs, body: text) {
+                SiteLog.add("[\(source.label)] CF \(status) \(url) · UA \(SiteLog.shortUA(headers["User-Agent"] ?? "")) · cookies \(CFCookies.names(for: url).joined(separator: ","))")
+                return MirrorAttempt(base: base, url: url, response: nil, challengeURL: url, error: SiteError.needsVerification(source, url))
+            }
+            guard (200..<300).contains(status) else {
+                return MirrorAttempt(base: base, url: url, response: nil, challengeURL: nil, error: ProviderError.upstream("HTTP \(status)"))
+            }
+            return MirrorAttempt(base: base, url: url, response: Response(base: base, url: url, text: text), challengeURL: nil, error: nil)
+        } catch {
+            return MirrorAttempt(base: base, url: url, response: nil, challengeURL: nil, error: error)
+        }
+    }
+
     /// GET `path` against each mirror until one answers with real content.
+    /// When multiple active mirrors are supplied, races remaining mirrors after a 2.5s hedge delay so a hung TLS node doesn't stall the UI.
     func get(_ source: DramaSource, mirrors: [String], path: String, headers: [String: String] = [:], ttl: TimeInterval = 120) async throws -> Response {
         var headers = headers
         if headers["User-Agent"] == nil { headers["User-Agent"] = source.userAgent }
         let order = orderedMirrors(for: source, mirrors: mirrors)
+        if ttl > 0 {
+            for base in order {
+                let url = path.hasPrefix("http") ? path : base + path
+                if let (t, s) = cache[url], Date().timeIntervalSince(t) < ttl { return Response(base: base, url: url, text: s) }
+            }
+        }
         var challenge: String?
         var last: Error = ProviderError.upstream("\(source.label) 所有镜像均不可用")
-        for base in order {
-            let url = path.hasPrefix("http") ? path : base + path
-            if ttl > 0, let (t, s) = cache[url], Date().timeIntervalSince(t) < ttl { return Response(base: base, url: url, text: s) }
-            if webFetch.contains(source), let text = await CFSolverHook.fetch(source, url),
-               !Self.looksLikeChallenge(status: 200, headers: [:], body: text) {
-                cache[url] = (Date(), text)
-                return Response(base: base, url: url, text: text)
-            }
-            do {
-                let (text, status, hdrs) = try await raw(url, referer: base + "/", headers: headers)
-                if Self.looksLikeChallenge(status: status, headers: hdrs, body: text) {
-                    SiteLog.add("[\(source.label)] CF \(status) \(url) · UA \(SiteLog.shortUA(headers["User-Agent"] ?? "")) · cookies \(CFCookies.names(for: url).joined(separator: ","))")
-                    cooldownUntil[base] = Date().addingTimeInterval(Self.mirrorCooldown)
-                    challenge = challenge ?? url
-                    last = SiteError.needsVerification(source, url)
-                    continue
+
+        if order.count <= 1 || path.hasPrefix("http") || webFetch.contains(source) {
+            for base in order {
+                let url = path.hasPrefix("http") ? path : base + path
+                if webFetch.contains(source), let text = await CFSolverHook.fetch(source, url),
+                   !Self.looksLikeChallenge(status: 200, headers: [:], body: text) {
+                    cache[url] = (Date(), text)
+                    return Response(base: base, url: url, text: text)
                 }
-                guard (200..<300).contains(status) else {
-                    cooldownUntil[base] = Date().addingTimeInterval(Self.mirrorCooldown)
-                    last = ProviderError.upstream("HTTP \(status)")
-                    continue
+                let attempt = await attemptMirror(source: source, base: base, path: path, headers: headers, timeout: nil)
+                if attempt.error is CancellationError { throw CancellationError() }
+                if let resp = attempt.response {
+                    cooldownUntil[base] = nil
+                    preferred[source] = base
+                    cache[url] = (Date(), resp.text)
+                    if cache.count > 80 { cache.removeAll() }
+                    return resp
                 }
-                cooldownUntil[base] = nil
-                preferred[source] = base
-                cache[url] = (Date(), text)
-                if cache.count > 80 { cache.removeAll() }
-                return Response(base: base, url: url, text: text)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
                 cooldownUntil[base] = Date().addingTimeInterval(Self.mirrorCooldown)
-                last = error
+                if let ch = attempt.challengeURL { challenge = challenge ?? ch }
+                if let err = attempt.error { last = err }
+                if path.hasPrefix("http") { break }
             }
-            if path.hasPrefix("http") { break }
+        } else {
+            let winner: MirrorAttempt? = await withTaskGroup(of: RaceEvent.self) { g in
+                g.addTask { .attempt(await self.attemptMirror(source: source, base: order[0], path: path, headers: headers, timeout: 10)) }
+                g.addTask {
+                    try? await Task.sleep(for: .milliseconds(1200))
+                    return .hedge
+                }
+                var hedgesLaunched = false
+                func launchHedges() {
+                    guard !hedgesLaunched else { return }
+                    hedgesLaunched = true
+                    for (idx, base) in order.dropFirst().enumerated() {
+                        g.addTask {
+                            if idx > 0 { try? await Task.sleep(for: .milliseconds(idx * 150)) }
+                            guard !Task.isCancelled else {
+                                return .attempt(MirrorAttempt(base: base, url: base + path, response: nil, challengeURL: nil, error: CancellationError()))
+                            }
+                            return .attempt(await self.attemptMirror(source: source, base: base, path: path, headers: headers, timeout: 10))
+                        }
+                    }
+                }
+                for await event in g {
+                    switch event {
+                    case .hedge:
+                        launchHedges()
+                    case .attempt(let a):
+                        if a.response != nil {
+                            g.cancelAll()
+                            return a
+                        }
+                        if !(a.error is CancellationError) {
+                            cooldownUntil[a.base] = Date().addingTimeInterval(Self.mirrorCooldown)
+                        }
+                        if let ch = a.challengeURL { challenge = challenge ?? ch }
+                        if let err = a.error, !(err is CancellationError) { last = err }
+                        launchHedges()
+                    }
+                }
+                return nil
+            }
+            if Task.isCancelled { throw CancellationError() }
+            if let winner, let resp = winner.response {
+                cooldownUntil[winner.base] = nil
+                preferred[source] = winner.base
+                cache[resp.url] = (Date(), resp.text)
+                if cache.count > 80 { cache.removeAll() }
+                return resp
+            }
         }
+
         if let challenge {
             if let r = await solveAndRetry(source, url: challenge, headers: headers) { return r }
             throw SiteError.needsVerification(source, challenge)
@@ -267,6 +344,8 @@ actor SiteHTTP {
         var r = URLRequest(url: u)
         r.httpMethod = method
         r.httpBody = body
+        r.cachePolicy = .reloadIgnoringLocalCacheData
+        r.assumesHTTP3Capable = false
         if let timeout { r.timeoutInterval = timeout }
         r.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         r.setValue("zh-CN,zh;q=0.9,en;q=0.6", forHTTPHeaderField: "Accept-Language")
@@ -291,6 +370,8 @@ actor SiteHTTP {
     func fetchFollowing(_ url: String, referer: String?, headers: [String: String] = [:]) async throws -> (String, String) {
         guard let u = URL(string: url) else { throw ProviderError.invalid("bad url \(url)") }
         var r = URLRequest(url: u)
+        r.cachePolicy = .reloadIgnoringLocalCacheData
+        r.assumesHTTP3Capable = false
         r.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         if let referer { r.setValue(referer, forHTTPHeaderField: "Referer") }
         for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
@@ -305,6 +386,8 @@ actor SiteHTTP {
     func probe(_ url: String, headers: [String: String], timeout: TimeInterval) async throws -> String? {
         guard let u = URL(string: url) else { return nil }
         var r = URLRequest(url: u, timeoutInterval: timeout)
+        r.cachePolicy = .reloadIgnoringLocalCacheData
+        r.assumesHTTP3Capable = false
         for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
         let (d, resp) = try await session.data(for: r)
         guard let http = resp as? HTTPURLResponse, (200..<400).contains(http.statusCode) else { return nil }

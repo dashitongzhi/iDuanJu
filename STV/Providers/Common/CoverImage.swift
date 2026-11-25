@@ -77,7 +77,8 @@ actor CoverStore {
     private var inflightData: [String: Task<Data, Error>] = [:]
     private let session: URLSession = {
         let c = URLSessionConfiguration.default
-        c.timeoutIntervalForRequest = 20
+        c.timeoutIntervalForRequest = 10
+        c.httpMaximumConnectionsPerHost = 8
         c.urlCache = URLCache(memoryCapacity: 32 * 1024 * 1024, diskCapacity: 128 * 1024 * 1024)
         return URLSession(configuration: c)
     }()
@@ -149,18 +150,34 @@ actor CoverStore {
             plain = try await existing.value
         } else {
             let task = Task<Data, Error> {
-                var req = URLRequest(url: u)
-                req.setValue(HuangguoClient.userAgent, forHTTPHeaderField: "User-Agent")
-                var hdrs = CoverHeaders.for(url: url).merging(headers) { _, given in given }
-                if CoverCrypto.kind(for: url) == .legacyXOR {
-                    hdrs["Referer"] = hdrs["Referer"] ?? HuangguoClient.frontendURL + "/"
-                    hdrs["Origin"] = hdrs["Origin"] ?? HuangguoClient.frontendURL
+                func fetch(_ targetStr: String, _ targetURL: URL) async throws -> Data {
+                    var req = URLRequest(url: targetURL)
+                    req.setValue(HuangguoClient.userAgent, forHTTPHeaderField: "User-Agent")
+                    var hdrs = CoverHeaders.for(url: targetStr).merging(headers) { _, given in given }
+                    if CoverCrypto.kind(for: targetStr) == .legacyXOR {
+                        hdrs["Referer"] = hdrs["Referer"] ?? HuangguoClient.frontendURL + "/"
+                        hdrs["Origin"] = hdrs["Origin"] ?? HuangguoClient.frontendURL
+                    }
+                    for (k, v) in hdrs { req.setValue(v, forHTTPHeaderField: k) }
+                    let (data, resp) = try await session.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    guard (200..<300).contains(code), !data.isEmpty else {
+                        throw ProviderError.upstream(data.isEmpty && code == 200 ? "cover empty body" : "cover HTTP \(code)")
+                    }
+                    return try CoverCrypto.decrypt(data, kind: CoverCrypto.kind(for: targetStr))
                 }
-                for (k, v) in hdrs { req.setValue(v, forHTTPHeaderField: k) }
-                let (data, resp) = try await session.data(for: req)
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                guard (200..<300).contains(code), !data.isEmpty else { throw ProviderError.upstream(data.isEmpty && code == 200 ? "cover empty body" : "cover HTTP \(code)") }
-                let decoded = try CoverCrypto.decrypt(data, kind: CoverCrypto.kind(for: url))
+                let decoded: Data
+                do {
+                    decoded = try await fetch(url, u)
+                } catch {
+                    guard u.host?.lowercased() == "fourhoi.mrstcdn.store",
+                          var comps = URLComponents(url: u, resolvingAgainstBaseURL: false) else {
+                        throw error
+                    }
+                    comps.host = "fourhoi.com"
+                    guard let fallbackURL = comps.url else { throw error }
+                    decoded = try await fetch(fallbackURL.absoluteString, fallbackURL)
+                }
                 try? decoded.write(to: disk, options: .atomic)
                 return decoded
             }

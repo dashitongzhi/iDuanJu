@@ -44,18 +44,13 @@ struct MissAVProvider: SiteProvider {
         return path + (path.contains("?") ? "&" : "?") + "page=\(page)"
     }
 
-    /// GET on the probed mirror; if it stops answering (or turns into a challenge) re-probe once.
+    /// GET starting from the current mirror, rotating across all remaining mirrors on failure/timeout.
     private func get(_ path: String, ttl: TimeInterval = 120) async throws -> SiteHTTP.Response {
         let base = try await MissAVSite.shared.current()
-        do {
-            return try await SiteHTTP.shared.get(source, mirrors: [base], path: path, headers: Self.headers, ttl: ttl)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            let next = try await MissAVSite.shared.current(invalidating: base)
-            guard next != base else { throw error }
-            return try await SiteHTTP.shared.get(source, mirrors: [next], path: path, headers: Self.headers, ttl: ttl)
-        }
+        let mirrors = [base] + Self.mirrors.filter { $0 != base }
+        let r = try await SiteHTTP.shared.get(source, mirrors: mirrors, path: path, headers: Self.headers, ttl: ttl)
+        if r.base != base { await MissAVSite.shared.prefer(r.base) }
+        return r
     }
 
     func list(_ c: SiteCategory, page: Int) async throws -> HGPage {
@@ -180,23 +175,54 @@ struct MissAVProvider: SiteProvider {
         return out
     }
 
+    static func streamHeaders(forHost host: String, site: String) -> [String: String] {
+        let origin = (host.hasSuffix("surrit.com") && (site.contains("missav.fans") || site.contains("missav.media")))
+            ? "https://missav.ws"
+            : site
+        return ["Referer": origin + "/", "Origin": origin, "User-Agent": DramaSource.missav.userAgent]
+    }
+
     /// 1080P/720P/480P/360P variants that actually answer across candidate CDN hosts, plus the master as 自动.
     static func streams(uuid: String, site: String, preferredHost: String? = nil) async -> [HGStream] {
-        let hdr = ["Referer": site + "/", "Origin": site, "User-Agent": DramaSource.missav.userAgent]
+        let candidates: [String?] = preferredHost?.lowercased().hasSuffix("mrstcdn.store") == true
+            ? ["c.surrit.com", preferredHost, Self.videoHost]
+            : [preferredHost, "c.surrit.com", Self.videoHost]
         var hosts: [String] = []
-        for candidate in [preferredHost, "c.surrit.com", Self.videoHost] {
+        for candidate in candidates {
             guard let host = candidate?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                   !host.isEmpty, !hosts.contains(host) else { continue }
             hosts.append(host)
         }
+        if hosts.isEmpty { return [] }
+        let fastStreams = await withTaskGroup(of: [HGStream].self, returning: [HGStream].self) { g in
+            for (index, host) in hosts.enumerated() {
+                let hdr = streamHeaders(forHost: host, site: site)
+                let root = "https://\(host)/\(uuid)"
+                let masterURL = "\(root)/playlist.m3u8"
+                g.addTask {
+                    if index > 0 {
+                        try? await Task.sleep(for: .milliseconds(150 * index))
+                    }
+                    guard !Task.isCancelled,
+                          let master = try? await SiteHTTP.shared.probe(masterURL, headers: hdr, timeout: 4) else {
+                        return []
+                    }
+                    return streamsFromMaster(master, root: root, headers: hdr)
+                }
+            }
+            for await result in g {
+                if !result.isEmpty {
+                    g.cancelAll()
+                    return result
+                }
+            }
+            return []
+        }
+        if !fastStreams.isEmpty { return fastStreams }
         let fixed = [1080, 720, 480, 360]
         for host in hosts {
+            let hdr = streamHeaders(forHost: host, site: site)
             let root = "https://\(host)/\(uuid)"
-            let masterURL = "\(root)/playlist.m3u8"
-            if let master = try? await SiteHTTP.shared.probe(masterURL, headers: hdr, timeout: 4) {
-                let fast = streamsFromMaster(master, root: root, headers: hdr)
-                if !fast.isEmpty { return fast }
-            }
             var ok: [Int: String] = [:]
             await withTaskGroup(of: (Int, String, String?).self) { g in
                 for height in fixed {
@@ -301,7 +327,7 @@ actor MissAVSite {
         if let bad, picked == bad { picked = nil; UserDefaults.standard.removeObject(forKey: Self.key); await SiteHTTP.shared.clearPreferred() }
         if let picked { return picked }
         if let probing { return try await probing.value.site }
-        let t = Task { try await Self.probeAll() }
+        let t = Task { try await Self.probeAll(excluding: bad) }
         probing = t
         defer { probing = nil }
         let result = try await t.value
@@ -344,11 +370,12 @@ actor MissAVSite {
     }
 
     /// Happy Eyeballs staggered concurrent mirror race; returns the first healthy mirror immediately.
-    private static func probeAll(solved: Bool = false) async throws -> ProbeResult {
+    private static func probeAll(solved: Bool = false, excluding bad: String? = nil) async throws -> ProbeResult {
         var rep: [String: String] = [:]
         var challengedByIdx: (Int, String)?
+        let candidates = MissAVProvider.mirrors.filter { $0 != bad } + (bad.map { MissAVProvider.mirrors.contains($0) ? [$0] : [] } ?? [])
         let winner: MirrorOutcome? = await withTaskGroup(of: MirrorOutcome?.self) { g in
-            for (i, base) in MissAVProvider.mirrors.enumerated() {
+            for (i, base) in candidates.enumerated() {
                 g.addTask {
                     if i > 0 { try? await Task.sleep(for: .milliseconds(i * 180)) }
                     guard !Task.isCancelled else { return nil }

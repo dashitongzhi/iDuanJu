@@ -240,6 +240,8 @@ final class SiteParsingTests: XCTestCase {
             "https://c.surrit.com/2ba5ef29-fbef-4950-8043-ab1bd9c039f9/playlist.m3u8",
         ])
         XCTAssertEqual(streams[0].headers, hdr)
+        XCTAssertEqual(MissAVProvider.streamHeaders(forHost: "c.surrit.com", site: "https://missav.media")["Referer"], "https://missav.ws/")
+        XCTAssertEqual(MissAVProvider.streamHeaders(forHost: "c.surrit.com", site: "https://missav.ai")["Referer"], "https://missav.ai/")
     }
 }
 
