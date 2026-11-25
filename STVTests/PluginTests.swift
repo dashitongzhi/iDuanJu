@@ -269,11 +269,20 @@ final class PluginTests: XCTestCase {
 
     func testBundledPluginsValidate() throws {
         let b = PluginInstaller.bundled()
-        XCTAssertEqual(Set(b.map(\.manifest.id)), ["com.idj.bundled.manga18fx", "com.idj.bundled.komikindo", "com.idj.bundled.jm18comic", "com.idj.bundled.picacg", "com.idj.bundled.ehentai"])
+        let expected: Set<String> = [
+            "com.idj.bundled.manga18fx", "com.idj.bundled.komikindo", "com.idj.bundled.jm18comic",
+            "com.idj.bundled.picacg", "com.idj.bundled.ehentai",
+            "com.idj.bundled.91porn", "com.idj.bundled.eporner", "com.idj.bundled.hanime1",
+            "com.idj.bundled.hqporner", "com.idj.bundled.jable", "com.idj.bundled.missav",
+            "com.idj.bundled.pornhub", "com.idj.bundled.redtube", "com.idj.bundled.xnxx",
+            "com.idj.bundled.xvideos", "com.idj.bundled.youporn",
+        ]
+        XCTAssertEqual(Set(b.map(\.manifest.id)), expected)
         for x in b {
             XCTAssertTrue(x.manifest.adult, "\(x.name) must sit behind the adult switch")
             let p = try PluginInstaller.prepare(bundle: x.data, origin: "test")
-            XCTAssertTrue(Set(p.exported).isSuperset(of: ["home", "category", "search", "detail", "pages"]), "\(x.name): \(p.exported)")
+            let tail = x.manifest.type == .comic ? "pages" : "play"
+            XCTAssertTrue(Set(p.exported).isSuperset(of: ["home", "category", "search", "detail", tail]), "\(x.name): \(p.exported)")
         }
     }
 
