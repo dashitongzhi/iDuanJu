@@ -178,6 +178,50 @@ final class SiteParsingTests: XCTestCase {
         XCTAssertEqual(HQPornerProvider.streams(src).map(\.url), ["https://s10.bigcdn.cc/a/1080.mp4", "https://s10.bigcdn.cc/a/360.mp4"])
         XCTAssertEqual(HQPornerProvider.streams(src)[0].quality, "1080p · MP4")
     }
+
+    // MARK: MissAV mirrors, multi/nested unpacker & streamSource
+
+    func testMissAVMirrorsAndStreamSourceParsing() {
+        XCTAssertEqual(
+            Array(MissAVProvider.mirrors.prefix(4)),
+            ["https://missav.ws", "https://missav.ai", "https://missav123.com", "https://missav.live"]
+        )
+        XCTAssertTrue(MissAVProvider.mirrors.contains("https://missav.fans"))
+        XCTAssertTrue(MissAVProvider.mirrors.contains("https://missav.media"))
+
+        // 1) Multiple eval(...) blocks inside a single <script> tag + 1280x720/video.m3u8 format
+        let uuid1 = "0c73d32d-45a1-411c-9c38-d20308920041"
+        let multiHTML = #"""
+        <script>
+        eval(function(p,a,c,k,e,d){return p}('0=\'1\';',2,2,'ad|none'.split('|')));
+        eval(function(p,a,c,k,e,d){return p}('0=\'1://2.3.4/5/6/7.8\';',9,9,'source1280|https|surrit|mrstcdn|store|\#(uuid1)|1280x720|video|m3u8'.split('|')));
+        </script>
+        """#
+        let multiUnpacked = JSUnpacker.unpackedScripts(multiHTML)
+        XCTAssertEqual(multiUnpacked.count, 2)
+        let s1 = MissAVProvider.streamSource(multiHTML)
+        XCTAssertEqual(s1?.host, "surrit.mrstcdn.store")
+        XCTAssertEqual(s1?.uuid, uuid1)
+
+        // 2) Nested double-packed eval(...) + BunnyCDN 720p/video.m3u8
+        let uuid2 = "2ba5ef29-fbef-4950-8043-ab1bd9c039f9"
+        let nestedHTML = #"""
+        <script>eval(function(p,a,c,k,e,d){return p}('y(z(p,a,c,k,e,d){return p}(\'0="1://2/3/4/5.6";\',7,7,\'source|https|vz-9829fa66-ff8.b-cdn.net|\#(uuid2)|720p|video|m3u8\'.split(\'|\')))',36,36,'||||||||||||||||||||||||||||||||||eval|function'.split('|')))</script>
+        """#
+        let nestedUnpacked = JSUnpacker.unpackedScripts(nestedHTML)
+        XCTAssertEqual(nestedUnpacked.count, 2)
+        let s2 = MissAVProvider.streamSource(nestedHTML)
+        XCTAssertEqual(s2?.host, "vz-9829fa66-ff8.b-cdn.net")
+        XCTAssertEqual(s2?.uuid, uuid2)
+
+        // 3) Standard c.surrit.com playlist.m3u8 packed script
+        let playlistHTML = #"""
+        <script>eval(function(p,a,c,k,e,d){return p}('0="1://2/3/4.5";',6,6,'source|https|c.surrit.com|\#(uuid2)|playlist|m3u8'.split('|')))</script>
+        """#
+        let s3 = MissAVProvider.streamSource(playlistHTML)
+        XCTAssertEqual(s3?.host, "c.surrit.com")
+        XCTAssertEqual(s3?.uuid, uuid2)
+    }
 }
 
 /// Live reachability/stream table (`TEST_RUNNER_STV_LIVE_SITES=1`). Prints one row per site; asserts only

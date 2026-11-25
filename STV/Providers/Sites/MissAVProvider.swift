@@ -6,8 +6,15 @@ import Foundation
 /// behaviour of those sites (as also used by the "MissAV_TuT" Forward widget); no code is copied from it.
 struct MissAVProvider: SiteProvider {
     let source = DramaSource.missav
-    /// Probe order. `.fans` / `.media` currently answer without Cloudflare; the classic domains are kept as fallbacks.
-    static let mirrors = ["https://missav.fans", "https://missav.media", "https://missav.ai", "https://missav.ws", "https://missav.live"]
+    /// Probe order. Official domains first (proxy-friendly); `.fans` / `.media` kept as fallbacks.
+    static let mirrors = [
+        "https://missav.ws",
+        "https://missav.ai",
+        "https://missav123.com",
+        "https://missav.live",
+        "https://missav.fans",
+        "https://missav.media",
+    ]
     /// iPhone Safari UA the mirrors serve plain HTML to (also used by the verify sheet so `cf_clearance` matches).
     static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
     static let probePath = "/dm539/cn/new"
@@ -93,10 +100,13 @@ struct MissAVProvider: SiteProvider {
         return HGPage(items: items, hasMore: !items.isEmpty && more, nextOffset: page + 1)
     }
 
-    private func page(_ s: HGSeries) async throws -> SiteHTTP.Response {
+    private static func detailPath(for s: HGSeries) -> String {
         // Stored URLs may point at an older mirror; only the path is reused.
-        let path = s.page.flatMap(HTML.sitePath) ?? "/cn/\(s.seriesId)"
-        return try await get(path, ttl: 600)
+        s.page.flatMap(HTML.sitePath) ?? "/cn/\(s.seriesId)"
+    }
+
+    private func page(_ s: HGSeries) async throws -> SiteHTTP.Response {
+        try await get(Self.detailPath(for: s), ttl: 600)
     }
 
     func detail(_ s: HGSeries) async throws -> HGSeriesDetail {
@@ -125,61 +135,111 @@ struct MissAVProvider: SiteProvider {
                               tags: Array(tags.prefix(16)), episodeLabel: s.duration > 0 ? Fmt.clock(s.duration) : "长视频")
     }
 
-    /// Video UUID from the unpacked player script (`https://surrit.<host>/<uuid>/playlist.m3u8`).
-    static func videoUUID(_ h: String) -> String? {
+    /// Video CDN host and UUID from the unpacked player script (supports BunnyCDN `*.b-cdn.net`, `c.surrit.com`, and `surrit.*`).
+    static func streamSource(_ h: String) -> (host: String, uuid: String)? {
         let uuid = "([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
         for js in JSUnpacker.unpackedScripts(h) {
-            if let m = HTML.groups("https?://surrit\\.[a-z0-9.]+/\(uuid)/", js) { return m[1].lowercased() }
+            if let m = HTML.groups("https?://([a-z0-9.-]+)/\(uuid)/(?:playlist|[0-9]+(?:x[0-9]+|p)/video|[^\"'\\s\\\\]+)\\.m3u8", js) {
+                return (m[1].lowercased(), m[2].lowercased())
+            }
+            if let m = HTML.groups("https?://([a-z0-9.-]*surrit\\.[a-z0-9.]+)/\(uuid)/", js) {
+                return (m[1].lowercased(), m[2].lowercased())
+            }
         }
-        return HTML.groups("surrit\\.[a-z0-9.]+/\(uuid)/", h)?[1].lowercased()
+        if let m = HTML.groups("https?:\\\\?/\\\\?/([a-z0-9.-]+)\\\\?/\(uuid)\\\\?/(?:playlist|[0-9]+(?:x[0-9]+|p)\\\\?/video)\\.m3u8", h) {
+            return (m[1].lowercased(), m[2].lowercased())
+        }
+        if let m = HTML.groups("([a-z0-9.-]*surrit\\.[a-z0-9.]+)\\\\?/\(uuid)\\\\?/", h) {
+            return (m[1].lowercased(), m[2].lowercased())
+        }
+        return nil
+    }
+
+    static func videoUUID(_ h: String) -> String? {
+        streamSource(h)?.uuid
     }
 
     static func isPlaylist(_ text: String) -> Bool {
         text.contains("#EXTM3U") && (text.contains("#EXTINF") || text.contains("#EXT-X-STREAM-INF") || text.contains("#EXT-X-TARGETDURATION"))
     }
 
-    /// 1080P/720P/480P/360P variants that actually answer on surrit.mrstcdn.store, plus the master as 自动.
-    static func streams(uuid: String, site: String) async -> [HGStream] {
+    /// 1080P/720P/480P/360P variants that actually answer across candidate CDN hosts, plus the master as 自动.
+    static func streams(uuid: String, site: String, preferredHost: String? = nil) async -> [HGStream] {
         let hdr = ["Referer": site + "/", "Origin": site, "User-Agent": DramaSource.missav.userAgent]
-        let root = "https://\(videoHost)/\(uuid)"
+        var hosts: [String] = []
+        for candidate in [preferredHost, Self.videoHost, "c.surrit.com"] {
+            guard let host = candidate?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !host.isEmpty, !hosts.contains(host) else { continue }
+            hosts.append(host)
+        }
         let fixed = [1080, 720, 480, 360]
-        let probes: [(Int, String)] = [(0, "\(root)/playlist.m3u8")] + fixed.map { ($0, "\(root)/\($0)p/video.m3u8") }
-        var ok: [Int: String] = [:]
-        var master = ""
-        await withTaskGroup(of: (Int, String, String?).self) { g in
-            for (height, url) in probes {
-                g.addTask {
-                    let t = try? await SiteHTTP.shared.probe(url, headers: hdr, timeout: 6)
-                    return (height, url, t)
+        for host in hosts {
+            let root = "https://\(host)/\(uuid)"
+            let probes: [(Int, String)] = [(0, "\(root)/playlist.m3u8")] + fixed.map { ($0, "\(root)/\($0)p/video.m3u8") }
+            var ok: [Int: String] = [:]
+            var master = ""
+            await withTaskGroup(of: (Int, String, String?).self) { g in
+                for (height, url) in probes {
+                    g.addTask {
+                        let t = try? await SiteHTTP.shared.probe(url, headers: hdr, timeout: 6)
+                        return (height, url, t)
+                    }
+                }
+                for await (height, url, text) in g {
+                    guard let text, isPlaylist(text) else { continue }
+                    if height == 0 { master = text } else { ok[height] = url }
                 }
             }
-            for await (height, url, text) in g {
-                guard let text, isPlaylist(text) else { continue }
-                if height == 0 { master = text } else { ok[height] = url }
+            // Heights listed in the master but not in the fixed probe set (e.g. 540p) are trusted from the master.
+            if !master.isEmpty, let base = URL(string: "\(root)/playlist.m3u8") {
+                for v in HLSPlaylist.variants(master, base.absoluteString) {
+                    let height = v.height
+                    guard height > 0, ok[height] == nil, !fixed.contains(height) else { continue }
+                    ok[height] = v.url
+                }
             }
-        }
-        // Heights listed in the master but not in the fixed probe set (e.g. 540p) are trusted from the master.
-        if !master.isEmpty, let base = URL(string: "\(root)/playlist.m3u8") {
-            for v in HLSPlaylist.variants(master, base.absoluteString) {
-                let height = v.height
-                guard height > 0, ok[height] == nil, !fixed.contains(height) else { continue }
-                ok[height] = v.url
+            var out = ok.keys.sorted(by: >).map { h in
+                HGStream(streamId: "missav-\(h)p", quality: "\(h)P", url: ok[h]!, key: "", height: h, kind: .hls, headers: hdr)
             }
+            if !master.isEmpty {
+                out.append(HGStream(streamId: "missav-auto", quality: "自动", url: "\(root)/playlist.m3u8", key: "", kind: .hls, headers: hdr))
+            }
+            if !out.isEmpty { return out }
         }
-        var out = ok.keys.sorted(by: >).map { h in
-            HGStream(streamId: "missav-\(h)p", quality: "\(h)P", url: ok[h]!, key: "", height: h, kind: .hls, headers: hdr)
-        }
-        if !master.isEmpty {
-            out.append(HGStream(streamId: "missav-auto", quality: "自动", url: "\(root)/playlist.m3u8", key: "", kind: .hls, headers: hdr))
-        }
-        return out
+        return []
     }
 
     func resolve(_ s: HGSeries, _ ep: HGEpisode) async throws -> HGResolvedVideo {
-        let r = try await page(s)
-        guard let uuid = Self.videoUUID(r.text) else { throw SiteError.parse("MissAV 页面里没有找到视频 ID（打包脚本可能已改版）") }
-        let list = await Self.streams(uuid: uuid, site: r.base)
-        guard let first = list.first else { throw ProviderError.upstream("MissAV 视频 CDN（\(Self.videoHost)）无响应") }
+        let path = Self.detailPath(for: s)
+        var r = try await page(s)
+        var src = Self.streamSource(r.text)
+        var tried = 1
+        if src == nil {
+            SiteLog.add("[MissAV] 未找到视频 ID · \(r.url) · len=\(r.text.count) · title=\(CFDetect.title(r.text))")
+            for mirror in Self.mirrors where mirror != r.base {
+                tried += 1
+                do {
+                    let alt = try await SiteHTTP.shared.get(source, mirrors: [mirror], path: path, headers: Self.headers, ttl: 0)
+                    if let found = Self.streamSource(alt.text) {
+                        r = alt
+                        src = found
+                        await MissAVSite.shared.prefer(mirror)
+                        SiteLog.add("[MissAV] 切换镜像成功 \(mirror)")
+                        break
+                    }
+                    SiteLog.add("[MissAV] 镜像仍无视频 ID · \(alt.url) · len=\(alt.text.count) · title=\(CFDetect.title(alt.text))")
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    SiteLog.add("[MissAV] 镜像切换失败 \(mirror) · \(error.localizedDescription)")
+                }
+            }
+        }
+        guard let src else {
+            throw SiteError.parse("MissAV 页面里没有找到视频 ID（已尝试 \(tried) 个镜像，可在「站点诊断日志」查看详情）")
+        }
+        let list = await Self.streams(uuid: src.uuid, site: r.base, preferredHost: src.host)
+        guard let first = list.first else { throw ProviderError.upstream("MissAV 视频 CDN（\(src.host)）无响应") }
         return HGResolvedVideo(vid: s.seriesId, url: first.url, key: nil, duration: Double(s.duration), expiresAt: nil, err: nil, streams: list)
     }
 }
@@ -188,11 +248,17 @@ struct MissAVProvider: SiteProvider {
 /// The pick is cached in memory and in UserDefaults; Cloudflare is only surfaced when every mirror is behind it.
 actor MissAVSite {
     static let shared = MissAVSite()
-    private static let key = "stv.missav.site"
+    private static let key = "stv.missav.site.v2"
     private var picked: String? = UserDefaults.standard.string(forKey: key).flatMap { MissAVProvider.mirrors.contains($0) ? $0 : nil }
     private var probing: Task<ProbeResult, Error>?
     /// Last probe result per mirror, for 片源管理 / debugging.
     private(set) var report: [String: String] = [:]
+
+    func prefer(_ site: String) {
+        guard MissAVProvider.mirrors.contains(site) else { return }
+        picked = site
+        UserDefaults.standard.set(site, forKey: Self.key)
+    }
 
     static func looksLikeList(_ html: String) -> Bool {
         guard !isChallenge(html) else { return false }
