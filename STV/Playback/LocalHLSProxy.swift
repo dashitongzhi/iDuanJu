@@ -39,7 +39,11 @@ final class LocalHLSProxy: @unchecked Sendable {
     private var routes: [String: Route] = [:]
     private let session: URLSession = {
         let c = URLSessionConfiguration.default
-        c.timeoutIntervalForRequest = 20
+        c.timeoutIntervalForRequest = 12
+        c.timeoutIntervalForResource = 45
+        c.httpMaximumConnectionsPerHost = 12
+        c.urlCache = nil
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
         c.httpCookieStorage = .shared
         return URLSession(configuration: c)
     }()
@@ -67,6 +71,61 @@ final class LocalHLSProxy: @unchecked Sendable {
             guard let response=HTTPURLResponse(url:r.url,statusCode:r.status,httpVersion:nil,headerFields:r.headers) else{throw URLError(.badServerResponse)}
             return(r.body,response as URLResponse)
         }.value
+    }
+
+    private static func makeRequest(_ url: URL, headers: [String: String], range: ClosedRange<Int>? = nil) -> URLRequest {
+        var r = URLRequest(url: url)
+        r.assumesHTTP3Capable = false
+        r.cachePolicy = .reloadIgnoringLocalCacheData
+        for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
+        if r.value(forHTTPHeaderField: "User-Agent") == nil { r.setValue(SiteHTTP.userAgent, forHTTPHeaderField: "User-Agent") }
+        if let rg = range { r.setValue("bytes=\(rg.lowerBound)-\(rg.upperBound)", forHTTPHeaderField: "Range") }
+        return r
+    }
+
+    private static func isTransient(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .timedOut, .networkConnectionLost, .cannotConnectToHost,
+             .notConnectedToInternet, .secureConnectionFailed, .cannotFindHost, .dnsLookupFailed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func fetchWithRetry(maxAttempts: Int = 2, perform: () async throws -> (Data, URLResponse)) async throws -> (Data, URLResponse) {
+        var attempt = 0
+        while true {
+            do {
+                let (d, resp) = try await perform()
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (status == 502 || status == 503 || status == 504), attempt + 1 < maxAttempts {
+                    attempt += 1
+                    try? await Task.sleep(for: .milliseconds(250))
+                    try Task.checkCancellation()
+                    continue
+                }
+                return (d, resp)
+            } catch {
+                if attempt + 1 < maxAttempts, Self.isTransient(error) {
+                    attempt += 1
+                    try? await Task.sleep(for: .milliseconds(250))
+                    try Task.checkCancellation()
+                    continue
+                }
+                throw error
+            }
+        }
+    }
+
+    private func fetchWithRetry(_ req: URLRequest, route: Route?, maxAttempts: Int = 2) async throws -> (Data, URLResponse) {
+        try await Self.fetchWithRetry(maxAttempts: maxAttempts) {
+            if let route {
+                return try await data(for: req, route: route)
+            }
+            return try await session.data(for: req)
+        }
     }
 
     /// Proxy URL for an upstream m3u8 (nil if the listener can't start).
@@ -152,11 +211,8 @@ final class LocalHLSProxy: @unchecked Sendable {
     private func makePrefetcher(_ token: String, _ budget: Int, _ headers: [String: String], _ strip: Bool) -> Prefetcher {
         let session = self.session
         return Prefetcher(token: token, budget: budget, headers: headers) { unit, headers in
-            var r = URLRequest(url: unit.url)
-            for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
-            if r.value(forHTTPHeaderField: "User-Agent") == nil { r.setValue(SiteHTTP.userAgent, forHTTPHeaderField: "User-Agent") }
-            if let rg = unit.range { r.setValue("bytes=\(rg.lowerBound)-\(rg.upperBound)", forHTTPHeaderField: "Range") }
-            let (d, resp) = try await session.data(for:r)
+            let r = Self.makeRequest(unit.url, headers: headers, range: unit.range)
+            let (d, resp) = try await Self.fetchWithRetry { try await session.data(for: r) }
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(status) else { throw URLError(.badServerResponse) }
             if let rg = unit.range, status == 200, d.count > rg.count { // server ignored Range
@@ -288,11 +344,9 @@ final class LocalHLSProxy: @unchecked Sendable {
             do { return reply(c, 200, "video/mp2t", try await pf.data(for: unit.key, fallback: unit)) }
             catch { return reply(c, 502, "text/plain", Data(error.localizedDescription.utf8)) }
         }
-        var r = URLRequest(url: url)
-        for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
-        if r.value(forHTTPHeaderField: "User-Agent") == nil { r.setValue(SiteHTTP.userAgent, forHTTPHeaderField: "User-Agent") }
+        let r = Self.makeRequest(url, headers: headers)
         do {
-            let (d, resp) = try await data(for:r,route:rt)
+            let (d, resp) = try await fetchWithRetry(r, route: rt)
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(status) else { return reply(c, 502, "text/plain", Data("upstream \(status)".utf8)) }
             let final = resp.url ?? url
@@ -339,10 +393,7 @@ final class LocalHLSProxy: @unchecked Sendable {
         #if DEBUG
         if Self.fault == "probe" { throw URLError(.cannotConnectToHost) }
         #endif
-        var r = URLRequest(url: url)
-        for (k, v) in rt.headers { r.setValue(v, forHTTPHeaderField: k) }
-        if r.value(forHTTPHeaderField: "User-Agent") == nil { r.setValue(SiteHTTP.userAgent, forHTTPHeaderField: "User-Agent") }
-        r.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+        let r = Self.makeRequest(url, headers: rt.headers, range: 0...1)
         // One retry: a single dropped probe would otherwise fail the whole item (-1008 "resource unavailable").
         var probe: (Data, URLResponse)?
         for attempt in 0..<2 where probe == nil {
@@ -463,10 +514,7 @@ final class LocalHLSProxy: @unchecked Sendable {
     }
 
     private func fetchRange(_ url: URL, _ rg: ClosedRange<Int>, _ headers: [String: String],guardedRoute:Route?=nil) async throws -> Data {
-        var r = URLRequest(url: url)
-        for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
-        if r.value(forHTTPHeaderField: "User-Agent") == nil { r.setValue(SiteHTTP.userAgent, forHTTPHeaderField: "User-Agent") }
-        r.setValue("bytes=\(rg.lowerBound)-\(rg.upperBound)", forHTTPHeaderField: "Range")
+        let r = Self.makeRequest(url, headers: headers, range: rg)
         let (d, resp):(Data,URLResponse)
         if let rt=guardedRoute{(d,resp)=try await data(for:r,route:rt)}else{(d,resp)=try await session.data(for:r)}
         guard let h = resp as? HTTPURLResponse, (200..<300).contains(h.statusCode) else { throw URLError(.badServerResponse) }
@@ -522,14 +570,23 @@ final class LocalHLSProxy: @unchecked Sendable {
     /// Drop junk in front of the first MPEG-TS sync byte that repeats on a 188-byte stride 5×.
     /// Plain TS (already starting with 0x47) is returned unchanged.
     static func stripFakeHeader(_ data: Data) -> Data {
-        let d = [UInt8](data)
-        guard d.count > 188 * 5, d[0] != 0x47 else { return data }
-        let limit = min(d.count - 188 * 4 - 1, 8000)
+        guard data.count > 188 * 5, data.first != 0x47 else { return data }
+        let limit = min(data.count - 188 * 4 - 1, 8000)
         guard limit > 0 else { return data }
-        for i in 0..<limit where d[i] == 0x47 {
-            if (1..<5).allSatisfy({ d[i + 188 * $0] == 0x47 }) { return Data(d[i...]) }
+        let offset: Int? = data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            for i in 0..<limit where base[i] == 0x47 {
+                if base[i + 188] == 0x47,
+                   base[i + 376] == 0x47,
+                   base[i + 564] == 0x47,
+                   base[i + 752] == 0x47 {
+                    return i
+                }
+            }
+            return nil
         }
-        return data
+        guard let offset else { return data }
+        return data.subdata(in: offset..<data.count)
     }
 
     static func b64(_ s: String) -> String {

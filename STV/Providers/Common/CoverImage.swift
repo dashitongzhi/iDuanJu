@@ -152,6 +152,7 @@ actor CoverStore {
             let task = Task<Data, Error> {
                 func fetch(_ targetStr: String, _ targetURL: URL) async throws -> Data {
                     var req = URLRequest(url: targetURL)
+                    req.assumesHTTP3Capable = false
                     req.setValue(HuangguoClient.userAgent, forHTTPHeaderField: "User-Agent")
                     var hdrs = CoverHeaders.for(url: targetStr).merging(headers) { _, given in given }
                     if CoverCrypto.kind(for: targetStr) == .legacyXOR {

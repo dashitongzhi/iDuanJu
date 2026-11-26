@@ -128,4 +128,17 @@ final class ProxyMP4RouteTests: XCTestCase {
         XCTAssertEqual(TDStreamSession.playableMime("video/webm"), "video/mp4")
         XCTAssertEqual(TDStreamSession.playableMime("video/quicktime"), "video/quicktime")
     }
+
+    func testStripFakeHeaderFastPathAndPrefixRemoval() {
+        var plainTS = Data(count: 188 * 6)
+        for i in 0..<6 { plainTS[i * 188] = 0x47 }
+        XCTAssertEqual(LocalHLSProxy.stripFakeHeader(plainTS), plainTS)
+
+        let prefix = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01])
+        let wrapped = prefix + plainTS
+        XCTAssertEqual(LocalHLSProxy.stripFakeHeader(wrapped), plainTS)
+
+        let shortData = Data([0x00, 0x47, 0x01, 0x02])
+        XCTAssertEqual(LocalHLSProxy.stripFakeHeader(shortData), shortData)
+    }
 }

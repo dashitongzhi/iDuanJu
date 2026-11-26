@@ -17,7 +17,7 @@ enum BufferSettings {
     /// Total on-disk cap across streams (LRU), and the free-space floor below which we stop and purge.
     static let cacheCap: Int64 = 2 * 1_073_741_824
     static let lowStorage: Int64 = 1_073_741_824
-    static let concurrency = 3
+    static let concurrency = 4
     static let mp4Chunk = 2 * 1_048_576
 }
 
@@ -237,19 +237,48 @@ final class Prefetcher: @unchecked Sendable {
         return d
     }
 
-    /// Serve a unit: cache → in-flight download → fresh download (stored either way).
+    /// Serve a unit: cache → in-flight download → fresh download (deduplicated per unit index, stored either way).
     func data(for key: String, fallback: PrefetchUnit) async throws -> Data {
         if let d = cached(key) { return d }
+        let runningTask: Task<Data, Error>?
         lock.lock()
-        let i = index[key]
-        let running = i.flatMap { inFlight[$0] }
+        if let i = index[key] {
+            if let existing = inFlight[i] {
+                runningTask = existing
+            } else if !stopped {
+                runningTask = enqueueLocked(index: i, unit: units.indices.contains(i) ? units[i] : fallback)
+            } else {
+                runningTask = nil
+            }
+        } else {
+            runningTask = nil
+        }
         lock.unlock()
-        if let running, let d = try? await running.value { return d }
+        if let runningTask {
+            return try await runningTask.value
+        }
         let d = try await fetch(fallback, headers)
         store.put(token, key, d)
-        lock.lock(); if let i { sizes[i] = d.count }; lock.unlock()
+        lock.lock(); if let i = index[key] { sizes[i] = d.count }; lock.unlock()
         pump()
         return d
+    }
+
+    private func enqueueLocked(index i: Int, unit u: PrefetchUnit) -> Task<Data, Error> {
+        let token = self.token, store = self.store, fetch = self.fetch, headers = self.headers
+        let task = Task<Data, Error> { [weak self] in
+            var ok = false
+            defer { self?.finish(i, ok: ok) }
+            if let d = store.get(token, u.key) { self?.record(i, d.count); ok = true; return d }
+            let d = try await fetch(u, headers)
+            try Task.checkCancellation()
+            store.put(token, u.key, d)
+            self?.record(i, d.count)
+            ok = true
+            return d
+        }
+        inFlight[i] = task
+        return task
     }
 
     private func pump() {
@@ -265,19 +294,7 @@ final class Prefetcher: @unchecked Sendable {
                                          budget: budget, concurrency: BufferSettings.concurrency, estimate: estimate,
                                          skip: Set(failures.filter { $0.value >= 2 }.keys))
         for i in picks {
-            let u = units[i]
-            let token = self.token, store = self.store, fetch = self.fetch, headers = self.headers
-            inFlight[i] = Task { [weak self] in
-                var ok = false
-                defer { self?.finish(i, ok: ok) }
-                if let d = store.get(token, u.key) { self?.record(i, d.count); ok = true; return d }
-                let d = try await fetch(u, headers)
-                try Task.checkCancellation()
-                store.put(token, u.key, d)
-                self?.record(i, d.count)
-                ok = true
-                return d
-            }
+            _ = enqueueLocked(index: i, unit: units[i])
         }
         lock.unlock()
     }
