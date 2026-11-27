@@ -1,0 +1,81 @@
+{
+ "manifest": {
+  "schema": 1,
+  "id": "com.idj.bundled.ehentai",
+  "name": "E-Hentai / ExHentai",
+  "version": "1.0.0",
+  "author": {
+   "name": "i短剧"
+  },
+  "description": "E-Hentai 与 ExHentai（里站）漫画客户端插件。支持独立浏览器登录、我的收藏、关注、热门榜单与按页懒加载解析大图。",
+  "type": "comic",
+  "adult": true,
+  "language": [
+   "zh",
+   "ja",
+   "en"
+  ],
+  "minAppVersion": "1.5",
+  "entry": "main.js",
+  "permissions": {
+   "http": [
+    "e-hentai.org",
+    "exhentai.org",
+    "forums.e-hentai.org",
+    "api.e-hentai.org"
+   ],
+   "media": [
+    "*.e-hentai.org",
+    "*.exhentai.org",
+    "*.hath.network",
+    "e-hentai.org",
+    "exhentai.org",
+    "ehgt.org",
+    "*.ehgt.org"
+   ],
+   "cloudflare": true,
+   "storage": true,
+   "login": true
+  },
+  "capabilities": [
+   "home",
+   "category",
+   "search",
+   "detail",
+   "pages",
+   "resolveImage"
+  ],
+  "settings": [
+   {
+    "key": "site",
+    "name": "站点",
+    "type": "select",
+    "default": "自动（已登录优先里站）",
+    "options": [
+     "自动（已登录优先里站）",
+     "E-Hentai (表站)",
+     "ExHentai (里站)"
+    ]
+   },
+   {
+    "key": "f_cats",
+    "name": "分类过滤",
+    "type": "select",
+    "default": "全部",
+    "options": [
+     "全部",
+     "仅 Manga / Doujinshi",
+     "排除 Non-H"
+    ]
+   }
+  ],
+  "integrity": {
+   "files": {
+    "main.js": "sha256-YCHdj5LqK1ZzhAqiwgo386CN0ZvfQ2cJMXJZC+Ci8ts="
+   }
+  }
+ },
+ "files": {
+  "main.js": "// E-Hentai / ExHentai · i短剧 idj1 漫画插件\nconst EH_BASE = 'https://e-hentai.org';\nconst EX_BASE = 'https://exhentai.org';\nconst LOGIN_URL = 'https://forums.e-hentai.org/index.php?act=Login&CODE=00';\n\nfunction clean(t) { return String(t || '').replace(/\\s+/g, ' ').trim(); }\n\nfunction siteMode() {\n  const s = String(host.settings.site || '');\n  if (s.includes('ExHentai')) return 'ex';\n  if (s.includes('E-Hentai')) return 'eh';\n  return 'auto';\n}\n\nfunction catMask() {\n  const f = String(host.settings.f_cats || '');\n  if (f.includes('Manga')) return '1017';\n  if (f.includes('Non-H')) return '256';\n  return '';\n}\n\nfunction isSadPandaOrLogin(res) {\n  const url = String((res && res.url) || '');\n  const body = String((res && res.body) || '');\n  if (/forums\\.e-hentai\\.org\\/index\\.php\\?act=Login/i.test(url)) return true;\n  if (/This page requires you to log on|You are not logged in|Sad Panda/i.test(body)) return true;\n  if (url.startsWith(EX_BASE) && body.length < 300 && !/<html/i.test(body)) return true;\n  return false;\n}\n\nasync function fetchEH(path, opts = {}) {\n  const mode = siteMode();\n  const requireAuth = Boolean(opts && opts.requireAuth);\n  const preferEx = mode === 'ex' || (mode === 'auto' && Boolean(host.storage.get('exOK')));\n  const bases = mode === 'eh' ? [EH_BASE] : (mode === 'ex' ? [EX_BASE] : (preferEx ? [EX_BASE, EH_BASE] : [EH_BASE]));\n\n  for (const base of bases) {\n    const res = await host.http.request({\n      url: base + path,\n      headers: { Referer: base + '/' },\n      timeout: 20000\n    });\n    if (res.status === 404) throw host.error('E_NOT_FOUND', '画廊不存在');\n    if (isSadPandaOrLogin(res)) {\n      if (base === EX_BASE) host.storage.remove('exOK');\n      if (requireAuth || mode === 'ex') throw host.error('E_LOGIN_REQUIRED', LOGIN_URL);\n      continue;\n    }\n    if (res.status >= 200 && res.status < 300) {\n      if (base === EX_BASE) host.storage.set('exOK', 1);\n      return { res, doc: host.html.parse(res.body, res.url), base };\n    }\n    throw host.error('E_HTTP', base + ' 返回 HTTP ' + res.status);\n  }\n  throw host.error('E_LOGIN_REQUIRED', LOGIN_URL);\n}\n\nfunction parseGalleries(doc, base) {\n  const items = [], seen = {};\n  const links = doc.select('table.itg a[href*=\"/g/\"], div.gl1t a[href*=\"/g/\"]');\n  for (const a of links) {\n    const href = a.attr('href') || '';\n    const m = href.match(/\\/g\\/(\\d+)\\/([0-9a-f]+)/i);\n    if (!m) continue;\n    const id = m[1] + '/' + m[2];\n    if (seen[id]) continue;\n    const titleEl = a.selectFirst('.glink');\n    const title = clean(titleEl ? titleEl.text() : a.text());\n    if (!title) continue;\n    seen[id] = 1;\n    // Find sibling/ancestor row to grab cover & tags\n    let cover = '';\n    const row = a.selectFirst('img');\n    if (row) cover = row.attr('data-src') || row.attr('src') || '';\n    items.push({ id, title, cover, tags: [], remarks: '' });\n  }\n  // Enrich covers/tags/remarks from rows (Compact/Extended/Thumbnail)\n  const byId = {};\n  for (const it of items) byId[it.id] = it;\n  for (const box of doc.select('table.itg tr, div.gl1t')) {\n    const a = box.selectFirst('a[href*=\"/g/\"]');\n    if (!a) continue;\n    const m = (a.attr('href') || '').match(/\\/g\\/(\\d+)\\/([0-9a-f]+)/i);\n    if (!m) continue;\n    const it = byId[m[1] + '/' + m[2]];\n    if (!it) continue;\n    if (!it.cover) {\n      const img = box.selectFirst('.glthumb img, .gl3t img, img[data-src], img');\n      if (img) it.cover = img.attr('data-src') || img.attr('src') || '';\n    }\n    const cat = box.selectFirst('.cn, .cs');\n    if (cat && !it.remarks) it.remarks = clean(cat.text());\n    const tags = box.select('.gt, .gtl').map(t => clean(t.attr('title') || t.text())).filter(Boolean);\n    if (tags.length) it.tags = tags.slice(0, 15);\n  }\n  return items;\n}\n\nfunction hasNext(doc, page) {\n  return Boolean(doc.selectFirst('#unext[href], a#dnext[href], .ptt td.ptds + td a[href]')) || doc.select('a[href*=\"next=\"], a[href*=\"page=\"]').some(a => (a.attr('href') || '').includes('page=' + page));\n}\n\nfunction parseGalleryID(raw) {\n  const m = String(raw || '').match(/(\\d+)\\/([0-9a-f]+)/i);\n  if (!m) throw host.error('E_NOT_FOUND', '无效的画廊 id');\n  return { gid: m[1], token: m[2] };\n}\n\nfunction extractPageURLs(doc) {\n  const out = [], seen = {};\n  for (const a of doc.select('#gdt a[href*=\"/s/\"]')) {\n    const u = String(a.attr('href') || '').trim();\n    if (/\\/s\\/[0-9a-f]+\\/\\d+-\\d+/i.test(u) && !seen[u]) {\n      seen[u] = 1;\n      out.push(u);\n    }\n  }\n  return out;\n}\n\nconst CATEGORIES = [\n  ['latest', '最新', false],\n  ['popular', '热门', true],\n  ['my:fav', '我的收藏', false],\n  ['my:watched', '关注', false],\n  ['cat:doujinshi', '同人志', false],\n  ['cat:manga', '漫画', false],\n  ['cat:artistcg', '画师CG', false],\n  ['cat:cosplay', 'Cosplay', false]\n].map(([id, name, isRank]) => ({ id, name, isRank }));\n\nconst CAT_MASKS = {\n  doujinshi: '1021',\n  manga: '1019',\n  artistcg: '1015',\n  cosplay: '959'\n};\n\nexport default {\n  async home() {\n    const mask = catMask();\n    const q = mask ? '?f_cats=' + mask : '/';\n    const { doc, base } = await fetchEH(q);\n    return { categories: CATEGORIES, items: parseGalleries(doc, base), hasMore: hasNext(doc, 1) };\n  },\n\n  async category({ id, page = 1 }) {\n    const p0 = Math.max(0, Number(page) - 1);\n    let path = '/';\n    let requireAuth = false;\n    if (id === 'popular') {\n      if (p0 > 0) return { items: [], hasMore: false };\n      path = '/popular';\n    } else if (id === 'my:fav') {\n      path = '/favorites.php?page=' + p0;\n      requireAuth = true;\n    } else if (id === 'my:watched') {\n      path = '/watched?page=' + p0;\n      requireAuth = true;\n    } else if (id.startsWith('cat:')) {\n      const m = CAT_MASKS[id.slice(4)] || '';\n      path = '/?page=' + p0 + (m ? '&f_cats=' + m : '');\n    } else {\n      const mask = catMask();\n      path = '/?page=' + p0 + (mask ? '&f_cats=' + mask : '');\n    }\n    const { doc, base } = await fetchEH(path, { requireAuth });\n    const items = parseGalleries(doc, base);\n    return { items, hasMore: items.length > 0 && hasNext(doc, page) };\n  },\n\n  async search({ keyword, page = 1 }) {\n    const p0 = Math.max(0, Number(page) - 1);\n    const kw = clean(keyword);\n    const mask = catMask();\n    const path = '/?page=' + p0 + '&f_search=' + encodeURIComponent(kw) + (mask ? '&f_cats=' + mask : '');\n    const { doc, base } = await fetchEH(path);\n    const items = parseGalleries(doc, base);\n    return { items, hasMore: items.length > 0 && hasNext(doc, page) };\n  },\n\n  async detail({ id }) {\n    const { gid, token } = parseGalleryID(id);\n    const { doc, res } = await fetchEH('/g/' + gid + '/' + token + '/');\n    const gn = doc.selectFirst('h1#gn');\n    const gj = doc.selectFirst('h1#gj');\n    const title = clean((gj && gj.text()) || (gn && gn.text())) || id;\n    let cover = '';\n    const gd1 = doc.selectFirst('#gd1 div');\n    if (gd1) {\n      const m = String(gd1.attr('style') || '').match(/url\\((['\"]?)(https?:\\/\\/[^'\")]+)\\1\\)/i);\n      if (m) cover = m[2];\n    }\n    const authorEl = doc.selectFirst('#gdn a');\n    const tags = [...new Set(doc.select('#taglist a').map(a => clean(a.text())).filter(Boolean))];\n    let desc = '';\n    for (const row of doc.select('#gdd tr')) {\n      const t = clean(row.text());\n      if (t) desc += (desc ? ' · ' : '') + t;\n    }\n    return {\n      title,\n      cover,\n      desc,\n      author: authorEl ? clean(authorEl.text()) : '',\n      tags: tags.slice(0, 30),\n      status: 'completed',\n      chapters: [{ id: gid + '/' + token, name: '全1话' }]\n    };\n  },\n\n  async pages({ chapterId }) {\n    const { gid, token } = parseGalleryID(chapterId);\n    const { doc } = await fetchEH('/g/' + gid + '/' + token + '/?p=0');\n    const urls = extractPageURLs(doc);\n    let maxP = 0;\n    for (const a of doc.select('table.ptt a[href*=\"?p=\"], table.ptt a[href*=\"&p=\"]')) {\n      const m = (a.attr('href') || '').match(/[?&]p=(\\d+)/);\n      if (m) maxP = Math.max(maxP, Number(m[1]));\n    }\n    const cap = Math.min(maxP, 24);\n    for (let p = 1; p <= cap; p += 1) {\n      const { doc: d2 } = await fetchEH('/g/' + gid + '/' + token + '/?p=' + p);\n      for (const u of extractPageURLs(d2)) {\n        if (!urls.includes(u)) urls.push(u);\n      }\n    }\n    if (!urls.length) throw host.error('E_PARSE', '画廊里没有找到图片页链接');\n    return {\n      images: urls.map(url => ({ url, transform: { type: 'resolve' } }))\n    };\n  },\n\n  async resolveImage({ url }) {\n    const u = String(url || '');\n    const m = u.match(/^(https?:\\/\\/[^/]+)(\\/s\\/[0-9a-f]+\\/\\d+-\\d+)/i);\n    if (!m) throw host.error('E_NOT_FOUND', '无效的 E-Hentai 图片页地址');\n    const res = await host.http.request({\n      url: u,\n      headers: { Referer: m[1] + '/' },\n      timeout: 20000\n    });\n    if (isSadPandaOrLogin(res)) throw host.error('E_LOGIN_REQUIRED', LOGIN_URL);\n    const doc = host.html.parse(res.body, res.url);\n    const img = doc.selectFirst('img#img') || doc.selectFirst('#i3 img');\n    const src = img ? String(img.attr('src') || '').trim() : '';\n    if (!/^https?:\\/\\//i.test(src)) throw host.error('E_PARSE', '未能解析图片真实地址');\n    return { url: src, headers: { Referer: u } };\n  }\n};\n"
+ }
+}
