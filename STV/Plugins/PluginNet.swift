@@ -193,7 +193,7 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
         c.timeoutIntervalForRequest = 20
         c.timeoutIntervalForResource = 60
-        c.httpMaximumConnectionsPerHost = 4
+        c.httpMaximumConnectionsPerHost = 8
         if let extra = Self.testProtocolClasses { c.protocolClasses = extra + (c.protocolClasses ?? []) }
         session = URLSession(configuration: c, delegate: self, delegateQueue: nil)
     }
@@ -229,6 +229,7 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         try rateLimit()
         var req = req0
         req.timeoutInterval = min(max(timeout, 1), 60)
+        req.assumesHTTP3Capable = false
         for (k, _) in req.allHTTPHeaderFields ?? [:] where Self.forbiddenHeaders.contains(k.lowercased()) { req.setValue(nil, forHTTPHeaderField: k) }
         applyCookies(&req)
         let start = Date()
@@ -237,17 +238,39 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
             log("\(r.status) \(req.httpMethod ?? "GET") \(url.host ?? "")\(url.path) · fixture")
             return Response(status: r.status, url: url, headers: r.headers, body: r.body)
         }
-        let sem = DispatchSemaphore(value: 0)
+        let method = (req.httpMethod ?? "GET").uppercased()
+        let maxAttempts = (Self.testProtocolClasses == nil && (method == "GET" || method == "HEAD")) ? 2 : 1
         var result: Result<(Data, HTTPURLResponse), Error> = .failure(PluginError.runtime(code: "E_NETWORK", message: "no response"))
-        let task = session.dataTask(with: req) { d, r, e in
-            if let e { result = .failure(e) }
-            else if let h = r as? HTTPURLResponse { result = .success((d ?? Data(), h)) }
-            sem.signal()
+        var info: (follow: Bool, blocked: String?, hops: Int)?
+        for attempt in 0..<maxAttempts {
+            let sem = DispatchSemaphore(value: 0)
+            let task = session.dataTask(with: req) { d, r, e in
+                if let e { result = .failure(e) }
+                else if let h = r as? HTTPURLResponse { result = .success((d ?? Data(), h)) }
+                sem.signal()
+            }
+            lock.lock(); redirectInfo[task.taskIdentifier] = (follow, nil, 0); lock.unlock()
+            task.resume()
+            sem.wait()
+            lock.lock(); info = redirectInfo.removeValue(forKey: task.taskIdentifier); lock.unlock()
+            if info?.blocked != nil { break }
+            if attempt + 1 < maxAttempts {
+                let transientError: Bool = {
+                    switch result {
+                    case .failure(let e):
+                        let code = (e as? URLError)?.code
+                        return code == .networkConnectionLost || code == .secureConnectionFailed
+                    case .success((_, let h)):
+                        return h.statusCode == 502 || h.statusCode == 503 || h.statusCode == 504
+                    }
+                }()
+                if transientError {
+                    Thread.sleep(forTimeInterval: 0.2)
+                    continue
+                }
+            }
+            break
         }
-        lock.lock(); redirectInfo[task.taskIdentifier] = (follow, nil, 0); lock.unlock()
-        task.resume()
-        sem.wait()
-        lock.lock(); let info = redirectInfo.removeValue(forKey: task.taskIdentifier); lock.unlock()
         if let blocked = info?.blocked {
             log("✕ 跳转被拦截 \(url.host ?? "") → \(blocked)")
             throw PluginError.runtime(code: "E_PERMISSION", message: "跳转到未授权地址：\(blocked)")
@@ -295,6 +318,7 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         guard let next = request.url else { completionHandler(nil); return }
         if let _ = try? check(next) {
             var r = request
+            r.assumesHTTP3Capable = false
             applyCookies(&r)
             lock.lock(); redirectInfo[task.taskIdentifier] = info; lock.unlock()
             completionHandler(r)

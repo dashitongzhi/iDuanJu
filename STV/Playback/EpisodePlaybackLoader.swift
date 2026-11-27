@@ -90,4 +90,19 @@ enum EpisodePlaybackLoader {
         }
         for f in sorted.dropFirst(keep) { try? fm.removeItem(at: f) }
     }
+
+    static func diskBytes() -> Int64 {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else { return 0 }
+        return files.reduce(Int64(0)) { acc, u in
+            let v = try? u.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            return acc + (v?.isRegularFile == true ? Int64(v?.fileSize ?? 0) : 0)
+        }
+    }
+
+    static func clearAll() {
+        let fm = FileManager.default
+        try? fm.removeItem(at: cacheDir)
+        try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+    }
 }

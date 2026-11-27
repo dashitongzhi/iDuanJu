@@ -12,7 +12,22 @@ enum BufferSettings {
         get { UserDefaults.standard.object(forKey: key) as? Int ?? 500 }
         set { UserDefaults.standard.set(newValue, forKey: key) }
     }
-    static func budget(for source: DramaSource) -> Int { source.isLongVideo ? megabytes * 1_048_576 : 0 }
+    static func effectiveBudget(configuredMB: Int, freeBytes: Int64) -> Int {
+        guard configuredMB > 0, freeBytes >= lowStorage else { return 0 }
+        let headroom = freeBytes - lowStorage
+        let maxBySpace = max(64 * 1_048_576, Int(min(Int64(Int.max), headroom / 4)))
+        return min(configuredMB * 1_048_576, maxBySpace)
+    }
+
+    static func effectiveCacheCap(freeBytes: Int64) -> Int64 {
+        guard freeBytes >= lowStorage else { return 0 }
+        let headroom = freeBytes - lowStorage
+        return min(cacheCap, max(256 * 1_048_576, headroom / 2))
+    }
+
+    static func budget(for source: DramaSource) -> Int {
+        source.isLongVideo ? effectiveBudget(configuredMB: megabytes, freeBytes: PrefetchStore.recentFreeSpace()) : 0
+    }
     static func label(_ mb: Int) -> String { mb == 0 ? "关" : "\(mb)MB" }
     /// Total on-disk cap across streams (LRU), and the free-space floor below which we stop and purge.
     static let cacheCap: Int64 = 2 * 1_073_741_824
@@ -378,7 +393,7 @@ final class Prefetcher: @unchecked Sendable {
         inFlight[i] = nil
         if !ok && !cancelled { failures[i, default: 0] += 1 }
         lock.unlock()
-        store.trimIfDue(to: BufferSettings.cacheCap)
+        store.trimIfDue(to: BufferSettings.effectiveCacheCap(freeBytes: PrefetchStore.recentFreeSpace()))
         pump()
     }
 }

@@ -7,6 +7,7 @@ struct SourcesView: View {
     @State private var message: String?
     @State private var bufferMB = BufferSettings.megabytes
     @State private var cacheBytes: Int64 = 0
+    @State private var mediaCacheBytes: Int64 = 0
     @State private var adStrip = HLSAdFilter.enabled
     @State private var engineKind = PlayerEngineSettings.preferred
     @State private var testingRoutes = false
@@ -51,6 +52,7 @@ struct SourcesView: View {
         .dsToast($message, icon: "checkmark.circle.fill")
         .task { if gate.lockEnabled { await gate.unlock() } }
         .task { cacheBytes = await Task.detached { PrefetchStore.shared.totalBytes() }.value }
+        .task { mediaCacheBytes = await Task.detached { CoverStore.diskBytes() + EpisodePlaybackLoader.diskBytes() }.value }
         .task { currentMissAVMirror = await MissAVSite.shared.currentPicked() }
     }
 
@@ -132,11 +134,20 @@ struct SourcesView: View {
                     .accessibilityIdentifier("settings.engine")
             }
             .dsRow(vertical: 14)
-            DSRow("清空预缓冲缓存", icon: "externaldrive.badge.xmark", subtitle: "上限 2GB", value: ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)) {
+            DSRow("清空预缓冲缓存", icon: "externaldrive.badge.xmark", subtitle: "上限 2GB（空间紧张时自动缩档）", value: ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)) {
                 Task {
                     PrefetchStore.shared.clearAll()
                     cacheBytes = await Task.detached { PrefetchStore.shared.totalBytes() }.value
                     message = "已清空预缓冲缓存"
+                }
+            }
+            DSRow("清空封面与短剧缓存", icon: "photo.on.rectangle.angled", subtitle: "封面上限 300MB · 短剧保留最近 12 集",
+                  value: ByteCountFormatter.string(fromByteCount: mediaCacheBytes, countStyle: .file)) {
+                Task {
+                    await CoverStore.shared.clear()
+                    EpisodePlaybackLoader.clearAll()
+                    mediaCacheBytes = await Task.detached { CoverStore.diskBytes() + EpisodePlaybackLoader.diskBytes() }.value
+                    message = "已清空封面与短剧缓存"
                 }
             }
         }

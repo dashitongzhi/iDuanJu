@@ -369,6 +369,15 @@ actor CoverStore {
         }
     }
 
+    nonisolated static func diskBytes() -> Int64 {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: Self.diskDir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else { return 0 }
+        return files.reduce(Int64(0)) { acc, u in
+            let v = try? u.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            return acc + (v?.isRegularFile == true ? Int64(v?.fileSize ?? 0) : 0)
+        }
+    }
+
     func clear() {
         memory.removeAllObjects()
         try? FileManager.default.removeItem(at: Self.diskDir)

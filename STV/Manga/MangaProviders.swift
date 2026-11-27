@@ -86,18 +86,33 @@ enum MangaHTTP {
     static let ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
     static let session: URLSession = {
         let c = URLSessionConfiguration.default
-        c.timeoutIntervalForRequest = 15
+        c.timeoutIntervalForRequest = 12
+        c.httpMaximumConnectionsPerHost = 8
         return URLSession(configuration: c)
     }()
     static func get(_ url: String, headers: [String: String] = [:]) async throws -> (Data, URL) {
         guard let u = URL(string: url) else { throw ProviderError.invalid(url) }
         var r = URLRequest(url: u)
+        r.assumesHTTP3Capable = false
         r.setValue(ua, forHTTPHeaderField: "User-Agent")
         for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
-        let (d, resp) = try await session.data(for: r)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(code) else { throw ProviderError.upstream("HTTP \(code) · \(u.host ?? "")") }
-        return (d, resp.url ?? u)
+        for attempt in 0..<2 {
+            do {
+                let (d, resp) = try await session.data(for: r)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if attempt == 0, [502, 503, 504].contains(code) {
+                    try? await Task.sleep(for: .milliseconds(200))
+                    try Task.checkCancellation()
+                    continue
+                }
+                guard (200..<300).contains(code) else { throw ProviderError.upstream("HTTP \(code) · \(u.host ?? "")") }
+                return (d, resp.url ?? u)
+            } catch let e as URLError where attempt == 0 && (e.code == .networkConnectionLost || e.code == .secureConnectionFailed) {
+                try? await Task.sleep(for: .milliseconds(200))
+                try Task.checkCancellation()
+            }
+        }
+        throw ProviderError.upstream("HTTP 0 · \(u.host ?? "")")
     }
     static func text(_ url: String) async throws -> String { String(decoding: try await get(url).0, as: UTF8.self) }
     static func json(_ url: String, headers: [String: String] = [:]) async throws -> [String: Any] {

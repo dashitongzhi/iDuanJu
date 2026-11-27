@@ -107,6 +107,28 @@ final class PrefetchTests: XCTestCase {
         XCTAssertEqual(lock.withLock { fetchCount }, 1)
     }
 
+    func testAdaptiveEffectiveBudgetAndCacheCap() {
+        let gb = Int64(1_073_741_824)
+        let mb = Int64(1_048_576)
+        XCTAssertEqual(BufferSettings.effectiveBudget(configuredMB: 0, freeBytes: 20 * gb), 0)
+
+        let lowFree = 900 * mb
+        XCTAssertEqual(BufferSettings.effectiveBudget(configuredMB: 500, freeBytes: lowFree), 0)
+        XCTAssertEqual(BufferSettings.effectiveCacheCap(freeBytes: lowFree), 0)
+
+        let tightFree = BufferSettings.lowStorage + 800 * mb
+        XCTAssertEqual(BufferSettings.effectiveBudget(configuredMB: 500, freeBytes: tightFree), Int(200 * mb))
+        XCTAssertEqual(BufferSettings.effectiveCacheCap(freeBytes: tightFree), 400 * mb)
+
+        let minimalFree = BufferSettings.lowStorage + 100 * mb
+        XCTAssertEqual(BufferSettings.effectiveBudget(configuredMB: 500, freeBytes: minimalFree), Int(64 * mb))
+        XCTAssertEqual(BufferSettings.effectiveCacheCap(freeBytes: minimalFree), 256 * mb)
+
+        let ampleFree = 20 * gb
+        XCTAssertEqual(BufferSettings.effectiveBudget(configuredMB: 500, freeBytes: ampleFree), Int(500 * mb))
+        XCTAssertEqual(BufferSettings.effectiveCacheCap(freeBytes: ampleFree), BufferSettings.cacheCap)
+    }
+
     /// Real network: Apple's public bipbop HLS through the loopback proxy, prefetch until the byte budget,
     /// then a seek re-targets the prefetch. Budget = TEST_RUNNER_STV_LIVE_PREFETCH_MB (default 40).
     func testLiveAppleHLSPrefetchReachesBudget() async throws {

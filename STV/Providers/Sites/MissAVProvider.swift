@@ -179,7 +179,7 @@ struct MissAVProvider: SiteProvider {
     static func streamHeaders(forHost host: String, site: String) -> [String: String] {
         // c.surrit.com rejects mirror Referers (e.g. missav.fans / missav.media) with 403; use an accepted origin.
         let origin = (host.hasSuffix("surrit.com") && (site.contains("missav.fans") || site.contains("missav.media")))
-            ? "https://missav.live"
+            ? "https://missav.ws"
             : site
         return ["Referer": origin + "/", "Origin": origin, "User-Agent": DramaSource.missav.userAgent]
     }
@@ -187,9 +187,15 @@ struct MissAVProvider: SiteProvider {
     /// Candidate video CDN hosts in probe order: the host extracted from the page, then the known-good list.
     static func candidateVideoHosts(extracted: String?) -> [String] {
         var hosts: [String] = []
-        if let h = extracted?.lowercased(), !h.isEmpty, !h.hasSuffix("surrit.com") { hosts.append(h) }
+        if let h = extracted?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !h.isEmpty, h != "surrit.com", !h.hasSuffix("mrstcdn.store") {
+            hosts.append(h)
+        }
         for h in fallbackVideoHosts where !hosts.contains(h) { hosts.append(h) }
-        if let h = extracted?.lowercased(), !h.isEmpty, !hosts.contains(h) { hosts.append(h) }
+        if let h = extracted?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !h.isEmpty, !hosts.contains(h) {
+            hosts.append(h)
+        }
         return hosts
     }
 

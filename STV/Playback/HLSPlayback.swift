@@ -12,7 +12,11 @@ final class HLSPlayback: NSObject, AVAssetResourceLoaderDelegate {
     private let queue = DispatchQueue(label: "stv.hls.loader")
     private static let session: URLSession = {
         let c = URLSessionConfiguration.default
-        c.timeoutIntervalForRequest = 20
+        c.timeoutIntervalForRequest = 12
+        c.timeoutIntervalForResource = 30
+        c.httpMaximumConnectionsPerHost = 8
+        c.urlCache = nil
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: c)
     }()
     /// In-flight network tasks keyed by loading request (accessed exclusively on `queue`).
@@ -59,14 +63,35 @@ final class HLSPlayback: NSObject, AVAssetResourceLoaderDelegate {
         c.scheme = scheme.hasSuffix("-http") ? "http" : "https"
         guard let real = c.url else { return false }
         var r = URLRequest(url: real)
+        r.assumesHTTP3Capable = false
+        r.cachePolicy = .reloadIgnoringLocalCacheData
         for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
+        if r.value(forHTTPHeaderField: "User-Agent") == nil { r.setValue(HuangguoClient.userAgent, forHTTPHeaderField: "User-Agent") }
+        startPlaylistFetch(r, real: real, req: req, attempt: 0)
+        return true
+    }
+
+    private func startPlaylistFetch(_ r: URLRequest, real: URL, req: AVAssetResourceLoadingRequest, attempt: Int) {
         let id = ObjectIdentifier(req)
         let task = Self.session.dataTask(with: r) { [weak self] data, resp, err in
             guard let self else { return }
             self.queue.async {
                 self.inFlight.removeValue(forKey: id)
                 guard !req.isCancelled, !req.isFinished else { return }
-                guard let data, err == nil, (resp as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let ok = data != nil && err == nil && (200..<300).contains(code)
+                if !ok, attempt == 0 {
+                    let isCancelledErr = (err as? URLError)?.code == .cancelled
+                    let shouldRetry = (err != nil && !isCancelledErr) || [502, 503, 504].contains(code)
+                    if shouldRetry {
+                        self.queue.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                            guard let self, !req.isCancelled, !req.isFinished else { return }
+                            self.startPlaylistFetch(r, real: real, req: req, attempt: 1)
+                        }
+                        return
+                    }
+                }
+                guard let data, ok else {
                     req.finishLoading(with: err ?? URLError(.badServerResponse))
                     return
                 }
@@ -80,7 +105,6 @@ final class HLSPlayback: NSObject, AVAssetResourceLoaderDelegate {
         }
         inFlight[id] = task
         task.resume()
-        return true
     }
 
     /// Absolutize URIs; nested playlists go back through the loader, keys go to the local key scheme.

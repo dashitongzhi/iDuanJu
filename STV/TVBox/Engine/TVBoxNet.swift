@@ -455,6 +455,7 @@ final class TVBoxNet {
                 }
             }
             var q = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: max(1, Double(request.timeoutMs) / 1000))
+            q.assumesHTTP3Capable = false
             q.httpMethod = method
             q.httpShouldHandleCookies = false
             var agent = false, authorized = false

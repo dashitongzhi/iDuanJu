@@ -54,7 +54,8 @@ actor HuangguoClient {
 
     private let session: URLSession = {
         let c = URLSessionConfiguration.default
-        c.timeoutIntervalForRequest = 20
+        c.timeoutIntervalForRequest = 15
+        c.httpMaximumConnectionsPerHost = 8
         return URLSession(configuration: c)
     }()
     private var aiBase: String?
@@ -65,6 +66,7 @@ actor HuangguoClient {
     private func fetch(_ url: String, referer: String, headers: [String: String] = [:]) async throws -> Data {
         guard let u = URL(string: url) else { throw ProviderError.invalid("bad url") }
         var r = URLRequest(url: u)
+        r.assumesHTTP3Capable = false
         r.setValue(Self.userAgent(for: u), forHTTPHeaderField: "User-Agent")
         r.setValue(referer, forHTTPHeaderField: "Referer")
         r.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
@@ -133,6 +135,7 @@ actor HuangguoClient {
     private func probe(_ m: String) async -> (String, String)? {
         guard let u = URL(string: m + "/") else { return nil }
         var r = URLRequest(url: u, timeoutInterval: 8)
+        r.assumesHTTP3Capable = false
         r.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         guard let (d, resp) = try? await session.data(for: r), let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
         let body = String(decoding: d, as: UTF8.self)

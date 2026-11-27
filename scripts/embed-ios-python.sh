@@ -143,6 +143,7 @@ make_framework() {   # <name> <bundle id suffix>; the binary is already in place
   info_plist "$dir/Info.plist" "$1" "org.python.$2"
   finish_binary "$dir/$1"
   if [ -n "$IDENTITY" ]; then
+    xattr -cr "$dir" 2>/dev/null || true
     # shellcheck disable=SC2086
     codesign --force --sign "$IDENTITY" ${OTHER_CODE_SIGN_FLAGS:-} --timestamp=none "$dir" 2>&1 | grep -v "replacing existing signature" || true
     codesign --verify "$dir"
@@ -230,6 +231,7 @@ if [ -f "$WORK/installed" ] && ! cmp -s "$WORK/installed" "$STAGE/installed"; th
 mkdir -p "$APP/Frameworks"
 while read -r name; do
   rsync -a --delete "$STAGE/Frameworks/$name.framework" "$APP/Frameworks/"
+  xattr -cr "$APP/Frameworks/$name.framework" 2>/dev/null || true
 done < "$STAGE/installed"
 rsync -a --delete "$STAGE/$HOME_DIR" "$APP/"
 cp "$STAGE/installed" "$WORK/installed"
