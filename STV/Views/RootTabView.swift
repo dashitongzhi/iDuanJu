@@ -2,10 +2,14 @@ import SwiftUI
 
 /// Five independent navigation stacks hosted by the system tab bar.
 /// Pushed pages hide the tab bar; returning to a root restores it.
+///
+/// The system tab bar is deliberate: it carries the platform's own tab semantics (iPad sidebar,
+/// keyboard shortcuts, accessibility roles) and costs no custom overlay to keep in sync.
 struct RootTabView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var tab = Int(ProcessInfo.processInfo.environment["STV_TAB"] ?? "") ?? 0
     @State private var paths = [NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath()]
+
     var body: some View {
         GeometryReader { geo in
             TabView(selection: $tab) {

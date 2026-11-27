@@ -203,7 +203,14 @@ enum PluginOut {
         let u = s(v, max: 2000)
         return u.hasPrefix("https://") || u.hasPrefix("http://") ? u : ""
     }
-    static func strings(_ v: Any?, max: Int = 30) -> [String] { ((v as? [Any]) ?? []).prefix(max).map { s($0, max: 60) }.filter { !$0.isEmpty } }
+    /// Sources repeat entries; list views need ids that differ.
+    static func unique<T, K: Hashable>(_ list: [T], _ key: (T) -> K) -> [T] {
+        var seen = Set<K>()
+        return list.filter { seen.insert(key($0)).inserted }
+    }
+    static func strings(_ v: Any?, max: Int = 30) -> [String] {
+        unique(((v as? [Any]) ?? []).prefix(max).map { s($0, max: 60) }.filter { !$0.isEmpty }) { $0 }
+    }
     static func headers(_ v: Any?) -> [String: String] {
         var out: [String: String] = [:]
         for (k, val) in (v as? [String: Any]) ?? [:] where PluginMedia.allowedHeaders.contains(k.lowercased()) {
@@ -213,11 +220,12 @@ enum PluginOut {
         return out
     }
     static func categories(_ v: Any?) -> [PluginCategory] {
-        ((v as? [[String: Any]]) ?? []).prefix(60).compactMap { c in
+        let all = ((v as? [[String: Any]]) ?? []).prefix(60).compactMap { c -> PluginCategory? in
             let id = s(c["id"]), name = s(c["name"], max: 40)
             guard !id.isEmpty, !name.isEmpty, !ContentFilter.isBlocked([name, id]) else { return nil }
             return PluginCategory(id: id, name: name, isRank: c["isRank"] as? Bool ?? false)
         }
+        return unique(all) { $0.id }
     }
 }
 
@@ -246,8 +254,8 @@ struct JSComicProvider: MangaProvider {
 
     private func page(_ v: Any) -> MangaPage {
         let o = v as? [String: Any] ?? [:]
-        let items = ((o["items"] as? [[String: Any]]) ?? []).prefix(500).compactMap(item)
-        return MangaPage(items: Array(items), hasMore: (o["hasMore"] as? Bool ?? false) && !items.isEmpty)
+        let items = PluginOut.unique(((o["items"] as? [[String: Any]]) ?? []).prefix(500).compactMap(item)) { $0.id }
+        return MangaPage(items: items, hasMore: (o["hasMore"] as? Bool ?? false) && !items.isEmpty)
     }
 
     func list(_ c: MangaCategory, page p: Int) async throws -> MangaPage {
@@ -328,8 +336,8 @@ struct JSVideoProvider: SiteProvider {
 
     private func page(_ v: Any, _ p: Int) -> HGPage {
         let o = v as? [String: Any] ?? [:]
-        let items = ((o["items"] as? [[String: Any]]) ?? []).prefix(500).compactMap(series)
-        return HGPage(items: Array(items), hasMore: (o["hasMore"] as? Bool ?? false) && !items.isEmpty, nextOffset: p + 1)
+        let items = PluginOut.unique(((o["items"] as? [[String: Any]]) ?? []).prefix(500).compactMap(series)) { $0.id }
+        return HGPage(items: items, hasMore: (o["hasMore"] as? Bool ?? false) && !items.isEmpty, nextOffset: p + 1)
     }
 
     func list(_ c: SiteCategory, page p: Int) async throws -> HGPage {
@@ -387,13 +395,16 @@ struct JSVideoProvider: SiteProvider {
             let blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
             if blocked { PluginLog.add(pluginID,"✕ 丢弃解析到内网的媒体地址");continue }
             let fmt = (st["format"] as? String) ?? (u.contains(".m3u8") ? "hls" : "mp4")
+            let key = PluginOut.s(st["key"], max: 64)
             var h = PluginOut.headers(st["headers"])
             if h["User-Agent"] == nil { h["User-Agent"] = rec.learnedUA ?? PluginHostContext.defaultUA }
-            streams.append(HGStream(streamId: "p\(i)", quality: PluginOut.s(st["name"], max: 40).nonEmptyOr(host), url: u, key: "",
-                                    kind: fmt == "hls" ? .hls : .mp4Clear, headers: h))
+            streams.append(HGStream(streamId: "p\(i)", quality: PluginOut.s(st["name"], max: 40).nonEmptyOr(host), url: u, key: key,
+                                    kind: (!key.isEmpty || fmt == "cenc") ? .mp4Cenc : (fmt == "hls" ? .hls : .mp4Clear), headers: h))
         }
         guard let first = streams.first else { throw ProviderError.upstream("插件没有返回可播放的地址（需 https 且在 media 白名单内）") }
-        return HGResolvedVideo(vid: ep.vid, url: first.url, key: nil, duration: nil, expiresAt: (o["expiresAt"] as? Int), err: nil, streams: streams)
+        let danmaku = PluginOut.url(o["danmaku"])
+        return HGResolvedVideo(vid: ep.vid, url: first.url, key: nil, duration: nil, expiresAt: (o["expiresAt"] as? Int), err: nil, streams: streams,
+                               danmaku: danmaku.isEmpty ? nil : danmaku)
     }
 }
 

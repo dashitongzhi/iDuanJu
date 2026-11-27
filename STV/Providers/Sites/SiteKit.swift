@@ -14,6 +14,8 @@ extension DramaSource {
     var isAdult: Bool {
         if let p = pluginID { return PluginStore.snapshot(p)?.manifest.adult ?? true }
         if let k = cmsKey { return CMSStore.site(k)?.adult ?? true }
+        if let u = tvboxUID { return TVBoxStore.isAdult(u) }
+        if tvboxLiveUID != nil { return false }
         return isLongVideo && self != .telegram
     }
     var isBuiltin: Bool { !isAdult }
@@ -23,7 +25,7 @@ extension DramaSource {
     /// Mainstream tube sites (desktop pages carry the HLS master).
     var isTube: Bool { [.eporner, .xvideos, .xnxx, .pornhub, .youporn, .redtube, .hqporner].contains(self) }
     /// MissAV exposes resolutions of one stream (画质); the others expose alternative servers (播放源).
-    var streamSectionTitle: String { self == .missav ? "画质" : "播放源" }
+    var streamSectionTitle: String { tvboxLiveUID != nil ? "线路" : self == .missav || tvboxUID != nil ? "画质" : "播放源" }
     var siteHost: String {
         switch self {
         case .hongguo: "hongguo"
@@ -43,6 +45,8 @@ extension DramaSource {
         default:
             if let p = pluginID { PluginStore.snapshot(p)?.manifest.httpDomains.first ?? p }
             else if let k = cmsKey { URL(string: CMSStore.site(k)?.api ?? "")?.host ?? k }
+            else if let u = tvboxUID { TVBoxStore.site(u).map { TVBoxUrl.host($0.api).nonEmptyOr($0.name) } ?? u }
+            else if let u = tvboxLiveUID { TVBoxStore.live(u).map { TVBoxUrl.host($0.url).nonEmptyOr($0.name) } ?? u }
             else { rawValue }
         }
     }
@@ -67,28 +71,16 @@ protocol SiteProvider: Sendable {
 }
 
 enum Sites {
-    static let builtinSites: [DramaSource] = [.jable, .missav, .hanime1, .supjav, .eporner, .xvideos, .xnxx, .pornhub, .youporn, .redtube, .hqporner]
-    /// Built-in sites + enabled video plugins + 采集站.
-    static var all: [DramaSource] { builtinSites + PluginStore.videoSources() + CMSStore.sources() }
+    static let builtinSites: [DramaSource] = []
+    /// Enabled video plugins + 采集站 (no built-in sources).
+    static var all: [DramaSource] { PluginStore.videoSources() + CMSStore.sources() }
     static func provider(_ s: DramaSource) -> SiteProvider? {
         if s.pluginID != nil { return JSVideoProvider(source: s) }
         if let k = s.cmsKey { return CMSStore.site(k).map { MacCMSProvider(source: s, site: $0) } }
-        let p: SiteProvider?
-        switch s {
-        case .jable: p = JableProvider()
-        case .missav: p = MissAVProvider()
-        case .hanime1: p = Hanime1Provider()
-        case .supjav: p = SupJavProvider()
-        case .eporner: p = EpornerProvider()
-        case .xvideos, .xnxx: p = XVProvider(source: s)
-        case .pornhub: p = PornhubProvider()
-        case .youporn: p = YouPornProvider()
-        case .redtube: p = RedTubeProvider()
-        case .hqporner: p = HQPornerProvider()
-        case .telegram: p = TGVideoProvider()
-        default: p = nil
-        }
-        return p
+        if let u = s.tvboxUID { return TVBoxProvider(source: s, uid: u) }
+        if let u = s.tvboxLiveUID { return TVBoxLiveProvider(source: s, uid: u) }
+        if s == .telegram { return TGVideoProvider() }
+        return nil
     }
 }
 

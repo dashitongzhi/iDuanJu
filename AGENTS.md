@@ -40,9 +40,15 @@
      - `STV/Views/VerticalPlayerView.swift`
 3. **播放器防误触顶部回滚**
    - 保留 `STV/Views/VerticalPlayerView.swift` 中的 `EpisodeFeedScrollConfiguration`（挂载在 `LazyVStack(...).scrollTargetLayout()` 上，禁用剧集纵向 `UIScrollView.scrollsToTop`），以及 `STVUITests/PlayerUITests.swift` 中的 `testTopEdgeTapsKeepCurrentEpisode()`。
-4. **内置漫画插件与插件登录/验证引导**
-   - 保留新增内置漫画插件 `ehentai`、`picacg` 及增强版 `jm18comic`（`PluginsSrc/ehentai/*`、`PluginsSrc/picacg/*`、`PluginsSrc/jm18comic/*`、`STV/Resources/Plugins/{ehentai,picacg,jm18comic}.idjplugin`）。
-   - 保留宿主插件框架扩展（`STV/Plugins/PluginCF.swift`、`PluginManifest.swift`、`PluginNet.swift`、`PluginProviders.swift`、`PluginRuntime.swift`、`PluginStore.swift`、`STV/Views/PluginViews.swift`、`STV/Manga/MangaViews.swift`、`STVTests/PluginTests.swift`）：独立浏览器登录页与会话 Cookie 持久化、允许 `authorization` 请求头、密钥清除、内置插件同 ID 升级提示及漫画页登录/验证引导操作条。
+4. **漫画插件与插件登录/验证引导**
+   - **插件一律走订阅安装，App 不再内置 `.idjplugin`**（与上游一致）：`STV/Resources/Plugins/` 保持为空目录并在 `.gitignore` 中忽略。
+   - 保留本仓库维护的漫画插件源码 `PluginsSrc/ehentai/*`、`PluginsSrc/picacg/*`、`PluginsSrc/jm18comic/*`（增强版，含账号登录）、`PluginsSrc/komikindo/*`、`PluginsSrc/manga18fx/*`；`PluginsSrc/` **不**忽略，随代码一起提交，供测试离线安装与打包。
+   - 插件成品发布在 `plugin` 分支（`plugin-packages/*.idjplugin` + `subscription.json` + `README-plugins.md`），订阅地址：
+     `https://raw.githubusercontent.com/dashitongzhi/iDuanJu/plugin/subscription.json`。
+     该分支必须推送到公开仓库 `origin`（`dashitongzhi/iDuanJu`），否则 App 无法匿名拉取订阅。
+   - 重新打包：`python3 scripts/pack-plugins.py /tmp/idjplugins && cp /tmp/idjplugins/*.idjplugin plugin-packages/`。
+   - 保留宿主插件框架扩展（`STV/Plugins/PluginCF.swift`、`PluginManifest.swift`、`PluginNet.swift`、`PluginProviders.swift`、`PluginRuntime.swift`、`PluginStore.swift`、`STV/Views/PluginViews.swift`、`STV/Manga/MangaViews.swift`、`STVTests/PluginTests.swift`）：独立浏览器登录页与会话 Cookie 持久化、允许 `authorization` 请求头、密钥清除及漫画页登录/验证引导操作条。
+   - 插件相关改动后必须跑 `STVTests/PluginTests.swift`：其中 `testPluginSourcesPackAndValidate` 校验 `PluginsSrc` 打包结果，`testAppShipsNoBundledPlugins` 校验 App 不再内置插件。
 
 ---
 
@@ -56,7 +62,15 @@
 
 ## 4. Git 远端约定
 
-- `upstream`：`git@github.com:my-name-is-alan/iDuanJu.git`（原作者开源仓库）
-- `private`：`git@github.com:dashitongzhi/iDuanJu-private.git`（个人私人仓库）
-- `origin`：`git@github.com:dashitongzhi/iDuanJu.git`（公开 Fork）
+三个远端各司其职，**同步上游只读、自己的改造只进私有库、公开库用于对外发布与向上游提 PR**：
+
+- `upstream`：`git@github.com:my-name-is-alan/iDuanJu.git`（原作者开源仓库）——**只读**。推送地址已设为 `DISABLED`（`git remote set-url --push upstream DISABLED`），从物理上杜绝误推原作者仓库。
+- `private`：`git@github.com:dashitongzhi/iDuanJu-private.git`（个人私人仓库）——**自己的改造主线**。私有内容、实验分支、未决定是否公开的改动只放这里。
+- `origin`：`git@github.com:dashitongzhi/iDuanJu.git`（公开 Fork）——**对外发布 + 向上游提 PR**。`origin/main` 与 `private/main` 内容一致，便于在网页上 "Update fork" 并开 PR；`plugin` 分支必须推到这里（App 匿名拉取订阅需要公开可访问）。
 - 未经明确指示，不主动执行 `git push`。
+
+### 分支约定
+
+- `main`：集成主线，跟随上游合并，保留本仓库的定制项。
+- `plugin`：插件发布分支（`plugin-packages/` + `subscription.json` + `README-plugins.md`），见第 2 节第 4 条。
+- 其余分支按 `kral/<feat|fix|refactor|docs|chore>/<short-english-kebab-case>` 命名，用完即合；合并后删除本地分支。

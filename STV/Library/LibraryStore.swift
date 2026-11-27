@@ -18,31 +18,26 @@ struct WatchProgress: Codable, Hashable, Identifiable {
         // Records created before episode IDs were stored still support index-based resume.
         return episodes.indices.contains(episodeIndex) ? episodeIndex : nil
     }
-
     var fraction: Double { duration > 0 ? min(1, seconds / duration) : 0 }
     /// "看到第3集" for dramas, "看到 41:12" for single long videos.
     var resumeLabel: String { series.source.isLongVideo ? "看到 " + Fmt.clock(Int(seconds)) : "看到第\(episodeNumber)集" }
 }
 
-/// Guest watch history and favorites, with an isolated Hongguo account library when signed in.
+/// Local-only watch history + favorites, persisted as JSON in UserDefaults.
 @MainActor
 final class LibraryStore: ObservableObject {
     static let shared = LibraryStore()
 
+    /// Watch records as of the last structural change (new title, other episode, player closed). Samples taken while
+    /// something plays stay in `live`: publishing them every few seconds redrew every page that shows history or
+    /// favorites, and re-encoded the whole history on the main thread.
     @Published private var localProgress: [String: WatchProgress] = [:]
-    var progress: [String: WatchProgress] {
-        let account = HGAccountSync.shared
-        guard account.active else { return localProgress }
-        return localProgress.filter { $0.value.series.source != .hongguo }
-            .merging(account.state.progress, uniquingKeysWith: { _, cloud in cloud })
-    }
+    private var live: [String: WatchProgress] = [:]
+    private var persistTask: Task<Void, Never>?
+    /// Bumped by every direct write, so a background encode that started earlier never overwrites it.
+    private var writes = 0
     /// Every favorite incl. hidden sources; UI reads `favorites`, which hides locked/disabled sites.
     @Published private var localFavorites: [HGSeries] = []
-    var allFavorites: [HGSeries] {
-        let account = HGAccountSync.shared
-        guard account.active else { return localFavorites }
-        return account.state.favorites + localFavorites.filter { $0.source != .hongguo }
-    }
     var favorites: [HGSeries] { allFavorites.filter { SourceGate.shared.isVisible($0) } }
     @Published private(set) var searchHistory: [String] = []
 
@@ -53,42 +48,100 @@ final class LibraryStore: ObservableObject {
         searchHistory = load("stv.searchHistory") ?? []
     }
 
+    /// Guest history merged with the signed-in Hongguo account library. The account owns every
+    /// Hongguo record; other sources always stay on this device.
+    var progress: [String: WatchProgress] {
+        let local = localProgress.merging(live) { $1 }
+        let account = HGAccountSync.shared
+        guard account.active else { return local }
+        return local.filter { $0.value.series.source != .hongguo || account.state.progress[$0.key] == nil }
+            .merging(account.state.progress, uniquingKeysWith: { _, cloud in cloud })
+    }
+
+    /// Guest favorites merged with the signed-in Hongguo account library.
+    var allFavorites: [HGSeries] {
+        let account = HGAccountSync.shared
+        guard account.active else { return localFavorites }
+        return account.state.favorites + localFavorites.filter { $0.source != .hongguo }
+    }
+
     var continueWatching: [WatchProgress] {
         progress.values.filter { SourceGate.shared.isVisible($0.series) }.sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    func progress(for s: HGSeries) -> WatchProgress? { progress[s.id] }
+    func progress(for s: HGSeries) -> WatchProgress? { live[s.id] ?? progress[s.id] }
 
     func record(_ s: HGSeries, index: Int, ep: Int, episodeID: String? = nil, seconds: Double, duration: Double) {
         guard seconds.isFinite, seconds >= 0 else { return }
+        let old = progress(for: s)
         let entry = WatchProgress(series: s, episodeIndex: index, episodeNumber: ep, episodeID: episodeID,
                                   seconds: seconds, duration: duration.isFinite ? duration : 0, updatedAt: Date())
-        if s.source == .hongguo, HGAccountSync.shared.active {
+        if s.source == .hongguo, HGAccountSync.shared.active, entry.episodeID != nil {
             HGAccountSync.shared.record(entry)
-        } else {
-            localProgress[s.id] = entry
-            save(localProgress, "stv.progress")
+            return
         }
+        live[s.id] = entry
+        if old == nil || old?.episodeIndex != index { publish() }
+        persistSoon()
+    }
+
+    /// The player closed or the app went to the background: make the latest samples visible and durable.
+    func flush() {
+        guard !live.isEmpty || persistTask != nil else { return }
+        publish()
+        saveProgress()
+    }
+
+    private func saveProgress() {
+        writes += 1
+        persistTask?.cancel(); persistTask = nil
+        save(localProgress, "stv.progress")
+    }
+
+    private func publish() {
+        guard !live.isEmpty else { return }
+        localProgress.merge(live) { $1 }
+        live.removeAll()
+    }
+
+    private func persistSoon() {
+        guard persistTask == nil else { return }
+        persistTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.persistTask = nil
+            let snapshot = self.localProgress.merging(self.live) { $1 }
+            let stamp = self.writes
+            let data = await Task.detached(priority: .utility) { try? JSONEncoder().encode(snapshot) }.value
+            if let data, stamp == self.writes { self.d.set(data, forKey: "stv.progress") }
+        }
+    }
+
+    /// Records from another store (TVBox v1 history): never replaces what is already known.
+    func merge(_ list: [WatchProgress]) {
+        let new = list.filter { progress(for: $0.series) == nil }
+        guard !new.isEmpty else { return }
+        publish()
+        for p in new { localProgress[p.id] = p }
+        saveProgress()
     }
 
     func removeProgress(_ s: HGSeries) {
         if s.source == .hongguo, HGAccountSync.shared.active {
             HGAccountSync.shared.removeHistory([s.id])
-        } else {
-            localProgress[s.id] = nil
-            save(localProgress, "stv.progress")
         }
+        live[s.id] = nil; localProgress[s.id] = nil; saveProgress()
     }
-
-    /// Clears the visible history from this device only.
+    /// Clears the visible history (hidden / locked sources keep theirs, like continueWatching).
     func clearHistory() {
+        publish()
         let visible = continueWatching
         let account = HGAccountSync.shared
         if account.active {
             account.removeHistory(visible.filter { $0.series.source == .hongguo }.map(\.id))
         }
-        for p in visible where !account.active || p.series.source != .hongguo { localProgress[p.id] = nil }
-        save(localProgress, "stv.progress")
+        for p in visible { localProgress[p.series.id] = nil }
+        saveProgress()
     }
 
     func isFavorite(_ s: HGSeries) -> Bool { allFavorites.contains { $0.id == s.id } }
@@ -96,10 +149,10 @@ final class LibraryStore: ObservableObject {
     func toggleFavorite(_ s: HGSeries) {
         if s.source == .hongguo, HGAccountSync.shared.active {
             HGAccountSync.shared.favorite(s, enabled: !isFavorite(s))
-        } else {
-            if isFavorite(s) { localFavorites.removeAll { $0.id == s.id } } else { localFavorites.insert(s, at: 0) }
-            save(localFavorites, "stv.favorites")
+            return
         }
+        if isFavorite(s) { localFavorites.removeAll { $0.id == s.id } } else { localFavorites.insert(s, at: 0) }
+        save(localFavorites, "stv.favorites")
     }
 
     func addSearch(_ q: String) {

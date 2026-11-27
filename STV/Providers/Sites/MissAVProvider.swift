@@ -18,8 +18,9 @@ struct MissAVProvider: SiteProvider {
     /// iPhone Safari UA the mirrors serve plain HTML to (also used by the verify sheet so `cf_clearance` matches).
     static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
     static let probePath = "/dm539/cn/new"
-    /// Video CDN that is reachable without Cloudflare (surrit.com is CF-gated).
-    static let videoHost = "surrit.mrstcdn.store"
+    /// Video CDNs that answer without Cloudflare (bare surrit.com is CF-gated; mrstcdn.store is kept as fallback).
+    static let videoHost = "c.surrit.com"
+    static let fallbackVideoHosts = ["c.surrit.com", "surrit.mrstcdn.store"]
     static let coverHosts = ["fourhoi.mrstcdn.store", "fourhoi.com"]
 
     /// Simplified-Chinese listing paths (`/dmNNN/cn/slug`); `sort=` is the site's own ordering parameter.
@@ -176,23 +177,25 @@ struct MissAVProvider: SiteProvider {
     }
 
     static func streamHeaders(forHost host: String, site: String) -> [String: String] {
+        // c.surrit.com rejects mirror Referers (e.g. missav.fans / missav.media) with 403; use an accepted origin.
         let origin = (host.hasSuffix("surrit.com") && (site.contains("missav.fans") || site.contains("missav.media")))
-            ? "https://missav.ws"
+            ? "https://missav.live"
             : site
         return ["Referer": origin + "/", "Origin": origin, "User-Agent": DramaSource.missav.userAgent]
     }
 
+    /// Candidate video CDN hosts in probe order: the host extracted from the page, then the known-good list.
+    static func candidateVideoHosts(extracted: String?) -> [String] {
+        var hosts: [String] = []
+        if let h = extracted?.lowercased(), !h.isEmpty, !h.hasSuffix("surrit.com") { hosts.append(h) }
+        for h in fallbackVideoHosts where !hosts.contains(h) { hosts.append(h) }
+        if let h = extracted?.lowercased(), !h.isEmpty, !hosts.contains(h) { hosts.append(h) }
+        return hosts
+    }
+
     /// 1080P/720P/480P/360P variants that actually answer across candidate CDN hosts, plus the master as 自动.
     static func streams(uuid: String, site: String, preferredHost: String? = nil) async -> [HGStream] {
-        let candidates: [String?] = preferredHost?.lowercased().hasSuffix("mrstcdn.store") == true
-            ? ["c.surrit.com", preferredHost, Self.videoHost]
-            : [preferredHost, "c.surrit.com", Self.videoHost]
-        var hosts: [String] = []
-        for candidate in candidates {
-            guard let host = candidate?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                  !host.isEmpty, !hosts.contains(host) else { continue }
-            hosts.append(host)
-        }
+        let hosts = candidateVideoHosts(extracted: preferredHost)
         if hosts.isEmpty { return [] }
         let fastStreams = await withTaskGroup(of: [HGStream].self, returning: [HGStream].self) { g in
             for (index, host) in hosts.enumerated() {

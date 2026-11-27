@@ -1,5 +1,6 @@
 import XCTest
 import UIKit
+import CryptoKit
 @testable import STV
 
 /// 1.5 plugin runtime: sandbox isolation, host API, manifest validation, bundled comic plugins (offline fixtures),
@@ -267,22 +268,20 @@ final class PluginTests: XCTestCase {
         XCTAssertTrue(diff.needsConsent)
     }
 
-    func testBundledPluginsValidate() throws {
-        let b = PluginInstaller.bundled()
-        let expected: Set<String> = [
-            "com.idj.bundled.manga18fx", "com.idj.bundled.komikindo", "com.idj.bundled.jm18comic",
-            "com.idj.bundled.picacg", "com.idj.bundled.ehentai",
-            "com.idj.bundled.91porn", "com.idj.bundled.eporner", "com.idj.bundled.hanime1",
-            "com.idj.bundled.hqporner", "com.idj.bundled.jable", "com.idj.bundled.missav",
-            "com.idj.bundled.pornhub", "com.idj.bundled.redtube", "com.idj.bundled.xnxx",
-            "com.idj.bundled.xvideos", "com.idj.bundled.youporn",
-        ]
-        XCTAssertEqual(Set(b.map(\.manifest.id)), expected)
-        for x in b {
-            XCTAssertTrue(x.manifest.adult, "\(x.name) must sit behind the adult switch")
-            let p = try PluginInstaller.prepare(bundle: x.data, origin: "test")
-            let tail = x.manifest.type == .comic ? "pages" : "play"
-            XCTAssertTrue(Set(p.exported).isSuperset(of: ["home", "category", "search", "detail", tail]), "\(x.name): \(p.exported)")
+    /// The app ships no plugins: every plugin comes from a subscription (see the `plugin` branch).
+    func testAppShipsNoBundledPlugins() {
+        XCTAssertTrue(PluginInstaller.bundled().isEmpty)
+    }
+
+    /// The comic plugin sources in this repo pack into valid, installable plugins.
+    func testPluginSourcesPackAndValidate() throws {
+        let packs = try Self.packedSources()
+        XCTAssertFalse(packs.isEmpty)
+        for (name, data) in packs {
+            let m = try Self.manifest(of: data)
+            XCTAssertTrue(m.adult, "\(name) must sit behind the adult switch")
+            let p = try PluginInstaller.prepare(bundle: data, origin: "test")
+            XCTAssertTrue(Set(p.exported).isSuperset(of: ["home", "category", "search", "detail", "pages"]), "\(name): \(p.exported)")
         }
     }
 
@@ -389,12 +388,46 @@ final class PluginTests: XCTestCase {
 
     // MARK: bundled comic plugins against saved pages (offline)
 
+    /// The manifest of a packed `.idjplugin` bundle.
+    static func manifest(of data: Data) throws -> PluginManifest {
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let md = try JSONSerialization.data(withJSONObject: obj["manifest"] ?? [:])
+        return try PluginManifest.decode(md)
+    }
+
+    /// Packs `PluginsSrc/<name>` into an `.idjplugin` bundle (same format the `plugin` branch publishes).
+    static func packedSources() throws -> [(name: String, data: Data)] {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("PluginsSrc")
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: root.path) else { return [] }
+        var out: [(String, Data)] = []
+        for name in names.sorted() {
+            let dir = root.appendingPathComponent(name)
+            guard let mf = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")) else { continue }
+            guard var manifest = try? JSONSerialization.jsonObject(with: mf) as? [String: Any],
+                  let entry = manifest["entry"] as? String,
+                  let code = try? Data(contentsOf: dir.appendingPathComponent(entry)) else { continue }
+            let h = "sha256-" + Data(SHA256.hash(data: code)).base64EncodedString()
+            var integrity = (manifest["integrity"] as? [String: Any]) ?? [:]
+            integrity["files"] = [entry: h]
+            manifest["integrity"] = integrity
+            let bundle: [String: Any] = [
+                "manifest": manifest,
+                "files": [entry: String(decoding: code, as: UTF8.self)],
+            ]
+            out.append((name, try JSONSerialization.data(withJSONObject: bundle)))
+        }
+        return out
+    }
+
     @MainActor func install(_ name: String) throws -> MangaSourceID {
-        let b = try XCTUnwrap(PluginInstaller.bundled().first { $0.name == name })
-        PluginRuntime.unload(b.manifest.id)
-        try PluginStore.shared.commit(try PluginInstaller.prepare(bundle: b.data, origin: "test"))
-        PluginStore.shared.setEnabled(b.manifest.id, true)
-        return .plugin(b.manifest.id)
+        let pack = try XCTUnwrap(Self.packedSources().first { $0.name == name })
+        let m = try Self.manifest(of: pack.data)
+        PluginRuntime.unload(m.id)
+        try PluginStore.shared.commit(try PluginInstaller.prepare(bundle: pack.data, origin: "test"))
+        PluginStore.shared.setEnabled(m.id, true)
+        return .plugin(m.id)
     }
 
     @MainActor func testManga18fxPlugin() async throws {
@@ -468,6 +501,9 @@ final class PluginTests: XCTestCase {
         XCTAssertEqual(PluginMedia.parse(pages[0])?.transform?["type"] as? String, "stripes")
         XCTAssertTrue(PluginMedia.parse(pages[0])?.url.host?.hasSuffix("18comic.ink") ?? false)
     }
+
+
+    // MARK: this fork's comic plugins (offline)
 
     func testCookieJarPersistsSessionCookies() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("jar-\(UUID().uuidString)")
@@ -824,13 +860,19 @@ final class PluginTests: XCTestCase {
 
     // MARK: 苹果 CMS
 
-    func testTVBoxImportDeduplicatesCMSAndSkipsSpiders() throws {
-        let data = Data(#"{"name":"demo","sites":[{"name":"CMS","type":1,"api":"http://cms.example/api.php/provide/vod/"},{"name":"jar","type":3,"api":"csp_demo"},{"name":"dup","type":1,"api":"https://cms.example/api.php/provide/vod/"}],"spider":"https://example.org/a.jar"}"#.utf8)
-        let config = try TVBoxImport.parse(data)
+    private func tvboxConfig(_ text: String) throws -> TVBoxConfig {
+        guard case .config(let c) = try TVBoxConfig.parse(text, "") else { throw TVBoxError("not a config") }
+        return c
+    }
+
+    /// Every site of a pasted TVBox config is kept for the TVBox page: nothing is dropped or sent to 采集站 any more.
+    func testTVBoxConfigKeepsEverySiteKind() throws {
+        let config = try tvboxConfig(#"{"name":"demo","sites":[{"name":"CMS","type":1,"api":"http://cms.example/api.php/provide/vod/"},{"name":"jar","type":3,"api":"csp_demo"},{"name":"dup","type":1,"api":"https://cms.example/api.php/provide/vod/"}],"spider":"https://example.org/a.jar"}"#)
         XCTAssertEqual(config.name, "demo")
-        XCTAssertEqual(config.sites.count, 1)
-        XCTAssertEqual(config.sites.first?.api, "https://cms.example/api.php/provide/vod/")
-        XCTAssertEqual(config.skipped, 2)
+        XCTAssertEqual(config.sites.map(\.name), ["CMS", "jar", "dup"])
+        XCTAssertEqual(config.sites.map(\.kind), [.cmsJson, .jar, .cmsJson])
+        XCTAssertEqual(config.sites[0].api, "http://cms.example/api.php/provide/vod/")
+        XCTAssertTrue(config.hasCode)
     }
 
     func testTVBoxLargeCatalogAndStandaloneLiveLists() throws {
@@ -838,16 +880,21 @@ final class PluginTests: XCTestCase {
         let xml = ["type": 0, "api": "https://cms.example/vod/xml"] as [String: Any]
         let live = ["name": "直播", "url": "https://cms.example/channels.m3u"]
         let bytes = try JSONSerialization.data(withJSONObject: ["sites": scripts + [xml], "lives": [live, live]])
-        let catalog = try TVBoxImport.parse(bytes)
-        XCTAssertEqual(catalog.sites.map(\.api), ["https://cms.example/vod/xml"])
+        let catalog = try tvboxConfig(String(decoding: bytes, as: UTF8.self))
+        XCTAssertEqual(catalog.sites.count, 601)
+        XCTAssertEqual(catalog.sites.filter { $0.kind == .cmsXml }.map(\.api), ["https://cms.example/vod/xml"])
         XCTAssertEqual(catalog.lives.map(\.url), ["https://cms.example/channels.m3u"])
-        XCTAssertEqual(catalog.skipped, 600)
     }
 
-    func testTVBoxImportRejectsExecutableOnlyConfig() {
-        XCTAssertThrowsError(try TVBoxImport.parse(Data(#"{"sites":[{"name":"jar","type":3,"api":"csp_demo"}],"spider":"x.jar"}"#.utf8))) { error in
-            XCTAssertTrue(error.localizedDescription.contains("type=1"))
-        }
+    /// Code-only configs import too, but ask for trust before anything runs.
+    func testPastedTVBoxConfigsAreRecognised() async throws {
+        let text = #"{"sites":[{"name":"jar","type":3,"api":"csp_demo"}],"spider":"x.jar"}"#
+        XCTAssertTrue(try tvboxConfig(text).hasCode)
+        guard case .tvbox(let pasted) = try await PluginInstaller.interpret("  " + text + "\n") else { return XCTFail("not recognised") }
+        XCTAssertEqual(pasted, text)
+        let repo = TVBoxRepo(RepoRecord(id: "r", name: "n", url: ""), try tvboxConfig(text))
+        XCTAssertTrue(repo.needsTrust)
+        XCTAssertFalse(repo.trusted)
     }
 
     @MainActor func testCMSCategoryRequestsKeepFullCategoryList() async throws {
