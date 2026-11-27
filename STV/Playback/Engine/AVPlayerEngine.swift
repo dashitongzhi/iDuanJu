@@ -52,6 +52,7 @@ import UIKit
         transport.expectPaused(true)
         statusObservation = nil
         guard let item = PlaybackCoordinator.makeItem(src, stream: stream) else { throw URLError(.badURL) }
+        item.preferredForwardBufferDuration = 15
         awaitingFirstPlay = true
         item.nowPlayingInfo = [MPMediaItemPropertyTitle: title]
         audioGroup = nil; legibleGroup = nil; audioTracks = []; subtitleTracks = []; selectedAudio = nil; selectedSubtitle = nil

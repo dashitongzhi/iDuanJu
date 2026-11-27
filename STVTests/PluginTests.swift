@@ -268,9 +268,25 @@ final class PluginTests: XCTestCase {
         XCTAssertTrue(diff.needsConsent)
     }
 
-    /// The app ships no plugins: every plugin comes from a subscription (see the `plugin` branch).
-    func testAppShipsNoBundledPlugins() {
-        XCTAssertTrue(PluginInstaller.bundled().isEmpty)
+    /// The app bundles all 18 plugins and auto-seeds them on launch, alongside built-in manga sources.
+    @MainActor func testAppShipsAndAutoSeedsBundledPlugins() throws {
+        let bundled = PluginInstaller.bundled()
+        XCTAssertEqual(bundled.count, 18)
+        let ids = Set(bundled.map(\.manifest.id))
+        for expected in ["com.iduanju.hongguo", "com.iduanju.huangguo", "com.idj.bundled.missav",
+                         "com.idj.bundled.ehentai", "com.idj.bundled.picacg", "com.idj.bundled.jm18comic"] {
+            XCTAssertTrue(ids.contains(expected), "missing bundled plugin: \(expected)")
+        }
+        let missav = try XCTUnwrap(bundled.first { $0.manifest.id == "com.idj.bundled.missav" })
+        XCTAssertEqual(missav.manifest.version, "1.1.0")
+        for item in bundled {
+            _ = try PluginInstaller.prepare(bundle: item.data, origin: "bundled-test")
+        }
+        XCTAssertNotNil(PluginStore.snapshot("com.iduanju.hongguo"))
+        XCTAssertNotNil(PluginStore.snapshot("com.idj.bundled.ehentai"))
+        XCTAssertNotNil(PluginStore.snapshot("com.idj.bundled.picacg"))
+        XCTAssertNotNil(PluginStore.snapshot("com.idj.bundled.jm18comic"))
+        XCTAssertTrue(MangaSourceID.allCases.contains(.baozi))
     }
 
     /// The comic plugin sources in this repo pack into valid, installable plugins.

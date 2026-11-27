@@ -424,6 +424,7 @@ struct MangaReaderView: View {
     @State private var scale: CGFloat = 1
     @State private var baseScale: CGFloat = 1
     @State private var visible: Set<Int> = []
+    @State private var preloadTask: Task<Void, Never>?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     /// Not observed: the reader writes progress here on every page, and nothing on screen reads it back.
@@ -465,6 +466,7 @@ struct MangaReaderView: View {
         .accessibilityIdentifier("manga.reader")
         .preferredColorScheme(.dark)
         .compatOnChange(of: vertical) { visible = [] }
+        .onDisappear { preloadTask?.cancel() }
     }
 
     private var verticalReader: some View {
@@ -590,11 +592,23 @@ struct MangaReaderView: View {
         preload(from: page)
     }
 
-    /// Warm the image cache for the next few pages.
+    /// Warm the image cache sequentially (current page & next page first) so slow Wi-Fi never starves the screen.
     private func preload(from p: Int) {
-        let next = pages.dropFirst(p + 1).prefix(4)
+        preloadTask?.cancel()
+        let snapshot = pages
         let h = provider.imageHeaders
-        for u in next { Task { _ = try? await CoverStore.shared.image(url: u, headers: h) } }
+        preloadTask = Task {
+            guard snapshot.indices.contains(p) else { return }
+            _ = try? await CoverStore.shared.image(url: snapshot[p], headers: h)
+            guard !Task.isCancelled else { return }
+            if snapshot.indices.contains(p + 1) {
+                _ = try? await CoverStore.shared.image(url: snapshot[p + 1], headers: h)
+            }
+            for idx in (p + 2)..<min(snapshot.count, p + 7) {
+                guard !Task.isCancelled else { return }
+                _ = try? await CoverStore.shared.image(url: snapshot[idx], headers: h)
+            }
+        }
     }
 }
 
@@ -616,7 +630,18 @@ struct MangaPageImage: View {
         .task(id: url) { await load() }
     }
     private func load() async {
-        do { image = try await CoverStore.shared.image(url: url, headers: headers) } catch { failed = true }
+        for attempt in 0..<2 {
+            do {
+                image = try await CoverStore.shared.image(url: url, headers: headers)
+                failed = false
+                return
+            } catch is CancellationError {
+                return
+            } catch {
+                if attempt == 0 { try? await Task.sleep(for: .milliseconds(350)) }
+            }
+        }
+        failed = true
     }
 }
 

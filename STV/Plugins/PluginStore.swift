@@ -97,14 +97,81 @@ final class PluginStore: ObservableObject {
     private var indexURL: URL { PluginPaths.root.appendingPathComponent("index.json") }
     private let d = UserDefaults.standard
     static let subsKey = "stv.plugins.subscriptions"
+    static let defaultSubscriptionURL = "https://raw.githubusercontent.com/dashitongzhi/iDuanJu/plugin/subscription.json"
+    static let seededVersionsKey = "stv.plugins.seededVersions"
 
     private init() {
         if let data = try? Data(contentsOf: indexURL), let list = try? JSONDecoder().decode([InstalledPlugin].self, from: data) { plugins = list }
         subscriptions = d.data(forKey: Self.subsKey).flatMap { try? JSONDecoder().decode([PluginSubscription].self, from: $0) } ?? []
+        seedBundledIfNeeded()
         publish()
         #if DEBUG
         DebugPlugins.seedIfRequested(self)
         #endif
+    }
+
+    private func seedBundledIfNeeded() {
+        guard ProcessInfo.processInfo.environment["STV_SKIP_BUNDLED_SEED"] != "1" else { return }
+        var seeded = (d.dictionary(forKey: Self.seededVersionsKey) as? [String: String]) ?? [:]
+        var changed = false
+        for (_, manifest, data) in PluginInstaller.bundled() {
+            let existing = plugins.first { $0.id == manifest.id }
+            let missingFile = existing.map {
+                !FileManager.default.fileExists(atPath: PluginPaths.dir(manifest.id).appendingPathComponent($0.manifest.entry).path)
+            } ?? true
+            let shouldInstall = existing.map {
+                PluginManifest.compare(manifest.version, $0.manifest.version) > 0 || missingFile
+            } ?? (seeded[manifest.id] != manifest.version || plugins.isEmpty)
+            guard shouldInstall,
+                  let bundle = try? JSONDecoder().decode(PluginBundle.self, from: data),
+                  let js = bundle.files[manifest.entry] else { continue }
+            let jsData = Data(js.utf8)
+            let hash = PluginManifest.fileHash(jsData)
+            if let declared = manifest.integrity?.files?[manifest.entry],
+               !declared.isEmpty, !declared.contains("<"), declared != hash {
+                continue
+            }
+            let dir = PluginPaths.dir(manifest.id)
+            guard (try? jsData.write(to: dir.appendingPathComponent(manifest.entry), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])) != nil,
+                  (try? JSONEncoder().encode(manifest).write(to: dir.appendingPathComponent("manifest.json"), options: .atomic)) != nil else {
+                continue
+            }
+            var rec = existing ?? InstalledPlugin(manifest: manifest, fileHashes: [:], origin: "内置")
+            rec.manifest = manifest
+            rec.fileHashes = [manifest.entry: hash]
+            rec.updatedAt = Date()
+            rec.failures = 0
+            rec.disabledReason = nil
+            rec.enabled = existing?.enabled ?? true
+            let keys = Set((manifest.settings ?? []).map(\.key))
+            rec.settings = rec.settings.filter { keys.contains($0.key) }
+            plugins.removeAll { $0.id == rec.id }
+            plugins.append(rec)
+            seeded[manifest.id] = manifest.version
+            changed = true
+        }
+        if changed {
+            if let encoded = try? JSONEncoder().encode(plugins) { try? encoded.write(to: indexURL, options: .atomic) }
+            d.set(seeded, forKey: Self.seededVersionsKey)
+        }
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+           !subscriptions.contains(where: { $0.url == Self.defaultSubscriptionURL }) {
+            var sub = PluginSubscription(url: Self.defaultSubscriptionURL)
+            if let root = Bundle.main.resourceURL {
+                let candidates = [
+                    root.appendingPathComponent("subscription.json"),
+                    root.appendingPathComponent("Plugins/subscription.json"),
+                ]
+                for url in candidates {
+                    if let subData = try? Data(contentsOf: url) {
+                        try? PluginInstaller.applySubscription(subData, to: &sub)
+                        break
+                    }
+                }
+            }
+            subscriptions.append(sub)
+            if let encodedSubs = try? JSONEncoder().encode(subscriptions) { d.set(encodedSubs, forKey: Self.subsKey) }
+        }
     }
 
     private func publish() {

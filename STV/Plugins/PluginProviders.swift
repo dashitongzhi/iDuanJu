@@ -61,7 +61,9 @@ enum PluginMedia {
                         newRequest request: URLRequest) async -> URLRequest? {
             guard let u = request.url, let h = u.host, u.scheme == "https" || u.scheme == "http", policy.allows(h),
                   !NetGuard.isIPLiteral(h), !NetGuard.resolvesToBlocked(h) else { blocked = request.url?.host; return nil }
-            return request
+            var r = request
+            r.assumesHTTP3Capable = false
+            return r
         }
     }
 
@@ -70,7 +72,9 @@ enum PluginMedia {
         c.httpCookieStorage = nil
         c.httpShouldSetCookies = false
         c.urlCache = nil
-        c.timeoutIntervalForRequest = 20
+        c.timeoutIntervalForRequest = 15
+        c.timeoutIntervalForResource = 45
+        c.httpMaximumConnectionsPerHost = 10
         return URLSession(configuration: c)
     }()
 
@@ -79,45 +83,86 @@ enum PluginMedia {
         guard let r = parse(ref) else { throw ProviderError.invalid("图片地址无效") }
         guard let rec = PluginStore.snapshot(r.plugin), rec.enabled else { throw ProviderError.invalid("插件未启用") }
         let policy = DomainPolicy(rec.manifest.mediaDomains + rec.manifest.httpDomains + rec.extraDomains)
-        var targetURL = r.url
-        var targetHeaders = r.headers
-        var finalTransform = r.transform
-        if (r.transform?["type"] as? String) == "resolve" {
-            let res = try await PluginRuntime.call(r.plugin, "resolveImage", ["url": r.url.absoluteString]) as? [String: Any] ?? [:]
-            let resolved = PluginOut.url(res["url"])
-            guard let u = URL(string: resolved), !resolved.isEmpty else {
-                throw ProviderError.upstream("插件未能解析图片地址")
+        func fetchOnce() async throws -> (Data, [String: Any]?) {
+            var targetURL = r.url
+            var targetHeaders = r.headers
+            var finalTransform = r.transform
+            if (r.transform?["type"] as? String) == "resolve" {
+                let res = try await PluginRuntime.call(r.plugin, "resolveImage", ["url": r.url.absoluteString]) as? [String: Any] ?? [:]
+                let resolved = PluginOut.url(res["url"])
+                guard let u = URL(string: resolved), !resolved.isEmpty else {
+                    throw ProviderError.upstream("插件未能解析图片地址")
+                }
+                targetURL = u
+                let extra = PluginOut.headers(res["headers"])
+                if !extra.isEmpty { targetHeaders = targetHeaders.merging(extra) { _, b in b } }
+                if let t = res["transform"] as? [String: Any], ["stripes", "aes"].contains(t["type"] as? String ?? "") {
+                    finalTransform = t
+                } else {
+                    finalTransform = nil
+                }
             }
-            targetURL = u
-            let extra = PluginOut.headers(res["headers"])
-            if !extra.isEmpty { targetHeaders = targetHeaders.merging(extra) { _, b in b } }
-            if let t = res["transform"] as? [String: Any], ["stripes", "aes"].contains(t["type"] as? String ?? "") {
-                finalTransform = t
-            } else {
-                finalTransform = nil
+            guard let host = targetURL.host, targetURL.scheme == "https" || targetURL.scheme == "http", policy.allows(host), !NetGuard.isIPLiteral(host) else {
+                PluginLog.add(r.plugin, "✕ 图片域名未授权 \(targetURL.host ?? "?")")
+                throw ProviderError.invalid("图片域名未授权：\(targetURL.host ?? "")")
+            }
+            let blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
+            if blocked { throw ProviderError.invalid("图片地址解析到内网") }
+            if let fx = PluginFixtures.responder, let reply = fx(URLRequest(url: targetURL)) {
+                return (reply.body, finalTransform)
+            }
+            func requestBytes(_ url: URL) async throws -> Data {
+                var req = URLRequest(url: url)
+                req.assumesHTTP3Capable = false
+                req.setValue(rec.learnedUA ?? PluginHostContext.defaultUA, forHTTPHeaderField: "User-Agent")
+                for (k, v) in targetHeaders where allowedHeaders.contains(k.lowercased()) { req.setValue(v, forHTTPHeaderField: k) }
+                let cs = PluginRuntime.jar(r.plugin).cookies(for: url)
+                for (k, v) in HTTPCookie.requestHeaderFields(with: cs) { req.setValue(v, forHTTPHeaderField: k) }
+                let guardD = RedirectGuard(policy: policy)
+                let (d, resp) = try await session.data(for: req, delegate: guardD)
+                if let b = guardD.blocked { throw ProviderError.invalid("图片跳转到未授权域名 \(b)") }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                guard (200..<300).contains(code), !d.isEmpty else { throw ProviderError.upstream("图片 HTTP \(code) · \(url.host ?? host)") }
+                guard d.count <= 30 << 20 else { throw ProviderError.upstream("图片太大") }
+                return d
+            }
+            do {
+                return (try await requestBytes(targetURL), finalTransform)
+            } catch {
+                if targetURL.host?.lowercased() == "fourhoi.mrstcdn.store",
+                   policy.allows("fourhoi.com"),
+                   var comps = URLComponents(url: targetURL, resolvingAgainstBaseURL: false) {
+                    comps.host = "fourhoi.com"
+                    if let fallbackURL = comps.url {
+                        return (try await requestBytes(fallbackURL), finalTransform)
+                    }
+                }
+                throw error
             }
         }
-        guard let host = targetURL.host, targetURL.scheme == "https" || targetURL.scheme == "http", policy.allows(host), !NetGuard.isIPLiteral(host) else {
-            PluginLog.add(r.plugin, "✕ 图片域名未授权 \(targetURL.host ?? "?")")
-            throw ProviderError.invalid("图片域名未授权：\(targetURL.host ?? "")")
+        func isTransient(_ error: Error) -> Bool {
+            if let u = error as? URLError {
+                return [.timedOut, .networkConnectionLost, .cannotConnectToHost, .secureConnectionFailed, .dnsLookupFailed, .cannotFindHost].contains(u.code)
+            }
+            if case let ProviderError.upstream(msg) = error {
+                return msg.contains("HTTP 502") || msg.contains("HTTP 503") || msg.contains("HTTP 504") || msg.contains("HTTP 200")
+            }
+            return false
         }
-        let blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
-        if blocked { throw ProviderError.invalid("图片地址解析到内网") }
-        var data: Data
-        if let fx = PluginFixtures.responder, let reply = fx(URLRequest(url: targetURL)) { data = reply.body }
-        else {
-            var req = URLRequest(url: targetURL)
-            req.setValue(rec.learnedUA ?? PluginHostContext.defaultUA, forHTTPHeaderField: "User-Agent")
-            for (k, v) in targetHeaders where allowedHeaders.contains(k.lowercased()) { req.setValue(v, forHTTPHeaderField: k) }
-            let cs = PluginRuntime.jar(r.plugin).cookies(for: targetURL)
-            for (k, v) in HTTPCookie.requestHeaderFields(with: cs) { req.setValue(v, forHTTPHeaderField: k) }
-            let guardD = RedirectGuard(policy: policy)
-            let (d, resp) = try await session.data(for: req, delegate: guardD)
-            if let b = guardD.blocked { throw ProviderError.invalid("图片跳转到未授权域名 \(b)") }
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200..<300).contains(code), !d.isEmpty else { throw ProviderError.upstream("图片 HTTP \(code) · \(host)") }
-            guard d.count <= 30 << 20 else { throw ProviderError.upstream("图片太大") }
-            data = d
+        var data = Data()
+        var finalTransform: [String: Any]?
+        for attempt in 0..<2 {
+            do {
+                (data, finalTransform) = try await fetchOnce()
+                break
+            } catch {
+                if attempt == 0, PluginFixtures.responder == nil, isTransient(error) {
+                    try? await Task.sleep(for: .milliseconds(300))
+                    try Task.checkCancellation()
+                    continue
+                }
+                throw error
+            }
         }
         if let t = finalTransform { data = try apply(t, data) }
         return data

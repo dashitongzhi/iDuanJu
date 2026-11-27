@@ -96,8 +96,9 @@ actor CoverStore {
     private var trimmed = false
     private let session: URLSession = {
         let c = URLSessionConfiguration.default
-        c.timeoutIntervalForRequest = 10
-        c.httpMaximumConnectionsPerHost = 8
+        c.timeoutIntervalForRequest = 15
+        c.timeoutIntervalForResource = 45
+        c.httpMaximumConnectionsPerHost = 10
         // Covers are kept (decrypted) in `diskDir`; a second copy in URLCache only costs disk and memory.
         c.urlCache = nil
         return URLSession(configuration: c)
@@ -259,10 +260,25 @@ actor CoverStore {
                 hdrs["Origin"] = hdrs["Origin"] ?? HuangguoClient.frontendURL
             }
             for (k, v) in hdrs { req.setValue(v, forHTTPHeaderField: k) }
-            let (data, resp) = try await session.data(for: req)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            guard (200..<300).contains(code), !data.isEmpty else { throw ProviderError.upstream(data.isEmpty && code == 200 ? "cover empty body" : "cover HTTP \(code)") }
-            return try CoverCrypto.decrypt(data, kind: kind)
+            for attempt in 0..<2 {
+                do {
+                    let (data, resp) = try await session.data(for: req)
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    if attempt == 0, [502, 503, 504].contains(code) {
+                        try? await Task.sleep(for: .milliseconds(300))
+                        try Task.checkCancellation()
+                        continue
+                    }
+                    guard (200..<300).contains(code), !data.isEmpty else {
+                        throw ProviderError.upstream(data.isEmpty && code == 200 ? "cover empty body" : "cover HTTP \(code)")
+                    }
+                    return try CoverCrypto.decrypt(data, kind: kind)
+                } catch let e as URLError where attempt == 0 && [.timedOut, .networkConnectionLost, .cannotConnectToHost, .secureConnectionFailed, .dnsLookupFailed, .cannotFindHost].contains(e.code) {
+                    try? await Task.sleep(for: .milliseconds(300))
+                    try Task.checkCancellation()
+                }
+            }
+            throw ProviderError.upstream("cover HTTP 0")
         }
         // The missav cover CDN answers with an empty body for some objects; the same object
         // is served under the second host.

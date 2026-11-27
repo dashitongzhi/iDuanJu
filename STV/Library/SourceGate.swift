@@ -22,12 +22,43 @@ final class SourceGate: ObservableObject {
 
     private init() {
         let raw = d.stringArray(forKey: "stv.sources.enabled") ?? []
-        enabled = Set(raw.compactMap(DramaSource.init(rawValue:)).filter { $0.isDynamic || $0.isAdult })
+        let legacyMap: [String: String] = [
+            "missav": "p.com.idj.bundled.missav",
+            "jable": "p.com.idj.bundled.jable",
+            "hanime1": "p.com.idj.bundled.hanime1",
+            "eporner": "p.com.idj.bundled.eporner",
+            "hqporner": "p.com.idj.bundled.hqporner",
+            "pornhub": "p.com.idj.bundled.pornhub",
+            "redtube": "p.com.idj.bundled.redtube",
+            "xnxx": "p.com.idj.bundled.xnxx",
+            "xvideos": "p.com.idj.bundled.xvideos",
+            "youporn": "p.com.idj.bundled.youporn",
+            "91porn": "p.com.idj.bundled.91porn",
+            "huangguo": "p.com.iduanju.huangguo",
+        ]
+        let mappedRaw = raw.map { legacyMap[$0] ?? $0 }
+        let initialEnabled = Set(mappedRaw.compactMap(DramaSource.init(rawValue:)).filter { $0.isDynamic || $0.isAdult })
+        enabled = initialEnabled
+        if mappedRaw != raw {
+            d.set(initialEnabled.map(\.rawValue).sorted(), forKey: "stv.sources.enabled")
+        }
         lockEnabled = d.bool(forKey: "stv.sources.lock")
         unlocked = !d.bool(forKey: "stv.sources.lock")
         adultChannels = d.bool(forKey: "stv.sources.adultChannels")
         adultManga = d.bool(forKey: "stv.sources.adultManga")
         huangguo = d.bool(forKey: "stv.sources.huangguo")
+        let inTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || ProcessInfo.processInfo.arguments.contains("-ui-testing")
+        if !inTests && !d.bool(forKey: "stv.sources.autoImportedBundled_v1") {
+            _ = PluginStore.shared
+            adultManga = true
+            d.set(true, forKey: "stv.sources.adultManga")
+            for p in PluginStore.allSnapshot() where p.manifest.adult && [.video, .shortdrama].contains(p.manifest.type) {
+                enabled.insert(.plugin(p.id))
+            }
+            d.set(enabled.map(\.rawValue).sorted(), forKey: "stv.sources.enabled")
+            d.set(true, forKey: "stv.sources.autoImportedBundled_v1")
+        }
         #if DEBUG
         // Simulator screenshot hook: STV_SOURCES=jable,missav enables those sites for this run.
         if let e = ProcessInfo.processInfo.environment["STV_SOURCES"], !e.isEmpty {
