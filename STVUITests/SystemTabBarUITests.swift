@@ -1,0 +1,41 @@
+import XCTest
+
+/// The native (system) tab bar is the app's root navigation: it must exist, carry every root
+/// page, hide while a page is pushed on top of it, and come back — still on the same tab —
+/// when the user swipes back to the root.
+///
+/// Launched through `STV_TAB` so the test starts on 我的 without depending on the home feed.
+final class SystemTabBarUITests: XCTestCase {
+    func testSystemTabsHideOnPushAndRestoreOnReturn() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["STV_TAB"] = "4"   // 我的 (root tabs: 首页 / TVBox / 找剧 / 搜索 / 我的)
+        app.launch()
+        let tabs = app.tabBars.firstMatch
+        XCTAssertTrue(tabs.waitForExistence(timeout: 10))
+        for title in ["首页", "TVBox", "找剧", "搜索", "我的"] {
+            XCTAssertTrue(tabs.buttons[title].exists, "missing native tab \(title)")
+        }
+        XCTAssertTrue(tabs.buttons["我的"].isSelected)
+
+        let sources = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "片源管理")).firstMatch
+        sources.tap()
+        // Pushed one level deep: the tab bar gives the screen to the page.
+        let hidden = NSPredicate(format: "exists == false")
+        XCTAssertEqual(XCTWaiter.wait(for: [expectation(for: hidden, evaluatedWith: tabs)], timeout: 5), .completed)
+
+        // Swipe back from the edge to pop to the root.
+        let window = app.windows.firstMatch
+        window.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.5))
+            .press(forDuration: 0.05, thenDragTo:
+                window.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)))
+        XCTAssertTrue(tabs.waitForExistence(timeout: 5))
+        XCTAssertTrue(tabs.buttons["我的"].isSelected)
+
+        // The bar is live again: 搜索 opens its field, 我的 goes back to the profile.
+        tabs.buttons["搜索"].tap()
+        XCTAssertTrue(app.textFields.firstMatch.waitForExistence(timeout: 5))
+        tabs.buttons["我的"].tap()
+        XCTAssertTrue(sources.waitForExistence(timeout: 5))
+    }
+}
