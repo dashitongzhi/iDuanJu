@@ -79,19 +79,37 @@ enum PluginMedia {
         guard let r = parse(ref) else { throw ProviderError.invalid("图片地址无效") }
         guard let rec = PluginStore.snapshot(r.plugin), rec.enabled else { throw ProviderError.invalid("插件未启用") }
         let policy = DomainPolicy(rec.manifest.mediaDomains + rec.manifest.httpDomains + rec.extraDomains)
-        guard let host = r.url.host, r.url.scheme == "https" || r.url.scheme == "http", policy.allows(host), !NetGuard.isIPLiteral(host) else {
-            PluginLog.add(r.plugin, "✕ 图片域名未授权 \(r.url.host ?? "?")")
-            throw ProviderError.invalid("图片域名未授权：\(r.url.host ?? "")")
+        var targetURL = r.url
+        var targetHeaders = r.headers
+        var finalTransform = r.transform
+        if (r.transform?["type"] as? String) == "resolve" {
+            let res = try await PluginRuntime.call(r.plugin, "resolveImage", ["url": r.url.absoluteString]) as? [String: Any] ?? [:]
+            let resolved = PluginOut.url(res["url"])
+            guard let u = URL(string: resolved), !resolved.isEmpty else {
+                throw ProviderError.upstream("插件未能解析图片地址")
+            }
+            targetURL = u
+            let extra = PluginOut.headers(res["headers"])
+            if !extra.isEmpty { targetHeaders = targetHeaders.merging(extra) { _, b in b } }
+            if let t = res["transform"] as? [String: Any], ["stripes", "aes"].contains(t["type"] as? String ?? "") {
+                finalTransform = t
+            } else {
+                finalTransform = nil
+            }
+        }
+        guard let host = targetURL.host, targetURL.scheme == "https" || targetURL.scheme == "http", policy.allows(host), !NetGuard.isIPLiteral(host) else {
+            PluginLog.add(r.plugin, "✕ 图片域名未授权 \(targetURL.host ?? "?")")
+            throw ProviderError.invalid("图片域名未授权：\(targetURL.host ?? "")")
         }
         let blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
         if blocked { throw ProviderError.invalid("图片地址解析到内网") }
         var data: Data
-        if let fx = PluginFixtures.responder, let reply = fx(URLRequest(url: r.url)) { data = reply.body }
+        if let fx = PluginFixtures.responder, let reply = fx(URLRequest(url: targetURL)) { data = reply.body }
         else {
-            var req = URLRequest(url: r.url)
+            var req = URLRequest(url: targetURL)
             req.setValue(rec.learnedUA ?? PluginHostContext.defaultUA, forHTTPHeaderField: "User-Agent")
-            for (k, v) in r.headers where allowedHeaders.contains(k.lowercased()) { req.setValue(v, forHTTPHeaderField: k) }
-            let cs = PluginRuntime.jar(r.plugin).cookies(for: r.url)
+            for (k, v) in targetHeaders where allowedHeaders.contains(k.lowercased()) { req.setValue(v, forHTTPHeaderField: k) }
+            let cs = PluginRuntime.jar(r.plugin).cookies(for: targetURL)
             for (k, v) in HTTPCookie.requestHeaderFields(with: cs) { req.setValue(v, forHTTPHeaderField: k) }
             let guardD = RedirectGuard(policy: policy)
             let (d, resp) = try await session.data(for: req, delegate: guardD)
@@ -101,7 +119,7 @@ enum PluginMedia {
             guard d.count <= 30 << 20 else { throw ProviderError.upstream("图片太大") }
             data = d
         }
-        if let t = r.transform { data = try apply(t, data) }
+        if let t = finalTransform { data = try apply(t, data) }
         return data
     }
 
@@ -275,7 +293,7 @@ struct JSComicProvider: MangaProvider {
             guard !u.isEmpty else { return nil }
             let h = common.merging(PluginOut.headers(i["headers"])) { _, b in b }
             var t = i["transform"] as? [String: Any]
-            if let tt = t, !["stripes", "aes"].contains(tt["type"] as? String ?? "") { t = nil }
+            if let tt = t, !["stripes", "aes", "resolve"].contains(tt["type"] as? String ?? "") { t = nil }
             return PluginMedia.ref(plugin: pluginID, url: u, headers: h, transform: t)
         }
         guard !imgs.isEmpty else { throw ProviderError.upstream("插件没有返回图片") }

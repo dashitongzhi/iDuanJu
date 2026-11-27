@@ -166,7 +166,12 @@ final class PluginStore {
 
     func setSetting(_ id: String, _ key: String, _ value: String) {
         guard let s = plugin(id)?.manifest.settings?.first(where: { $0.key == key }) else { return }
-        if s.type == "secret" { PluginSecrets.set(id, key, value) } else { mutate(id) { $0.settings[key] = value } }
+        if s.type == "secret" {
+            PluginSecrets.set(id, key, value.isEmpty ? nil : value)
+            revision += 1
+        } else {
+            mutate(id) { $0.settings[key] = value }
+        }
         PluginRuntime.unload(id)
     }
 
@@ -221,7 +226,35 @@ final class PluginStore {
         let store = PluginCF.configuration(id).websiteDataStore
         let cookies = await store.httpCookieStore.allCookies().filter { policy.allows($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))) }
         PluginRuntime.jar(id).add(cookies)
+        revision += 1
         PluginLog.add(id, "从验证页同步 \(cookies.count) 个 cookie")
+    }
+
+    func preferredWebURL(_ id: String, path: String = "/") -> URL? {
+        guard let rec = plugin(id) else { return nil }
+        let policy = DomainPolicy(rec.manifest.httpDomains + rec.extraDomains)
+        let mirror = (rec.settings["mirror"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let host: String? = if !mirror.isEmpty && mirror != "自动" && policy.allows(mirror) {
+            mirror
+        } else {
+            rec.manifest.httpDomains.first { !$0.hasPrefix("*") } ?? rec.extraDomains.first { !$0.hasPrefix("*") }
+        }
+        guard let host else { return nil }
+        let normalizedPath = path.hasPrefix("/") ? path : "/" + path
+        return URL(string: "https://\(host)\(normalizedPath)")
+    }
+
+    func loginWebURL(_ id: String) -> URL? {
+        guard let rec = plugin(id), rec.manifest.allowsLogin else { return nil }
+        if id == "com.idj.bundled.picacg" { return nil }
+        if id == "com.idj.bundled.ehentai" { return URL(string: "https://forums.e-hentai.org/index.php?act=Login&CODE=00") }
+        return preferredWebURL(id, path: "/login")
+    }
+
+    func hasLoginSession(_ id: String) -> Bool {
+        if !PluginRuntime.jar(id).all.isEmpty { return true }
+        guard let rec = plugin(id) else { return false }
+        return (rec.manifest.settings ?? []).contains { $0.type == "secret" && !(PluginSecrets.get(id, $0.key) ?? "").isEmpty }
     }
 
     private func mutate(_ id: String, _ f: (inout InstalledPlugin) -> Void) {

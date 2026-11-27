@@ -202,6 +202,7 @@ enum PluginError: LocalizedError, Equatable {
         }
     }
     var code: String { if case .runtime(let c, _) = self { return c }; return "E_INSTALL" }
+    var rawMessage: String { if case .runtime(_, let m) = self { return m }; return errorDescription ?? "" }
 
     static func describe(_ code: String, _ m: String) -> String {
         switch code {
@@ -215,7 +216,10 @@ enum PluginError: LocalizedError, Equatable {
         case "E_NETWORK": "网络错误：\(m)"
         case "E_HTTP": "站点返回错误：\(m)"
         case "E_RATE_LIMIT": "请求太频繁，稍后再试：\(m)"
-        case "E_LOGIN_REQUIRED": "需要登录：\(m)"
+        case "E_LOGIN_REQUIRED":
+            m.hasPrefix("http://") || m.hasPrefix("https://")
+                ? "需要登录该站点。点「去登录」完成登录后重试。"
+                : "需要登录：\(m)"
         default: "\(m) (\(code))"
         }
     }

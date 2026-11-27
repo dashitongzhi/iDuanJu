@@ -137,6 +137,7 @@ import SwiftUI
 struct PluginVerifySheet: View {
     let pluginID: String
     let url: URL
+    var title: String? = nil
     var onDone: () -> Void = {}
     @Environment(\.dismiss) private var dismiss
 
@@ -144,7 +145,7 @@ struct PluginVerifySheet: View {
         NavigationStack {
             PluginWebView(pluginID: pluginID, url: url)
                 .ignoresSafeArea(edges: .bottom)
-                .navigationTitle(url.host ?? "验证")
+                .navigationTitle(title ?? url.host ?? "验证")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {

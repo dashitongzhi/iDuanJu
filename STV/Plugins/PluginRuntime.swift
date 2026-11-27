@@ -146,7 +146,10 @@ final class PluginHostContext: @unchecked Sendable {
                 return .success(nil)
             case "settings.all":
                 var visible = settings
-                for s in manifest.settings ?? [] where s.type == "secret" { visible[s.key] = "@@secret:\(s.key)@@" }
+                for s in manifest.settings ?? [] where s.type == "secret" {
+                    let hasVal = !(PluginSecrets.get(id, s.key) ?? "").isEmpty
+                    visible[s.key] = hasVal ? "@@secret:\(s.key)@@" : ""
+                }
                 for s in manifest.settings ?? [] where visible[s.key] == nil { visible[s.key] = s.default ?? "" }
                 return .success(try out(visible))
             case "log":
@@ -177,6 +180,15 @@ final class PluginHostContext: @unchecked Sendable {
         return r
     }
 
+    func substituteSecretsInJSON(_ v: Any) -> Any {
+        switch v {
+        case let s as String: return substituteSecrets(s)
+        case let arr as [Any]: return arr.map(substituteSecretsInJSON)
+        case let dict as [String: Any]: return dict.mapValues(substituteSecretsInJSON)
+        default: return v
+        }
+    }
+
     private func httpRequest(_ a: [String: Any]) throws -> [String: Any] {
         requestsThisCall += 1
         guard requestsThisCall <= Self.maxRequestsPerCall else {
@@ -191,7 +203,7 @@ final class PluginHostContext: @unchecked Sendable {
         if let body = a["body"], !(body is NSNull) {
             switch a["bodyType"] as? String ?? (body is String ? "text" : "json") {
             case "json":
-                req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.fragmentsAllowed])
+                req.httpBody = try JSONSerialization.data(withJSONObject: substituteSecretsInJSON(body), options: [.fragmentsAllowed])
                 if req.value(forHTTPHeaderField: "Content-Type") == nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
             case "form":
                 let o = body as? [String: Any] ?? [:]

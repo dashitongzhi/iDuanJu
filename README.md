@@ -14,7 +14,7 @@ i短剧 是一个原生 SwiftUI 编写的 iOS 多源短剧 / 视频 / 漫画 / T
 
 - **内置源**：红果短剧（本地签名、匿名设备）、黄果（AI 短剧 / 视频）、Telegram 频道（网页预览 + 可选 TDLib 登录）
 - **长视频站点**（18+，默认关闭）：MissAV、Jable、SupJav、Hanime1、Pornhub、XVideos、Eporner 等
-- **漫画**：MangaDex、包子漫画，以及 JS 插件（manga18fx / komikindo / 18comic，18+，默认关闭）
+- **漫画**：MangaDex、包子漫画，以及 JS 插件（manga18fx / komikindo / 18comic / 哔咔 PicACG / E-Hentai & ExHentai，18+，默认关闭；iOS 端 18comic v1.1.0、哔咔与 E-Hentai 支持独立浏览器或钥匙串凭据登录、我的收藏与排行榜）
 - **JS 插件系统**：基于 QuickJS 的沙箱，每个插件独立运行、只能访问自己声明且你同意过的域名，cookie / 存储互相隔离，
   不能 `eval`、访问不到本机和内网。支持从网址 / 文件 / 粘贴添加，以及订阅列表。规范见 [`docs/plugins/SPEC_ZH.md`](docs/plugins/SPEC_ZH.md)
 - **苹果 CMS v10 采集站**通用适配（m3u8 / mp4 直链）
@@ -23,6 +23,9 @@ i短剧 是一个原生 SwiftUI 编写的 iOS 多源短剧 / 视频 / 漫画 / T
 - **去广告**：自动剔除 HLS 片源中插播的广告片段（adjump、异域名短片段、AES 片源里的明文短片段等），默认开启，可在设置里关闭
 - **播放器**：自绘控制层、竖屏默认 / 旋转或手动横屏、亮度音量手势、倍速、画质 / 线路切换、选集、弹幕、跳过片头、
   预缓冲、本地 HLS 代理、CENC 解密、Telegram 视频边下边播（TDLib Range 流式）
+- **横屏切集**：横竖屏均可在画面中间 60% 区域上滑下一集、下滑上一集；左侧 20% 调亮度、右侧 20% 调音量
+  （最左侧保留返回手势）。锁屏、拖动进度、长按倍速、画中画或打开选项面板时暂停滑动切集。
+- **底部导航**：使用系统 Tab 栏切换首页、搜索、找剧和我的；进入详情或播放器后隐藏，返回根页面时恢复。
 - **Cloudflare 验证**：隐藏 WebView 自动过验证（每个插件独立）
 
 ## 截图
@@ -82,6 +85,13 @@ scripts/package.sh            # 输出到 ./dist/STV-<版本>-unsigned.ipa
 ```
 
 未签名 IPA 用 AltStore / Sideloadly / TrollStore 等工具用你自己的 Apple ID 重签后安装。
+
+### 更新安装与保留数据
+
+在现有 App 上更新，不要先卸载。沿用原安装工具、签名身份和 Bundle ID，并保持钥匙串访问组兼容；
+项目默认 Bundle ID 为 `com.local.STV`。仅保持显示名称相同不足以保留应用身份。
+更换签名或钥匙串访问组可能导致原凭据无法读取，即使应用数据目录仍在，也不能保证继续保持登录。
+更新前应备份可访问的应用数据；普通应用目录备份不包含系统钥匙串，不能替代完整的恢复验证。
 
 ## Android 版
 

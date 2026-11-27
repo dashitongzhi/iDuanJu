@@ -12,7 +12,9 @@ final class PluginCookieJar: @unchecked Sendable {
         self.file = file
         if let file, let d = try? Data(contentsOf: file),
            let arr = try? PropertyListSerialization.propertyList(from: d, format: nil) as? [[String: Any]] {
+            let now = Date()
             cookies = arr.compactMap { HTTPCookie(properties: Dictionary(uniqueKeysWithValues: $0.map { (HTTPCookiePropertyKey($0.key), $0.value) })) }
+                .filter { $0.expiresDate.map { $0 > now } ?? true }
         }
     }
 
@@ -55,7 +57,8 @@ final class PluginCookieJar: @unchecked Sendable {
     private func persist() {
         guard let file else { return }
         lock.lock()
-        let arr = cookies.filter { !$0.isSessionOnly }.compactMap { c -> [String: Any]? in
+        // Persist session-only cookies too (e.g. site login sessions without Max-Age/Expires) across app restarts.
+        let arr = cookies.compactMap { c -> [String: Any]? in
             guard let p = c.properties else { return nil }
             return Dictionary(uniqueKeysWithValues: p.map { ($0.key.rawValue, $0.value) })
         }
@@ -201,7 +204,7 @@ final class PluginNet: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 
     func allowed(_ url: URL) -> Bool { (try? check(url)) != nil }
 
-    static let forbiddenHeaders: Set<String> = ["cookie", "cookie2", "host", "authorization", "proxy-authorization", "connection",
+    static let forbiddenHeaders: Set<String> = ["cookie", "cookie2", "host", "proxy-authorization", "connection",
                                                 "content-length", "transfer-encoding", "te", "upgrade", "proxy-connection", "keep-alive"]
 
     /// Synchronous on purpose: runs on the plugin's own thread while the script waits.

@@ -11,6 +11,8 @@ struct MangaHomeView: View {
     @State private var hasMore = true
     @State private var loading = false
     @State private var error: String?
+    @State private var pluginActionError: PluginError?
+    @State private var verifyTarget: PluginVerifyTarget?
     @State private var query = ""
     @State private var searching: String?
     private let store = MangaStore.shared
@@ -30,10 +32,19 @@ struct MangaHomeView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(sources) { s in
-                                GlassChip(title: s.label, selected: s == source) { if s != source { category = nil; items = []; source = s } }
+                                GlassChip(title: s.label, selected: s == source) {
+                                    if s != source { category = nil; items = []; error = nil; pluginActionError = nil; source = s }
+                                }
                                     .accessibilityIdentifier("manga.source.\(s.rawValue)")
                             }
                         }
+                    }
+                    if let pid = source.pluginID, let p = PluginStore.snapshot(pid),
+                       p.manifest.allowsLogin || p.manifest.allowsCF || !(p.manifest.settings ?? []).isEmpty {
+                        NavigationLink { PluginDetailView(id: pid) } label: {
+                            Image(systemName: p.manifest.allowsLogin ? "person.crop.circle" : "gearshape").font(.system(size: 17))
+                        }
+                        .foregroundStyle(STVTheme.text).accessibilityIdentifier("manga.pluginSettings").accessibilityLabel("片源设置")
                     }
                     NavigationLink(value: Route.mangaLibrary) { Image(systemName: "books.vertical").font(.system(size: 17)) }
                         .foregroundStyle(STVTheme.text).accessibilityIdentifier("manga.library").accessibilityLabel("书架")
@@ -49,7 +60,14 @@ struct MangaHomeView: View {
                     }
                 }
                 if !store.recent.isEmpty && searching == nil { continueRow }
-                if let error { Text(error).font(.caption).foregroundStyle(STVTheme.accentWarm).padding(.horizontal, 16) }
+                if let error {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(error).font(.caption).foregroundStyle(STVTheme.accentWarm)
+                        if let pe = pluginActionError, pe.isAuthOrCF, let pid = source.pluginID {
+                            PluginAuthActionBar(error: pe, pluginID: pid, onVerify: { verifyTarget = $0 }, onRetry: { reload() })
+                        }
+                    }.padding(.horizontal, 16)
+                }
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 3), spacing: 14) {
                     ForEach(items) { m in
                         NavigationLink(value: Route.manga(m)) { MangaCell(item: m) }.buttonStyle(.plain)
@@ -70,6 +88,12 @@ struct MangaHomeView: View {
         .toolbar(embedded ? .hidden : .visible, for: .navigationBar)
         .task(id: "\(source.rawValue)|\(category?.id ?? "")") { await load(more: false) }
         .onChange(of: sources) { _, now in if !now.contains(source) { category = nil; source = .baozi } }
+        .sheet(item: $verifyTarget) { t in
+            PluginVerifySheet(pluginID: t.pluginID, url: t.url, title: t.title) {
+                verifyTarget = nil
+                reload()
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("manga.home")
     }
@@ -78,7 +102,7 @@ struct MangaHomeView: View {
 
     private func load(more: Bool) async {
         if more && (loading || !hasMore) { return }
-        loading = true; error = nil
+        loading = true; error = nil; pluginActionError = nil
         let p = more ? page + 1 : 1
         do {
             let r: MangaPage
@@ -86,7 +110,15 @@ struct MangaHomeView: View {
             else { r = try await provider.list(category ?? cats[0], page: p) }
             if more { let seen = Set(items.map(\.id)); items += r.items.filter { !seen.contains($0.id) } } else { items = r.items }
             page = p; hasMore = r.hasMore
-        } catch { self.error = error.localizedDescription; if !more { items = [] } }
+        } catch let pe as PluginError {
+            self.error = pe.localizedDescription
+            self.pluginActionError = pe.isAuthOrCF ? pe : nil
+            if !more { items = [] }
+        } catch {
+            self.error = error.localizedDescription
+            self.pluginActionError = nil
+            if !more { items = [] }
+        }
         loading = false
     }
 
@@ -160,6 +192,8 @@ struct MangaDetailView: View {
     let item: MangaItem
     @State private var detail: MangaDetail?
     @State private var error: String?
+    @State private var pluginActionError: PluginError?
+    @State private var verifyTarget: PluginVerifyTarget?
     @State private var ascending = true
     @State private var reader: ReaderTarget?
     private let store = MangaStore.shared
@@ -187,7 +221,14 @@ struct MangaDetailView: View {
                     }
                 }
                 if let d = detail, !d.desc.isEmpty { Text(d.desc).font(.footnote).foregroundStyle(STVTheme.secondary).lineLimit(6) }
-                if let error { Text(error).font(.caption).foregroundStyle(STVTheme.accentWarm) }
+                if let error {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(error).font(.caption).foregroundStyle(STVTheme.accentWarm)
+                        if let pe = pluginActionError, pe.isAuthOrCF, let pid = item.source.pluginID {
+                            PluginAuthActionBar(error: pe, pluginID: pid, onVerify: { verifyTarget = $0 }, onRetry: { Task { await loadDetail() } })
+                        }
+                    }
+                }
                 if let d = detail {
                     HStack {
                         Text("章节（\(d.chapters.count)）").font(.headline).foregroundStyle(STVTheme.text)
@@ -206,10 +247,21 @@ struct MangaDetailView: View {
         .background(STVTheme.bg.ignoresSafeArea())
         .navigationTitle("").navigationBarTitleDisplayMode(.inline)
         .zoomDestination("manga:" + item.id, ns)
-        .task {
-            do { detail = try await provider.detail(item) } catch { self.error = error.localizedDescription }
+        .task { await loadDetail() }
+        .sheet(item: $verifyTarget) { t in
+            PluginVerifySheet(pluginID: t.pluginID, url: t.url, title: t.title) {
+                verifyTarget = nil
+                Task { await loadDetail() }
+            }
         }
         .fullScreenCover(item: $reader) { r in MangaReaderView(item: detail?.item ?? item, chapters: r.chapters, index: r.index, startPage: r.page) }
+    }
+
+    private func loadDetail() async {
+        error = nil; pluginActionError = nil
+        do { detail = try await provider.detail(item) }
+        catch let pe as PluginError { self.error = pe.localizedDescription; self.pluginActionError = pe.isAuthOrCF ? pe : nil }
+        catch { self.error = error.localizedDescription; self.pluginActionError = nil }
     }
 
     @ViewBuilder private func readButton(_ d: MangaDetail) -> some View {
@@ -258,6 +310,9 @@ struct MangaReaderView: View {
     @State private var pages: [String] = []
     @State private var page = 0
     @State private var error: String?
+    @State private var pluginActionError: PluginError?
+    @State private var verifyTarget: PluginVerifyTarget?
+    @State private var showPluginSettings = false
     @State private var chrome = true
     @State private var zoomed = false
     @State private var scale: CGFloat = 1
@@ -272,7 +327,15 @@ struct MangaReaderView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             if pages.isEmpty {
-                if let error { VStack(spacing: 12) { Text(error).foregroundStyle(.white); Button("重试") { Task { await load() } } } }
+                if let error {
+                    VStack(spacing: 12) {
+                        Text(error).foregroundStyle(.white).multilineTextAlignment(.center)
+                        if let pe = pluginActionError, pe.isAuthOrCF, let pid = item.source.pluginID {
+                            PluginAuthActionBar(error: pe, pluginID: pid, onVerify: { verifyTarget = $0 }, onOpenSettings: { showPluginSettings = true })
+                        }
+                        Button("重试") { Task { await load() } }.buttonStyle(.bordered)
+                    }.padding(24)
+                }
                 else { ProgressView().tint(.white) }
             } else if vertical { verticalReader } else { pagedReader }
             if chrome { overlay }
@@ -287,6 +350,27 @@ struct MangaReaderView: View {
         .accessibilityIdentifier("manga.reader")
         .preferredColorScheme(.dark)
         .onChange(of: vertical) { _, _ in visible = [] }
+        .sheet(item: $verifyTarget) { t in
+            PluginVerifySheet(pluginID: t.pluginID, url: t.url, title: t.title) {
+                verifyTarget = nil
+                Task { await load() }
+            }
+        }
+        .sheet(isPresented: $showPluginSettings) {
+            if let pid = item.source.pluginID {
+                NavigationStack {
+                    PluginDetailView(id: pid)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") {
+                                    showPluginSettings = false
+                                    if pages.isEmpty { Task { await load() } }
+                                }
+                            }
+                        }
+                }
+            }
+        }
     }
 
     private var verticalReader: some View {
@@ -386,10 +470,12 @@ struct MangaReaderView: View {
     }
 
     private func load() async {
-        pages = []; error = nil; page = 0; visible = []
+        pages = []; error = nil; pluginActionError = nil; page = 0; visible = []
         if let local = store.localPages(item, chapter) { pages = local }
         else {
-            do { pages = try await provider.pages(item, chapter) } catch { self.error = error.localizedDescription; return }
+            do { pages = try await provider.pages(item, chapter) }
+            catch let pe as PluginError { self.error = pe.localizedDescription; self.pluginActionError = pe.isAuthOrCF ? pe : nil; return }
+            catch { self.error = error.localizedDescription; self.pluginActionError = nil; return }
         }
         if startChapter == nil { startChapter = index }
         page = index == startChapter ? min(startPage, max(0, pages.count - 1)) : 0
@@ -423,6 +509,70 @@ struct MangaPageImage: View {
     }
     private func load() async {
         do { image = try await CoverStore.shared.image(url: url, headers: headers) } catch { failed = true }
+    }
+}
+
+struct PluginVerifyTarget: Identifiable {
+    let pluginID: String
+    let url: URL
+    let title: String?
+    var id: String { "\(pluginID)|\(url.absoluteString)|\(title ?? "")" }
+}
+
+extension PluginError {
+    var isAuthOrCF: Bool { code == "E_LOGIN_REQUIRED" || code == "E_CF_REQUIRED" }
+
+    @MainActor
+    func verifyTarget(for pluginID: String) -> PluginVerifyTarget? {
+        guard isAuthOrCF, let rec = PluginStore.snapshot(pluginID) else { return nil }
+        let policy = DomainPolicy(rec.manifest.httpDomains + rec.extraDomains)
+        let fallbackPath = code == "E_LOGIN_REQUIRED" ? "/login" : "/"
+        let candidate = URL(string: rawMessage)
+        let url: URL?
+        if let u = candidate, let host = u.host, policy.allows(host) {
+            url = u
+        } else if code == "E_LOGIN_REQUIRED", !rawMessage.isEmpty {
+            return nil
+        } else {
+            url = PluginStore.shared.preferredWebURL(pluginID, path: fallbackPath)
+        }
+        guard let url else { return nil }
+        let title = (code == "E_LOGIN_REQUIRED" ? "登录 · " : "验证 · ") + (url.host ?? rec.manifest.name)
+        return PluginVerifyTarget(pluginID: pluginID, url: url, title: title)
+    }
+}
+
+private struct PluginAuthActionBar: View {
+    let error: PluginError
+    let pluginID: String
+    let onVerify: (PluginVerifyTarget) -> Void
+    var onOpenSettings: (() -> Void)? = nil
+    var onRetry: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if let target = error.verifyTarget(for: pluginID) {
+                Button(error.code == "E_LOGIN_REQUIRED" ? "去登录" : "去验证") {
+                    onVerify(target)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(STVTheme.accent)
+            }
+            if error.code == "E_LOGIN_REQUIRED" {
+                if let onOpenSettings {
+                    Button("账号设置") { onOpenSettings() }
+                        .buttonStyle(.bordered)
+                } else {
+                    NavigationLink("账号设置") { PluginDetailView(id: pluginID) }
+                        .buttonStyle(.bordered)
+                }
+            }
+            if let onRetry {
+                Button("重试") { onRetry() }
+                    .buttonStyle(.bordered)
+            }
+        }
+        .font(.caption)
     }
 }
 
