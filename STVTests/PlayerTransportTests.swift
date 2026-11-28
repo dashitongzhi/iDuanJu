@@ -245,6 +245,27 @@ import AVKit
         XCTAssertEqual(requests,[false],"duplicate callback must not toggle intent")
         observer.bind(nil)
     }
+
+    func testSteplessScrubAndAdaptiveThumbnailBuckets() async throws {
+        XCTAssertEqual(PlayerThumbnailer.bucket(for: 90), 1.0)
+        XCTAssertEqual(PlayerThumbnailer.bucket(for: 600), 2.0)
+        XCTAssertEqual(PlayerThumbnailer.bucket(for: 3600), 5.0)
+
+        let e = TestPlayerEngine(); e.duration = 60
+        let co = coordinator(e); defer { co.teardown() }
+        co.select(0); try await ready(co, 0)
+
+        co.scrubLive(fraction: 0.425)
+        XCTAssertEqual(co.clock.scrubPreview ?? -1, 25.5, accuracy: 0.001)
+        co.scrubLive(fraction: 1.4)
+        XCTAssertEqual(co.clock.scrubPreview ?? -1, 60.0, accuracy: 0.001)
+        co.scrubLive(fraction: -0.2)
+        XCTAssertEqual(co.clock.scrubPreview ?? -1, 0.0, accuracy: 0.001)
+
+        co.seek(fraction: 0.5)
+        XCTAssertNil(co.clock.scrubPreview)
+        XCTAssertEqual(co.playhead, 30.0, accuracy: 0.1)
+    }
 }
 
 @MainActor private final class TestPlayerEngine: PlayerEngine {

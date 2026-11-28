@@ -119,10 +119,16 @@ struct PlayerTech: Equatable {
 /// Scrub-bubble thumbnails: `AVAssetImageGenerator` in 10 s buckets (MP4 / local / proxied files).
 /// HLS without frames to grab fails fast → the bubble shows the time only.
 @MainActor final class PlayerThumbnailer {
-    static let bucket = 10.0
+    nonisolated static let bucket = 10.0
+    nonisolated static func bucket(for duration: Double) -> Double {
+        if duration <= 180 { return 1.0 }
+        if duration <= 900 { return 2.0 }
+        return 5.0
+    }
     private var asset: AVAsset?
     private var generator: AVAssetImageGenerator?
     private var cache: [Int: UIImage] = [:]
+    private var cacheBucket: Double = PlayerThumbnailer.bucket
     private var failures = 0
     private var inFlight: Set<Int> = []
 
@@ -137,38 +143,46 @@ struct PlayerTech: Equatable {
         let g = AVAssetImageGenerator(asset: asset)
         g.appliesPreferredTrackTransform = true
         g.maximumSize = CGSize(width: 336, height: 190)
-        g.requestedTimeToleranceBefore = CMTime(seconds: 5, preferredTimescale: 600)
-        g.requestedTimeToleranceAfter = CMTime(seconds: 5, preferredTimescale: 600)
+        g.requestedTimeToleranceBefore = CMTime(seconds: 0.5, preferredTimescale: 600)
+        g.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
         generator = g
     }
 
     var available: Bool { generator != nil && failures < 3 }
 
-    func cached(at seconds: Double) -> UIImage? { cache[Int(seconds / Self.bucket)] }
+    func cached(at seconds: Double, bucket: Double = PlayerThumbnailer.bucket) -> UIImage? {
+        guard cacheBucket == bucket else { return nil }
+        return cache[Int(max(0, seconds) / bucket)]
+    }
 
     /// Thumbnail for the bucket around `seconds` (nil if not available); neighbours are pre-fetched.
-    func image(at seconds: Double) async -> UIImage? {
-        let b = Int(max(0, seconds) / Self.bucket)
-        if let c = cache[b] { prefetch(b + 1); prefetch(b - 1); return c }
-        let img = await generate(b)
-        prefetch(b + 1); prefetch(b - 1)
+    func image(at seconds: Double, bucket: Double = PlayerThumbnailer.bucket) async -> UIImage? {
+        if cacheBucket != bucket {
+            cache = [:]
+            inFlight = []
+            cacheBucket = bucket
+        }
+        let b = Int(max(0, seconds) / bucket)
+        if let c = cache[b] { prefetch(b + 1, bucket: bucket); prefetch(b - 1, bucket: bucket); return c }
+        let img = await generate(b, bucket: bucket)
+        prefetch(b + 1, bucket: bucket); prefetch(b - 1, bucket: bucket)
         return img
     }
 
-    private func prefetch(_ b: Int) {
-        guard b >= 0, cache[b] == nil, !inFlight.contains(b), available else { return }
-        Task { _ = await generate(b) }
+    private func prefetch(_ b: Int, bucket: Double) {
+        guard b >= 0, cacheBucket == bucket, cache[b] == nil, !inFlight.contains(b), available else { return }
+        Task { _ = await generate(b, bucket: bucket) }
     }
 
-    private func generate(_ b: Int) async -> UIImage? {
-        guard let g = generator, failures < 3, !inFlight.contains(b) else { return cache[b] }
+    private func generate(_ b: Int, bucket: Double) async -> UIImage? {
+        guard let g = generator, failures < 3, cacheBucket == bucket, !inFlight.contains(b) else { return cache[b] }
         inFlight.insert(b); defer { inFlight.remove(b) }
-        let t = CMTime(seconds: Double(b) * Self.bucket + Self.bucket / 2, preferredTimescale: 600)
+        let t = CMTime(seconds: Double(b) * bucket + bucket / 2, preferredTimescale: 600)
         do {
             let (cg, _) = try await g.image(at: t)
             let img = UIImage(cgImage: cg)
-            if cache.count > 120 { cache.removeAll() }
-            cache[b] = img
+            if cache.count > 180 { cache.removeAll() }
+            if cacheBucket == bucket { cache[b] = img }
             return img
         } catch {
             failures += 1

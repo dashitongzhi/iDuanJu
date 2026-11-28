@@ -238,6 +238,16 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     var playhead: Double {
         let raw = engine.currentTime, now = CACurrentMediaTime()
         let rate = paused || readyIndex == nil ? 0 : min(playbackRate, engine.maxRate)
+        if let hold = seekHold {
+            if abs(raw - hold.target) < 1.2 || now > hold.until {
+                seekHold = nil
+            } else {
+                guard let a = clockAnchor else { clockAnchor = (hold.target, now, raw); return hold.target }
+                let est = a.time + (now - a.at) * rate
+                clockAnchor = (est, now, raw)
+                return est
+            }
+        }
         guard let a = clockAnchor else { clockAnchor = (raw, now, raw); return raw }
         var est = a.time + (now - a.at) * rate
         if raw != a.raw {
@@ -251,6 +261,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         return est
     }
     private var clockAnchor: (time: Double, at: CFTimeInterval, raw: Double)?
+    private var lastLiveScrub: CFTimeInterval = 0
     private var prepared: [Int: Source] = [:]
     private var tasks: [Int: Task<Source, Error>] = [:]
     private var observer: Any?
@@ -1446,11 +1457,29 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     func seek(fraction: Double) {
         guard duration > 0, !isLive else { return }
-        let target = duration * fraction
+        let f = min(1, max(0, fraction))
+        let target = duration * f
+        clock.scrubPreview = nil
         clock.update { $0.time = target }
+        clockAnchor = (target, CACurrentMediaTime(), target)
         seekHold = (target, CACurrentMediaTime() + 2.5)
         Task { await engine.seek(to: target) }
         updatePrefetch(at: target, force: true)
+    }
+
+    /// Live preview while scrubbing: updates `clock.scrubPreview` continuously and seeks locally cached
+    /// `.file` episodes at ~16 Hz for real-time video frame preview without hitting network streams.
+    func scrubLive(fraction: Double) {
+        guard duration > 0, !isLive else { return }
+        let f = min(1, max(0, fraction))
+        let target = duration * f
+        clock.scrubPreview = target
+        if let i = readyIndex, case .file = prepared[i], engineKind == .avplayer {
+            let now = CACurrentMediaTime()
+            guard now - lastLiveScrub >= 0.06 else { return }
+            lastLiveScrub = now
+            av.scrub(to: target)
+        }
     }
 
     /// Follow the playhead (seek restarts prefetch from the new position) and refresh the HUD figure.

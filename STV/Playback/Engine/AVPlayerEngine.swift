@@ -109,6 +109,11 @@ import UIKit
         await player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 
+    func scrub(to seconds: Double) {
+        let tol = CMTime(seconds: 0.15, preferredTimescale: 600)
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol)
+    }
+
     func stop() {
         transport.acceptingRequests = false
         generation += 1

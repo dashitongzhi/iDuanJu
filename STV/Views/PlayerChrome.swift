@@ -97,27 +97,37 @@ struct PlayerProgressBar: View {
     var body: some View {
         let sample = clock.sample
         let duration = max(0, sample.duration)
-        let played = sample.fraction
-        let shown = drag ?? played
-        let buffered = duration > 0 ? min(1, max(shown, sample.bufferedUntil / duration)) : 0
-        let h = mini ? Self.miniH : (drag != nil ? Self.thick : Self.thin)
+        let snapshotPlayed = drag == nil && !co.paused && co.readyIndex != nil ? co.playhead : sample.time
+        let snapshotFrac = duration > 0 ? min(1, max(0, snapshotPlayed / duration)) : 0
+        let a11yShown = drag ?? snapshotFrac
         GeometryReader { g in
             let w = g.size.width
-            ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(mini ? 0.16 : 0.22))
-                if !mini { Capsule().fill(.white.opacity(0.40)).frame(width: w * buffered) }
-                Capsule().fill(.white.opacity(mini ? 0.9 : 1)).frame(width: max(h, w * shown))
-            }
-            .frame(height: h)
-            .overlay(alignment: .leading) {
-                if !mini {
-                    let knob: CGFloat = drag != nil ? 20 : 14
-                    Circle().fill(.white).frame(width: knob, height: knob)
-                        .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
-                        .offset(x: w * shown - knob / 2)
+            let baseH = mini ? Self.miniH : Self.thick
+            let scaleY: CGFloat = mini ? 1 : (drag != nil ? 1 : Self.thin / Self.thick)
+            TimelineView(.animation(minimumInterval: 1.0 / 60, paused: co.paused || drag != nil || co.readyIndex == nil || duration <= 0)) { _ in
+                let liveTime = drag == nil && !co.paused && co.readyIndex != nil ? co.playhead : sample.time
+                let played = duration > 0 ? min(1, max(0, liveTime / duration)) : 0
+                let shown = drag ?? played
+                let buffered = duration > 0 ? min(1, max(shown, sample.bufferedUntil / duration)) : 0
+                let knob: CGFloat = drag != nil ? 20 : 14
+                ZStack(alignment: .leading) {
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.white.opacity(mini ? 0.16 : 0.22))
+                        if !mini { Capsule().fill(.white.opacity(0.40)).frame(width: w * buffered) }
+                        Capsule().fill(.white.opacity(mini ? 0.9 : 1)).frame(width: max(baseH, w * shown))
+                    }
+                    .frame(height: baseH)
+                    .scaleEffect(x: 1, y: scaleY, anchor: .center)
+                    .animation(.spring(response: 0.20, dampingFraction: 0.88), value: drag != nil)
+                    if !mini {
+                        Circle().fill(.white).frame(width: knob, height: knob)
+                            .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
+                            .animation(.spring(response: 0.20, dampingFraction: 0.88), value: drag != nil)
+                            .offset(x: w * shown - knob / 2)
+                    }
                 }
+                .frame(maxHeight: .infinity)
             }
-            .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
             .overlay(alignment: .topLeading) {
                 if let f = drag, duration > 0 {
@@ -128,19 +138,22 @@ struct PlayerProgressBar: View {
                         .accessibilityIdentifier("player.progress.bubble")
                 }
             }
-            .gesture(mini || duration <= 0 ? nil : DragGesture(minimumDistance: 3)
+            .gesture(mini || duration <= 0 ? nil : DragGesture(minimumDistance: 1)
                 .onChanged { v in
+                    let f = min(1, max(0, v.location.x / max(1, w)))
                     if drag == nil {
-                        dragStart = played; scrubbing = true
+                        let startTime = !co.paused && co.readyIndex != nil ? co.playhead : sample.time
+                        dragStart = duration > 0 ? min(1, max(0, startTime / duration)) : 0
+                        scrubbing = true
                         UISelectionFeedbackGenerator().selectionChanged()
                     }
-                    drag = min(1, max(0, v.location.x / max(1, w)))
-                    clock.scrubPreview = (drag ?? 0) * duration
+                    drag = f
+                    co.scrubLive(fraction: f)
                     onInteract()
                 }
                 .onEnded { _ in
                     if let f = drag { co.seek(fraction: f) }
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) { drag = nil }
+                    drag = nil
                     clock.scrubPreview = nil
                     scrubbing = false
                     onInteract()
@@ -152,13 +165,17 @@ struct PlayerProgressBar: View {
                     onInteract()
                 }))
         }
-        .frame(height: mini ? Self.miniH : 22)
-        .task(id: drag.map { Int($0 * max(1, clock.sample.duration) / PlayerThumbnailer.bucket) }) {
+        .frame(height: mini ? Self.miniH : 34)
+        .task(id: drag.map {
+            let bucket = PlayerThumbnailer.bucket(for: max(1, clock.sample.duration))
+            return "\(bucket)|\(Int($0 * max(1, clock.sample.duration) / bucket))"
+        }) {
             guard let f = drag, clock.sample.duration > 0, co.thumbnails.available else { return }
+            let bucket = PlayerThumbnailer.bucket(for: max(1, clock.sample.duration))
             let t = f * clock.sample.duration
-            if let c = co.thumbnails.cached(at: t) { thumb = c; return }
-            try? await Task.sleep(for: .milliseconds(60))
-            if let img = await co.thumbnails.image(at: t), drag != nil { thumb = img }
+            if let c = co.thumbnails.cached(at: t, bucket: bucket) { thumb = c; return }
+            try? await Task.sleep(for: .milliseconds(45))
+            if let img = await co.thumbnails.image(at: t, bucket: bucket), drag != nil { thumb = img }
         }
         #if DEBUG
         .task(id: co.scrubDemo) {   // screenshots only: `STV_SCRUB_DEMO=0.62` freezes the dragging look (no seek)
@@ -173,10 +190,9 @@ struct PlayerProgressBar: View {
             }
         }
         #endif
-        .animation(.spring(response: 0.22, dampingFraction: 0.9), value: drag != nil)
         .accessibilityElement()
         .accessibilityLabel("播放进度")
-        .accessibilityValue("\(Fmt.duration(Int(shown * duration))) / \(Fmt.duration(Int(duration)))")
+        .accessibilityValue("\(Fmt.duration(Int(a11yShown * duration))) / \(Fmt.duration(Int(duration)))")
         .accessibilityIdentifier(mini ? "player.progress.mini" : "player.progress")
         .accessibilityAdjustableAction { direction in
             let delta = direction == .increment ? 10.0 : -10.0
@@ -259,11 +275,19 @@ struct PlayerFullscreenButton: View {
 /// 2 pt progress line while the chrome is hidden.
 struct PlayerCompactProgress: View {
     @ObservedObject var clock: PlaybackClock
+    var co: PlaybackCoordinator? = nil
     var body: some View {
-        GeometryReader { g in
-            ZStack(alignment: .leading) {
-                Color.white.opacity(0.18)
-                Color.white.opacity(0.6).frame(width: g.size.width * clock.sample.fraction)
+        let isPaused = (co?.paused ?? true) || co?.readyIndex == nil || clock.sample.duration <= 0
+        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: isPaused)) { _ in
+            let sample = clock.sample
+            let duration = max(0, sample.duration)
+            let liveTime = co.flatMap { !$0.paused && $0.readyIndex != nil ? $0.playhead : nil } ?? sample.time
+            let fraction = duration > 0 ? min(1, max(0, liveTime / duration)) : sample.fraction
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Color.white.opacity(0.18)
+                    Color.white.opacity(0.6).frame(width: g.size.width * fraction)
+                }
             }
         }
         .frame(height: 2)

@@ -601,7 +601,7 @@ struct PlayerScreen: View {
     private func compactChrome(_ full: CGSize, ins: EdgeInsets) -> some View {
         VStack(spacing: 0) {
             Spacer(minLength: 0)
-            if !co.isLive { PlayerCompactProgress(clock: co.clock) }
+            if !co.isLive { PlayerCompactProgress(clock: co.clock, co: co) }
         }
         .frame(width: full.width, height: full.height)
         .allowsHitTesting(false)
