@@ -43,8 +43,46 @@ final class LibraryStore: ObservableObject {
 
     private let d = UserDefaults.standard
     private init() {
-        localProgress = load("stv.progress") ?? [:]
-        localFavorites = load("stv.favorites") ?? []
+        let loadedProgress: [String: WatchProgress] = load("stv.progress") ?? [:]
+        var progressChanged = false
+        var normalizedProgress: [String: WatchProgress] = [:]
+        for (_, var entry) in loadedProgress {
+            let c = entry.series.source.canonical
+            if c != entry.series.source {
+                entry.series.source = c
+                progressChanged = true
+            }
+            if let existing = normalizedProgress[entry.id] {
+                if entry.updatedAt > existing.updatedAt {
+                    normalizedProgress[entry.id] = entry
+                }
+                progressChanged = true
+            } else {
+                normalizedProgress[entry.id] = entry
+            }
+        }
+        localProgress = normalizedProgress
+        if progressChanged { save(localProgress, "stv.progress") }
+
+        let loadedFavorites: [HGSeries] = load("stv.favorites") ?? []
+        var favoritesChanged = false
+        var seenFavorites = Set<String>()
+        var normalizedFavorites: [HGSeries] = []
+        for var item in loadedFavorites {
+            let c = item.source.canonical
+            if c != item.source {
+                item.source = c
+                favoritesChanged = true
+            }
+            if seenFavorites.insert(item.id).inserted {
+                normalizedFavorites.append(item)
+            } else {
+                favoritesChanged = true
+            }
+        }
+        localFavorites = normalizedFavorites
+        if favoritesChanged { save(localFavorites, "stv.favorites") }
+
         searchHistory = load("stv.searchHistory") ?? []
     }
 

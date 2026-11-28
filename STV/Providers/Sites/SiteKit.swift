@@ -7,7 +7,11 @@ import Network
 
 extension DramaSource {
     /// Long-form single-video sites: no episodes, landscape player, "播放源" instead of "选集".
-    var isLongVideo: Bool { self != .hongguo && self != .huangguo }
+    var isLongVideo: Bool {
+        if self == .hongguo || self == .huangguo { return false }
+        if let p = pluginID, PluginStore.snapshot(p)?.manifest.type == .shortdrama { return false }
+        return true
+    }
     /// Hidden until enabled in 片源管理 (and optionally behind Face ID).
     /// Telegram channel videos play in the long-video player but are not a 片源管理 site
     /// (adult channels are gated per channel by `SourceGate.showAdultChannels`).
@@ -71,16 +75,29 @@ protocol SiteProvider: Sendable {
 }
 
 enum Sites {
-    static let builtinSites: [DramaSource] = []
-    /// Enabled video plugins + 采集站 (no built-in sources).
-    static var all: [DramaSource] { PluginStore.videoSources() + CMSStore.sources() }
+    static let builtinSites: [DramaSource] = [.jable, .missav, .hanime1, .supjav, .eporner, .xvideos, .xnxx, .pornhub, .youporn, .redtube, .hqporner]
+    /// Built-in sites + enabled video plugins + 采集站.
+    static var all: [DramaSource] { builtinSites + PluginStore.videoSources() + CMSStore.sources() }
     static func provider(_ s: DramaSource) -> SiteProvider? {
+        let s = s.canonical
         if s.pluginID != nil { return JSVideoProvider(source: s) }
         if let k = s.cmsKey { return CMSStore.site(k).map { MacCMSProvider(source: s, site: $0) } }
         if let u = s.tvboxUID { return TVBoxProvider(source: s, uid: u) }
         if let u = s.tvboxLiveUID { return TVBoxLiveProvider(source: s, uid: u) }
-        if s == .telegram { return TGVideoProvider() }
-        return nil
+        switch s {
+        case .jable: return JableProvider()
+        case .missav: return MissAVProvider()
+        case .hanime1: return Hanime1Provider()
+        case .supjav: return SupJavProvider()
+        case .eporner: return EpornerProvider()
+        case .xvideos, .xnxx: return XVProvider(source: s)
+        case .pornhub: return PornhubProvider()
+        case .youporn: return YouPornProvider()
+        case .redtube: return RedTubeProvider()
+        case .hqporner: return HQPornerProvider()
+        case .telegram: return TGVideoProvider()
+        default: return nil
+        }
     }
 }
 

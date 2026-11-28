@@ -4,6 +4,7 @@ struct LibraryListView: View {
     enum Kind { case favorites, history }
     let kind: Kind
     @ObservedObject private var library = LibraryStore.shared
+    @ObservedObject private var gate = SourceGate.shared
     @State private var confirmClear = false
 
     var body: some View {

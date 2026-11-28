@@ -268,25 +268,32 @@ final class PluginTests: XCTestCase {
         XCTAssertTrue(diff.needsConsent)
     }
 
-    /// The app bundles all 18 plugins and auto-seeds them on launch, alongside built-in manga sources.
+    /// The app bundles the 6 non-overlapping plugins (91porn + 5 comics) alongside native video/manga sources.
     @MainActor func testAppShipsAndAutoSeedsBundledPlugins() throws {
+        _ = PluginStore.shared
         let bundled = PluginInstaller.bundled()
-        XCTAssertEqual(bundled.count, 18)
+        XCTAssertEqual(bundled.count, 6)
         let ids = Set(bundled.map(\.manifest.id))
-        for expected in ["com.iduanju.hongguo", "com.iduanju.huangguo", "com.idj.bundled.missav",
-                         "com.idj.bundled.ehentai", "com.idj.bundled.picacg", "com.idj.bundled.jm18comic"] {
+        for expected in ["com.idj.bundled.91porn", "com.idj.bundled.ehentai", "com.idj.bundled.picacg",
+                         "com.idj.bundled.jm18comic", "com.idj.bundled.komikindo", "com.idj.bundled.manga18fx"] {
             XCTAssertTrue(ids.contains(expected), "missing bundled plugin: \(expected)")
         }
-        let missav = try XCTUnwrap(bundled.first { $0.manifest.id == "com.idj.bundled.missav" })
-        XCTAssertEqual(missav.manifest.version, "1.1.0")
         for item in bundled {
             _ = try PluginInstaller.prepare(bundle: item.data, origin: "bundled-test")
         }
-        XCTAssertNotNil(PluginStore.snapshot("com.iduanju.hongguo"))
+        XCTAssertNotNil(PluginStore.snapshot("com.idj.bundled.91porn"))
         XCTAssertNotNil(PluginStore.snapshot("com.idj.bundled.ehentai"))
         XCTAssertNotNil(PluginStore.snapshot("com.idj.bundled.picacg"))
         XCTAssertNotNil(PluginStore.snapshot("com.idj.bundled.jm18comic"))
+        for site: DramaSource in [.missav, .jable, .pornhub, .xvideos] {
+            XCTAssertTrue(Sites.builtinSites.contains(site))
+        }
+        XCTAssertTrue(Sites.provider(.missav) is MissAVProvider)
         XCTAssertTrue(MangaSourceID.allCases.contains(.baozi))
+        XCTAssertTrue(MangaSourceID.allCases.contains(.mangadex))
+        XCTAssertTrue(SourceGate.shared.isVisible(.hongguo))
+        XCTAssertEqual(DramaSource(rawValue: "p.com.iduanju.hongguo")?.canonical, .hongguo)
+        XCTAssertEqual(DramaSource(rawValue: "p.com.idj.bundled.missav")?.canonical, .missav)
     }
 
     /// The comic plugin sources in this repo pack into valid, installable plugins.

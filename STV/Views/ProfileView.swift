@@ -17,7 +17,7 @@ struct ProfileView: View {
                         message = "播放缓存已清空"
                     }
                 }
-                Text("本应用仅提供播放与阅读框架，不含任何内置片源；未启用红果账号同步时，观看记录和收藏保存在本机。\n\(Self.versionText)")
+                Text("未启用红果账号同步时，观看记录和收藏保存在本机；开启隐藏片源锁后，18+ 收藏与记录需解锁后显示。\n\(Self.versionText)")
                     .dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.tertiary).lineSpacing(3).padding(.horizontal, 20)
             }
             .padding(.top, 8).padding(.bottom, 24)
@@ -44,6 +44,7 @@ struct ProfileView: View {
 
 private struct ProfileLibrary: View {
     @ObservedObject private var library = LibraryStore.shared
+    @ObservedObject private var gate = SourceGate.shared
     var body: some View {
         let watching = Array(library.continueWatching.prefix(10)), favorites = library.favorites
         if !watching.isEmpty { ContinueRow(items: watching) }
@@ -77,7 +78,8 @@ private struct ProfileLinks: View {
             DSSection("扩展与插件", separatorInset: 58) {
                 DSLinkRow("插件", route: Route.plugins, icon: "puzzlepiece.extension", value: counts.plugins)
                 DSLinkRow("TVBox 配置", route: Route.tvboxConfig, icon: "tv", value: tvbox.repos.isEmpty ? nil : "\(tvbox.repos.count) 个")
-                DSLinkRow("片源管理", route: Route.sources, icon: "square.stack.3d.down.right", value: gate.enabledCount > 0 ? "已启用 \(gate.enabledCount) 个" : nil)
+                DSLinkRow("片源管理", route: Route.sources, icon: "square.stack.3d.down.right",
+                          value: gate.lockEnabled && !gate.unlocked ? "已锁定" : (gate.enabledCount > 0 ? "已启用 \(gate.enabledCount) 个" : nil))
                 DSLinkRow("红果账号同步", route: Route.hongguoAccount, icon: "arrow.triangle.2.circlepath", value: HGAccountSync.shared.active ? "已登录" : nil)
             }
             DSSection("阅读与频道", separatorInset: 58) {

@@ -66,7 +66,7 @@ enum HomeSource: Hashable, Identifiable {
             if let k = src.cmsKey, let s = CMSStore.site(k), s.origin == "TVBox" || s.origin.hasPrefix("TVBox") { return false }
             return true
         }
-        var out: [HomeSource] = nonTVBoxSites.map { .site($0) }
+        var out: [HomeSource] = [.hongguo] + (g.showHuangguo ? [.huangguo] : []) + [.ai] + nonTVBoxSites.map { .site($0) }
         if !TGStore.shared.visibleChannels.isEmpty { out.append(.channels) }
         if MangaSourceID.allCases.contains(where: { !$0.isAdult || g.showAdultManga }) { out.append(.manga) }
         if !NovelStore.shared.books.isEmpty || !LegadoSourceStore.shared.sources.isEmpty { out.append(.novel) }
@@ -219,9 +219,19 @@ struct HomeView: View {
     private var pinned: Bool { scrolled[source] ?? false }
 
     init() {
-        let initial = HomeSource.all.first ?? .channels
-        _source = State(initialValue: initial)
-        _subs = State(initialValue: [:])
+        let e = ProcessInfo.processInfo.environment["STV_HOME_TAB"] ?? ""
+        var src = HomeSource.hongguo, sub: [HomeSource: HomeTab] = [:]
+        if e == "actorRank" { sub[.hongguo] = .actorRank }
+        #if DEBUG
+        if let s = DramaSource(rawValue: e), s.isLongVideo { src = .site(s) }
+        if e == "huangguo" { src = .huangguo }
+        if e == "ai" { src = .ai }
+        if e == "channels" { src = .channels }
+        if e == "manga" { src = .manga }
+        if e == "novel" { src = .novel }
+        #endif
+        _source = State(initialValue: src)
+        _subs = State(initialValue: sub)
     }
 
     var body: some View {
@@ -304,8 +314,12 @@ struct HomeView: View {
 
     /// Use the currently visible home source as the initial search provider.
     private var activeSearchSource: DramaSource? {
-        if case .site(let site) = source { return site }
-        return SourceGate.shared.searchSources.first
+        switch source {
+        case .hongguo, .ai: return .hongguo
+        case .huangguo: return .huangguo
+        case .site(let site): return site
+        default: return SourceGate.shared.searchSources.first
+        }
     }
 
     // MARK: Header (search + filter, source bar)
@@ -527,6 +541,7 @@ private struct HomeHeroSection: View {
 /// Watch history lives in its own view: playback writes progress every few seconds, which must not re-render the feed.
 private struct HomeContinueSection: View {
     @ObservedObject private var library = LibraryStore.shared
+    @ObservedObject private var gate = SourceGate.shared
     var body: some View {
         let items = Array(library.continueWatching.prefix(10))
         if !items.isEmpty { HomeContinueRow(items: items).padding(.top, 24) }

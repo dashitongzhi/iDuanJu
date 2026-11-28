@@ -87,8 +87,12 @@ final class PluginStore: ObservableObject {
         snapLock.lock(); defer { snapLock.unlock() }
         return snap.values.sorted { $0.installedAt < $1.installedAt }
     }
+    static let nativeShadowedIDs: Set<String> = Set(DramaSource.bundledToNativeMap.keys.map { String($0.dropFirst(2)) })
+
     nonisolated static func videoSources() -> [DramaSource] {
-        allSnapshot().filter { $0.enabled && [.video, .shortdrama].contains($0.manifest.type) }.map { DramaSource.plugin($0.id) }
+        allSnapshot().filter {
+            $0.enabled && !nativeShadowedIDs.contains($0.id) && [.video, .shortdrama].contains($0.manifest.type)
+        }.map { DramaSource.plugin($0.id) }
     }
     nonisolated static func comicSources() -> [MangaSourceID] {
         allSnapshot().filter { $0.enabled && $0.manifest.type == .comic }.map { MangaSourceID.plugin($0.id) }
@@ -114,6 +118,15 @@ final class PluginStore: ObservableObject {
         guard ProcessInfo.processInfo.environment["STV_SKIP_BUNDLED_SEED"] != "1" else { return }
         var seeded = (d.dictionary(forKey: Self.seededVersionsKey) as? [String: String]) ?? [:]
         var changed = false
+        let shadowed = plugins.filter { Self.nativeShadowedIDs.contains($0.id) && $0.origin == "内置" }
+        if !shadowed.isEmpty {
+            for p in shadowed {
+                try? FileManager.default.removeItem(at: PluginPaths.dir(p.id))
+                seeded.removeValue(forKey: p.id)
+            }
+            plugins.removeAll { Self.nativeShadowedIDs.contains($0.id) && $0.origin == "内置" }
+            changed = true
+        }
         for (_, manifest, data) in PluginInstaller.bundled() {
             let existing = plugins.first { $0.id == manifest.id }
             let missingFile = existing.map {

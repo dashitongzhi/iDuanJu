@@ -22,42 +22,41 @@ final class SourceGate: ObservableObject {
 
     private init() {
         let raw = d.stringArray(forKey: "stv.sources.enabled") ?? []
-        let legacyMap: [String: String] = [
-            "missav": "p.com.idj.bundled.missav",
-            "jable": "p.com.idj.bundled.jable",
-            "hanime1": "p.com.idj.bundled.hanime1",
-            "eporner": "p.com.idj.bundled.eporner",
-            "hqporner": "p.com.idj.bundled.hqporner",
-            "pornhub": "p.com.idj.bundled.pornhub",
-            "redtube": "p.com.idj.bundled.redtube",
-            "xnxx": "p.com.idj.bundled.xnxx",
-            "xvideos": "p.com.idj.bundled.xvideos",
-            "youporn": "p.com.idj.bundled.youporn",
-            "91porn": "p.com.idj.bundled.91porn",
-            "huangguo": "p.com.iduanju.huangguo",
-        ]
-        let mappedRaw = raw.map { legacyMap[$0] ?? $0 }
-        let initialEnabled = Set(mappedRaw.compactMap(DramaSource.init(rawValue:)).filter { $0.isDynamic || $0.isAdult })
-        enabled = initialEnabled
-        if mappedRaw != raw {
-            d.set(initialEnabled.map(\.rawValue).sorted(), forKey: "stv.sources.enabled")
-        }
         lockEnabled = d.bool(forKey: "stv.sources.lock")
         unlocked = !d.bool(forKey: "stv.sources.lock")
         adultChannels = d.bool(forKey: "stv.sources.adultChannels")
         adultManga = d.bool(forKey: "stv.sources.adultManga")
-        huangguo = d.bool(forKey: "stv.sources.huangguo")
+        var initialHuangguo = d.bool(forKey: "stv.sources.huangguo")
+        if raw.contains("p.com.iduanju.huangguo") || raw.contains("huangguo") {
+            initialHuangguo = true
+            d.set(true, forKey: "stv.sources.huangguo")
+        }
+        huangguo = initialHuangguo
+        let mapped = raw.compactMap(DramaSource.init(rawValue:)).map(\.canonical)
+        var initialEnabled = Set(mapped.filter { ($0.isDynamic || $0.isAdult) && $0 != .hongguo && $0 != .huangguo })
+        enabled = initialEnabled
+        let persisted = initialEnabled.map(\.rawValue).sorted()
+        if persisted != raw {
+            d.set(persisted, forKey: "stv.sources.enabled")
+        }
         let inTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
             || ProcessInfo.processInfo.arguments.contains("-ui-testing")
-        if !inTests && !d.bool(forKey: "stv.sources.autoImportedBundled_v1") {
+        if !inTests && !d.bool(forKey: "stv.sources.autoImportedBundled_v2") {
             _ = PluginStore.shared
             adultManga = true
             d.set(true, forKey: "stv.sources.adultManga")
-            for p in PluginStore.allSnapshot() where p.manifest.adult && [.video, .shortdrama].contains(p.manifest.type) {
-                enabled.insert(.plugin(p.id))
+            huangguo = true
+            d.set(true, forKey: "stv.sources.huangguo")
+            for s in Sites.builtinSites {
+                initialEnabled.insert(s)
             }
+            for p in PluginStore.allSnapshot()
+            where !PluginStore.nativeShadowedIDs.contains(p.id) && p.manifest.adult && [.video, .shortdrama].contains(p.manifest.type) {
+                initialEnabled.insert(.plugin(p.id))
+            }
+            enabled = initialEnabled
             d.set(enabled.map(\.rawValue).sorted(), forKey: "stv.sources.enabled")
-            d.set(true, forKey: "stv.sources.autoImportedBundled_v1")
+            d.set(true, forKey: "stv.sources.autoImportedBundled_v2")
         }
         #if DEBUG
         // Simulator screenshot hook: STV_SOURCES=jable,missav enables those sites for this run.
@@ -76,18 +75,19 @@ final class SourceGate: ObservableObject {
     }
     var enabledCount: Int { enabled.count }
     func isVisible(_ s: DramaSource) -> Bool {
+        let c = s.canonical
         // TVBox sites are switched on and off in their own config: only the adult lock applies here.
-        if s.isTVBox { return !s.isAdult || unlocked }
-        if s == .hongguo || s == .huangguo { return false }
-        return (s.isDynamic && !s.isAdult) || (unlocked && enabled.contains(s))
+        if c.isTVBox { return !c.isAdult || unlocked }
+        if c == .huangguo { return showHuangguo }
+        return !c.isAdult || (unlocked && enabled.contains(c))
     }
     /// Series-level check: Telegram videos from adult channels follow the adult-channel switch.
     func isVisible(_ s: HGSeries) -> Bool {
         guard s.source == .telegram else { return isVisible(s.source) }
         return !(s.tags.contains(TGVideoProvider.adultTag)) || showAdultChannels
     }
-    /// Sources offered in the search tab strip (installed plugins & CMS only).
-    var searchSources: [DramaSource] { visibleSites }
+    /// Sources offered in the search tab strip.
+    var searchSources: [DramaSource] { [.hongguo] + (showHuangguo ? [.huangguo] : []) + visibleSites }
 
     var showAdultChannels: Bool { unlocked && adultChannels }
     var showAdultManga: Bool { unlocked && adultManga }

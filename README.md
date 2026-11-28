@@ -51,10 +51,10 @@
 
 - **部署目标保持 iOS 18.0**，工程级约定见 [`AGENTS.md`](AGENTS.md)。上游为了兼容 iOS 16 新增的 `Compat16` 封装按约定保留，不做批量回滚。
 - **根页面使用系统原生 Tab 栏**（首页 / TVBox / 找剧 / 搜索 / 我的 共 5 个 Tab），不引入上游的悬浮 `GlassTabBar` 与 `GlassNavigationRail`；进入详情或播放器后隐藏，返回根页面后恢复。
-- **插件内置自动导入与订阅同步**：私人版本已将红果、黄果、11 个视频站点与 `ehentai`、`picacg`、登录版 `jm18comic`、`komikindo`、`manga18fx` 等共 18 个 `.idjplugin` 随包内置，首次启动或覆盖升级时自动导入并启用（同时保留「包子漫画 / MangaDex」内置漫画源，以及 `plugin` 分支的 `subscription.json` 默认订阅地址）。
+- **原生片源与非重叠插件自动导入**：保留原生 `红果 / 黄果 / 11 个长视频站点` 与「包子漫画 / MangaDex」内置漫画源，同时随包内置并自动启用不与原生重叠的 6 个 `.idjplugin`（`91porn` 与 `ehentai`、`picacg`、登录版 `jm18comic`、`komikindo`、`manga18fx`）及 `plugin` 分支 `subscription.json` 默认订阅地址；旧版或插件化片源 ID（`DramaSource.canonical`）在启动时自动迁移并保持红果同步及历史收藏/观看记录始终可见。
 - **红果账号同步**沿用本 Fork 原生的「我的 → 红果账号同步」（`HGAccountSync`）：扫码连接后同步收藏与观看记录、可只读或写回、本机访客记录与账号记录隔离；不引入上游的网页版红果扫码登录。
 - **按分集 ID 续播**：红果记录以视频 ID 而非目录顺序定位，片源调整顺序后仍能找回对应分集；既有本机记录继续兼容读取。
-- **弱网 / 慢速 Wi-Fi 与连接优化**：全链路禁用容易卡在代理/慢网环境的 HTTP/3（`SiteKit` / `CoverStore` / `LocalHLSProxy` / `PluginNet` / `PluginMedia` / `HLSPlayback` / `HuangguoClient` / `MangaHTTP` / `TVBoxNet`），对封面、插件图片与流分片补充瞬时重试；MissAV 插件（`1.1.0`）增加详情页短时缓存与 `playlist.m3u8` 自适应 ABR；漫画阅读器按当前页优先顺序预读且单页自动重试；`AVPlayer` 前向缓冲提升至 `15s`，「我的 → 片源管理」支持一键测速、自适应预缓冲预算及清理封面与短剧缓存。
+- **弱网 / 慢速 Wi-Fi 与连接优化**：全链路禁用容易卡在代理/慢网环境的 HTTP/3（`SiteKit` / `CoverStore` / `LocalHLSProxy` / `PluginNet` / `PluginMedia` / `HLSPlayback` / `HuangguoClient` / `MangaHTTP` / `TVBoxNet`），对封面、插件图片与流分片补充瞬时重试；原生 `MissAVProvider` 竞速与 `playlist.m3u8` 自适应 ABR；漫画阅读器按当前页优先顺序预读且单页自动重试；`AVPlayer` 前向缓冲提升至 `15s`，「我的 → 片源管理」支持一键测速、自适应预缓冲预算及清理封面与短剧缓存。
 - **播放器保留上下滑切集**，并关闭剧集列表的系统轻点顶部回滚，避免误跳回第一集。
 - 宿主插件框架支持独立浏览器登录页、登录态 Cookie 持久化与密钥清除，漫画页在站点要求登录或 Cloudflare 验证时给出「去登录 / 去验证」引导。
 

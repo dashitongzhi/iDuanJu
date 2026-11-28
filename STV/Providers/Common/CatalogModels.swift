@@ -45,6 +45,22 @@ struct DramaSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable 
     var isTVBox: Bool { tvboxUID != nil || tvboxLiveUID != nil }
     var isDynamic: Bool { pluginID != nil || cmsKey != nil || isTVBox }
 
+    static let bundledToNativeMap: [String: DramaSource] = [
+        "p.com.iduanju.hongguo": .hongguo,
+        "p.com.iduanju.huangguo": .huangguo,
+        "p.com.idj.bundled.missav": .missav,
+        "p.com.idj.bundled.jable": .jable,
+        "p.com.idj.bundled.hanime1": .hanime1,
+        "p.com.idj.bundled.eporner": .eporner,
+        "p.com.idj.bundled.hqporner": .hqporner,
+        "p.com.idj.bundled.pornhub": .pornhub,
+        "p.com.idj.bundled.redtube": .redtube,
+        "p.com.idj.bundled.xnxx": .xnxx,
+        "p.com.idj.bundled.xvideos": .xvideos,
+        "p.com.idj.bundled.youporn": .youporn,
+    ]
+    var canonical: DramaSource { Self.bundledToNativeMap[rawValue] ?? self }
+
     var id: String { rawValue }
     var label: String {
         switch self {
