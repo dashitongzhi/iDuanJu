@@ -68,18 +68,24 @@ private struct ProfileLibrary: View {
 private struct ProfileLinks: View {
     @ObservedObject private var gate = SourceGate.shared
     @ObservedObject private var plugins = PluginStore.shared
+    @ObservedObject private var cms = CMSStore.shared
     @ObservedObject private var tvbox = TVBoxStore.shared
     /// Counts of stores that load from disk: read after the first frame instead of while 我的 is being built.
     @State private var counts = Counts()
-    private struct Counts: Equatable { var channels: String?; var manga: String?; var downloads: String?; var plugins: String?; var hasManga: Bool = false }
+    private struct Counts: Equatable { var channels: String?; var manga: String?; var downloads: String?; var hasManga: Bool = false }
 
     var body: some View {
+        let totalExt = plugins.visiblePlugins.count + cms.visibleSites.count
+        let enabledExt = plugins.visiblePlugins.filter(\.enabled).count + cms.visibleSites.filter(\.enabled).count
+        let pluginsBadge = totalExt > 0 ? "已启用 \(enabledExt) / \(totalExt)" : nil
+        let sourcesBadge = gate.lockEnabled && !gate.unlocked
+            ? "已锁定"
+            : (gate.enabledCount > 0 ? "18+ 已开 \(gate.enabledCount) 个" : "仅内置常规")
         Group {
             DSSection("扩展与插件", separatorInset: 58) {
-                DSLinkRow("插件", route: Route.plugins, icon: "puzzlepiece.extension", value: counts.plugins)
+                DSLinkRow("插件", route: Route.plugins, icon: "puzzlepiece.extension", value: pluginsBadge)
                 DSLinkRow("TVBox 配置", route: Route.tvboxConfig, icon: "tv", value: tvbox.repos.isEmpty ? nil : "\(tvbox.repos.count) 个")
-                DSLinkRow("片源管理", route: Route.sources, icon: "square.stack.3d.down.right",
-                          value: gate.lockEnabled && !gate.unlocked ? "已锁定" : (gate.enabledCount > 0 ? "已启用 \(gate.enabledCount) 个" : nil))
+                DSLinkRow("片源管理", route: Route.sources, icon: "square.stack.3d.down.right", value: sourcesBadge)
                 DSLinkRow("红果账号同步", route: Route.hongguoAccount, icon: "arrow.triangle.2.circlepath", value: HGAccountSync.shared.active ? "已登录" : nil)
             }
             DSSection("阅读与频道", separatorInset: 58) {
@@ -94,14 +100,12 @@ private struct ProfileLinks: View {
                 DSLinkRow("开源许可", route: Route.licenses, icon: "doc.text")
             }
         }
-        .task(id: plugins.revision) {
+        .task(id: "\(plugins.revision)|\(gate.unlocked)|\(gate.adultManga)|\(gate.adultChannels)") {
             await Task.yield()
-            let count = plugins.visiblePlugins.count + CMSStore.shared.visibleSites.count
             let hasManga = MangaSourceID.allCases.contains { !$0.isAdult || gate.showAdultManga }
             counts = Counts(channels: TGStore.shared.visibleChannels.isEmpty ? nil : "\(TGStore.shared.visibleChannels.count) 个",
                             manga: MangaStore.shared.favorites.isEmpty ? nil : "收藏 \(MangaStore.shared.favorites.count)",
                             downloads: TGDownloads.shared.visible.isEmpty ? nil : "\(TGDownloads.shared.visible.count)",
-                            plugins: count > 0 ? "\(count) 个" : nil,
                             hasManga: hasManga)
         }
     }

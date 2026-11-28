@@ -22,6 +22,7 @@ final class SourceGate: ObservableObject {
 
     private init() {
         let raw = d.stringArray(forKey: "stv.sources.enabled") ?? []
+        let hasSavedEnabled = d.object(forKey: "stv.sources.enabled") != nil
         lockEnabled = d.bool(forKey: "stv.sources.lock")
         unlocked = !d.bool(forKey: "stv.sources.lock")
         adultChannels = d.bool(forKey: "stv.sources.adultChannels")
@@ -32,31 +33,28 @@ final class SourceGate: ObservableObject {
             d.set(true, forKey: "stv.sources.huangguo")
         }
         huangguo = initialHuangguo
+        let builtinSet = Set(Sites.builtinSites)
         let mapped = raw.compactMap(DramaSource.init(rawValue:)).map(\.canonical)
-        var initialEnabled = Set(mapped.filter { ($0.isDynamic || $0.isAdult) && $0 != .hongguo && $0 != .huangguo })
+        var initialEnabled = Set(mapped.filter { builtinSet.contains($0) })
         enabled = initialEnabled
         let persisted = initialEnabled.map(\.rawValue).sorted()
-        if persisted != raw {
+        if hasSavedEnabled && persisted != raw {
             d.set(persisted, forKey: "stv.sources.enabled")
         }
         let inTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
             || ProcessInfo.processInfo.arguments.contains("-ui-testing")
-        if !inTests && !d.bool(forKey: "stv.sources.autoImportedBundled_v2") {
-            _ = PluginStore.shared
-            adultManga = true
-            d.set(true, forKey: "stv.sources.adultManga")
-            huangguo = true
-            d.set(true, forKey: "stv.sources.huangguo")
-            for s in Sites.builtinSites {
-                initialEnabled.insert(s)
+        if !inTests {
+            if !hasSavedEnabled && !d.bool(forKey: "stv.sources.autoImportedBundled_v1") && !d.bool(forKey: "stv.sources.normalized_v3") {
+                _ = PluginStore.shared
+                adultManga = true
+                d.set(true, forKey: "stv.sources.adultManga")
+                huangguo = true
+                d.set(true, forKey: "stv.sources.huangguo")
+                initialEnabled = builtinSet
+                enabled = initialEnabled
+                d.set(enabled.map(\.rawValue).sorted(), forKey: "stv.sources.enabled")
             }
-            for p in PluginStore.allSnapshot()
-            where !PluginStore.nativeShadowedIDs.contains(p.id) && p.manifest.adult && [.video, .shortdrama].contains(p.manifest.type) {
-                initialEnabled.insert(.plugin(p.id))
-            }
-            enabled = initialEnabled
-            d.set(enabled.map(\.rawValue).sorted(), forKey: "stv.sources.enabled")
-            d.set(true, forKey: "stv.sources.autoImportedBundled_v2")
+            d.set(true, forKey: "stv.sources.normalized_v3")
         }
         #if DEBUG
         // Simulator screenshot hook: STV_SOURCES=jable,missav enables those sites for this run.
@@ -71,14 +69,38 @@ final class SourceGate: ObservableObject {
 
     /// Sites currently shown in 首页 / 搜索 / 继续观看.
     var visibleSites: [DramaSource] {
-        Sites.all.filter { s in (s.isDynamic && !s.isAdult) || (unlocked && enabled.contains(s)) }
+        Sites.all.filter { s in
+            if s.isDynamic { return !s.isAdult || unlocked }
+            return unlocked && enabled.contains(s)
+        }
     }
-    var enabledCount: Int { enabled.count }
+    var enabledCount: Int {
+        (huangguo ? 1 : 0)
+            + enabled.intersection(Set(Sites.builtinSites)).count
+            + PluginStore.videoSources().filter(\.isAdult).count
+            + CMSStore.sources().filter(\.isAdult).count
+    }
+    func isEnabled(_ s: DramaSource) -> Bool {
+        let c = s.canonical
+        if c == .hongguo { return true }
+        if c == .huangguo { return huangguo }
+        if let pid = c.pluginID { return PluginStore.snapshot(pid)?.enabled ?? false }
+        if let key = c.cmsKey { return CMSStore.site(key)?.enabled ?? false }
+        return !c.isAdult || enabled.contains(c)
+    }
     func isVisible(_ s: DramaSource) -> Bool {
         let c = s.canonical
         // TVBox sites are switched on and off in their own config: only the adult lock applies here.
         if c.isTVBox { return !c.isAdult || unlocked }
         if c == .huangguo { return showHuangguo }
+        if let pid = c.pluginID {
+            guard let rec = PluginStore.snapshot(pid), rec.enabled else { return false }
+            return !rec.manifest.adult || unlocked
+        }
+        if let key = c.cmsKey {
+            guard let site = CMSStore.site(key), site.enabled else { return false }
+            return !site.adult || unlocked
+        }
         return !c.isAdult || (unlocked && enabled.contains(c))
     }
     /// Series-level check: Telegram videos from adult channels follow the adult-channel switch.
@@ -97,8 +119,19 @@ final class SourceGate: ObservableObject {
     func setAdultManga(_ on: Bool) { adultManga = on; d.set(on, forKey: "stv.sources.adultManga") }
 
     func set(_ s: DramaSource, on: Bool) {
-        guard s.isAdult else { return }
-        if on { enabled.insert(s) } else { enabled.remove(s) }
+        let c = s.canonical
+        guard c.isAdult else { return }
+        if c == .huangguo { setHuangguo(on); return }
+        if let pid = c.pluginID { PluginStore.shared.setEnabled(pid, on); return }
+        if let key = c.cmsKey { CMSStore.shared.setEnabled(key, on); return }
+        if on { enabled.insert(c) } else { enabled.remove(c) }
+        d.set(enabled.map(\.rawValue).sorted(), forKey: "stv.sources.enabled")
+    }
+
+    func setAllBuiltinAdult(_ on: Bool) {
+        huangguo = on
+        d.set(on, forKey: "stv.sources.huangguo")
+        enabled = on ? Set(Sites.builtinSites) : []
         d.set(enabled.map(\.rawValue).sorted(), forKey: "stv.sources.enabled")
     }
 

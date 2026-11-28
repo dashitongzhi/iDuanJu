@@ -70,8 +70,8 @@
       "manifest": "plugin-packages/missav.idjplugin",
       "type": "video",
       "adult": true,
-      "version": "1.0.0",
-      "description": "MissAV · HLS 1080P/720P/480P（5 镜像自动探测，.fans/.media 免验证）"
+      "version": "1.1.0",
+      "description": "MissAV · HLS 自适应与多画质（自动竞速，pageCache + fourhoi.com 封面优化）"
     },
     {
       "id": "com.idj.bundled.pornhub",

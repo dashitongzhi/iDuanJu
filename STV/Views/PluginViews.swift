@@ -22,12 +22,12 @@ struct PluginsView: View {
     @State private var bundled: [(name: String, manifest: PluginManifest, data: Data)] = []
 
     var body: some View {
-        let plugins = store.visiblePlugins, recommended = self.recommended
+        let plugins = sortedPlugins, uninstalled = uninstalledBundled
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                DSSection("已安装（\(plugins.count)）", footer: hiddenAdult > 0 ? "另有 \(hiddenAdult) 个成人插件已隐藏：在「片源管理」解锁后显示。" : nil, separatorInset: 58) {
+                DSSection("已安装（\(plugins.count)）", footer: hiddenAdult > 0 ? "另有 \(hiddenAdult) 个成人插件已隐藏：在「片源管理」解锁或开启「成人漫画源」后显示。" : nil, separatorInset: 58) {
                     if plugins.isEmpty {
-                        Text("还没有插件。可以从下面的网址 / 文件 / 订阅添加，或安装内置推荐。").dsFont(14, relativeTo: .subheadline)
+                        Text("还没有扩展插件。可以从下面的网址 / 文件 / 订阅添加。").dsFont(14, relativeTo: .subheadline)
                             .foregroundStyle(STVTheme.secondary).dsRow(vertical: 14)
                     }
                     ForEach(plugins) { p in pluginRow(p) }
@@ -59,22 +59,19 @@ struct PluginsView: View {
                     ForEach(cms.visibleSites) { s in cmsRow(s) }
                     action("添加采集站", "server.rack", id: "plugins.cms.add") { showCMS = true }
                 }
-                if !recommended.isEmpty {
-                    DSSection("推荐插件（App 内置）") {
-                        ForEach(recommended, id: \.manifest.id) { b in
+                if !uninstalled.isEmpty {
+                    DSSection("可恢复的内置插件") {
+                        ForEach(uninstalled, id: \.manifest.id) { b in
                             HStack(spacing: 12) {
                                 DSRowLabel(title: b.manifest.name, subtitle: b.manifest.description)
-                                if store.plugin(b.manifest.id) != nil { Text("已安装").dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.secondary) }
-                                else {
-                                    Button { prepare { try PluginInstaller.prepare(bundle: b.data, origin: "内置：" + b.name) } } label: { MiniButtonLabel(title: "安装") }
-                                        .buttonStyle(PressScale()).accessibilityIdentifier("plugins.bundled.\(b.name)")
-                                }
+                                Button { prepare { try PluginInstaller.prepare(bundle: b.data, origin: "内置") } } label: { MiniButtonLabel(title: "恢复安装") }
+                                    .buttonStyle(PressScale()).accessibilityIdentifier("plugins.bundled.\(b.name)")
                             }
                             .dsRow()
                         }
                     }
-                } else if !bundled.isEmpty {
-                    note("App 内置了 \(bundled.count) 个漫画插件（成人内容），在「片源管理」打开「成人漫画源」后才会显示在这里。")
+                } else if plugins.isEmpty && !bundled.isEmpty {
+                    note("App 内置了 \(bundled.count) 个 18+ 扩展插件，在「片源管理」解锁或打开「成人漫画源」后才会显示在这里。")
                 }
                 note("插件在独立沙箱里运行：没有 eval、不能访问未声明的域名和本机 / 局域网地址，每个插件的 cookie 与存储互相隔离，接触不到 Telegram、红果账号和钥匙串。所有插件结果都会过滤未成年人相关内容。")
             }
@@ -148,15 +145,19 @@ struct PluginsView: View {
 
     private var hiddenAdult: Int { store.plugins.count - store.visiblePlugins.count }
 
-    /// Bundled plugins offered for install; skip video sites that iOS already ships natively in 片源管理.
-    private static let iosNativeBundledIDs: Set<String> = [
-        "com.idj.bundled.jable", "com.idj.bundled.missav", "com.idj.bundled.hanime1", "com.idj.bundled.eporner",
-        "com.idj.bundled.xvideos", "com.idj.bundled.xnxx", "com.idj.bundled.pornhub", "com.idj.bundled.youporn",
-        "com.idj.bundled.redtube", "com.idj.bundled.hqporner",
-    ]
-    private var recommended: [(name: String, manifest: PluginManifest, data: Data)] {
+    private var sortedPlugins: [InstalledPlugin] {
+        store.visiblePlugins.sorted { a, b in
+            let ga = a.manifest.type == .comic ? 1 : 0
+            let gb = b.manifest.type == .comic ? 1 : 0
+            if ga != gb { return ga < gb }
+            return a.manifest.name.localizedStandardCompare(b.manifest.name) == .orderedAscending
+        }
+    }
+
+    private var uninstalledBundled: [(name: String, manifest: PluginManifest, data: Data)] {
         bundled.filter {
-            !Self.iosNativeBundledIDs.contains($0.manifest.id)
+            !PluginStore.nativeShadowedIDs.contains($0.manifest.id)
+                && store.plugin($0.manifest.id) == nil
                 && (!$0.manifest.adult || ($0.manifest.type == .comic ? gate.showAdultManga : gate.unlocked))
         }
     }
@@ -164,7 +165,14 @@ struct PluginsView: View {
     private func prepare(_ work: @escaping () async throws -> PendingInstall) {
         busy = "prepare"; message = nil
         Task {
-            do { let p = try await Task.detached { try await work() }.value; pending = p }
+            do {
+                let p = try await Task.detached { try await work() }.value
+                if PluginStore.nativeShadowedIDs.contains(p.manifest.id) {
+                    message = "「\(p.manifest.name)」已由本机原生内置，无需安装插件；请在「我的 → 片源管理」中启用。"
+                } else {
+                    pending = p
+                }
+            }
             catch { message = error.localizedDescription }
             busy = nil
         }
@@ -176,7 +184,7 @@ struct PluginsView: View {
         Task {
             var prepared: [PendingInstall] = []
             var failures: [String] = []
-            for e in entries {
+            for e in entries where !PluginStore.nativeShadowedIDs.contains(e.id) {
                 do { prepared.append(try await Task.detached { try await PluginInstaller.prepare(manifestURL: e.manifest, origin: origin) }.value) }
                 catch { failures.append("\(e.name)：\(error.localizedDescription)") }
             }
@@ -193,7 +201,12 @@ struct PluginsView: View {
         Task {
             do {
                 switch try await Task.detached { try await PluginInstaller.interpret(t) }.value {
-                case .plugin(let p): pending = p
+                case .plugin(let p):
+                    if PluginStore.nativeShadowedIDs.contains(p.manifest.id) {
+                        message = "「\(p.manifest.name)」已由本机原生内置，无需安装插件；请在「我的 → 片源管理」中启用。"
+                    } else {
+                        pending = p
+                    }
                 case .subscription(let u): try await store.addSubscription(u); message = "这是订阅列表，已添加到「订阅」"
                 case .tvbox(let text): await importTVBox { try await TVBoxStore.shared.importText(text) }
                 }
@@ -222,7 +235,9 @@ struct PluginsView: View {
     }
 
     private func pluginRow(_ p: InstalledPlugin) -> some View {
-        HStack(spacing: 10) {
+        let sourceTag = p.origin.hasPrefix("内置") ? "内置预装" : (p.origin.hasPrefix("订阅") ? "订阅" : p.origin)
+        let loginTag = p.manifest.allowsLogin && store.hasLoginSession(p.id) ? " · 已登录" : ""
+        return HStack(spacing: 10) {
             NavigationLink { PluginDetailView(id: p.id) } label: {
                 HStack(spacing: 12) {
                     IconWell(systemName: p.manifest.type == .comic ? "book.closed" : "puzzlepiece.extension", size: 32, corner: 10,
@@ -233,7 +248,7 @@ struct PluginsView: View {
                             DSTag(text: p.manifest.type.label)
                             if p.manifest.adult { DSTag(text: "18+") }
                         }
-                        Text(p.disabledReason ?? "v\(p.manifest.version) · \(p.manifest.author.name) · \(p.enabled ? "已启用" : "已停用")")
+                        Text(p.disabledReason ?? "v\(p.manifest.version) · \(sourceTag) · \(p.enabled ? "已启用" : "已停用")\(loginTag)")
                             .dsFont(12, relativeTo: .caption).foregroundStyle(p.disabledReason == nil ? STVTheme.secondary : STVTheme.accentWarm).lineLimit(1)
                     }
                     Spacer(minLength: 0)
@@ -250,17 +265,27 @@ struct PluginsView: View {
     }
 
     @ViewBuilder private func subscriptionBlock(_ s: PluginSubscription) -> some View {
+        let extEntries = s.plugins.filter { !PluginStore.nativeShadowedIDs.contains($0.id) }
+        let skippedNativeCount = s.plugins.count - extEntries.count
+        let visibleEntries = extEntries.filter {
+            !($0.adult ?? true) || ($0.type == "comic" ? gate.showAdultManga : gate.unlocked)
+        }
+        let missing = visibleEntries.filter { store.plugin($0.id) == nil }
+        let installedCount = visibleEntries.count - missing.count
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                DSRowLabel(title: s.name.isEmpty ? s.url : s.name, icon: "antenna.radiowaves.left.and.right")
+                DSRowLabel(title: s.name.isEmpty ? s.url : s.name,
+                           icon: "antenna.radiowaves.left.and.right",
+                           subtitle: "扩展插件 \(visibleEntries.count) 个 · 已安装 \(installedCount) 个" + (s.cms.isEmpty ? "" : " · 采集站 \(s.cms.count) 个"))
                 Button { store.removeSubscription(s.url) } label: {
                     Image(systemName: "trash").font(.system(size: 15, weight: .medium)).foregroundStyle(DSTone.danger).frame(width: 40, height: 40).contentShape(Rectangle())
                 }
                 .buttonStyle(PressScale()).accessibilityLabel("删除订阅")
             }
-            Text(s.error ?? s.url).dsFont(11, relativeTo: .caption2).foregroundStyle(s.error == nil ? STVTheme.secondary : STVTheme.accentWarm).lineLimit(1)
-                .padding(.leading, 44).padding(.top, -12)
-            let missing = s.plugins.filter { (!($0.adult ?? true) || gate.unlocked) && store.plugin($0.id) == nil }
+            if let err = s.error {
+                Text(err).dsFont(11, relativeTo: .caption2).foregroundStyle(STVTheme.accentWarm).lineLimit(1)
+                    .padding(.leading, 44).padding(.top, -8)
+            }
             if missing.count > 1 {
                 HStack {
                     Spacer(minLength: 0)
@@ -269,7 +294,7 @@ struct PluginsView: View {
                 }
                 .padding(.leading, 44)
             }
-            ForEach(s.plugins.filter { !($0.adult ?? true) || gate.unlocked }) { e in
+            ForEach(visibleEntries) { e in
                 HStack(spacing: 8) {
                     Text(e.name).dsFont(14, relativeTo: .subheadline).foregroundStyle(STVTheme.text)
                     if e.adult ?? true { DSTag(text: "18+") }
@@ -303,6 +328,11 @@ struct PluginsView: View {
                     }
                 }
                 .padding(.leading, 44)
+            }
+            if skippedNativeCount > 0 {
+                Text("已自动隐藏 \(skippedNativeCount) 个本机原生内置片源（在「片源管理」中直接开关）")
+                    .dsFont(11, relativeTo: .caption2).foregroundStyle(STVTheme.tertiary)
+                    .padding(.leading, 44)
             }
         }
         .dsRow(vertical: 12)

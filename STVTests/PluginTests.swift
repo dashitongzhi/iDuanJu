@@ -296,6 +296,62 @@ final class PluginTests: XCTestCase {
         XCTAssertEqual(DramaSource(rawValue: "p.com.idj.bundled.missav")?.canonical, .missav)
     }
 
+    @MainActor func testUnifiedSourceAndSubscriptionRules() async throws {
+        _ = PluginStore.shared
+        for expected in ["com.iduanju.hongguo", "com.iduanju.huangguo", "com.idj.bundled.missav",
+                         "com.idj.bundled.jable", "com.idj.bundled.hanime1", "com.idj.bundled.eporner",
+                         "com.idj.bundled.hqporner", "com.idj.bundled.pornhub", "com.idj.bundled.redtube",
+                         "com.idj.bundled.xnxx", "com.idj.bundled.xvideos", "com.idj.bundled.youporn"] {
+            XCTAssertTrue(PluginStore.nativeShadowedIDs.contains(expected), expected)
+        }
+        for ext in ["com.idj.bundled.91porn", "com.idj.bundled.ehentai", "com.idj.bundled.picacg",
+                    "com.idj.bundled.jm18comic", "com.idj.bundled.komikindo", "com.idj.bundled.manga18fx"] {
+            XCTAssertFalse(PluginStore.nativeShadowedIDs.contains(ext), ext)
+        }
+
+        let pornSrc = DramaSource.plugin("com.idj.bundled.91porn")
+        let origEnabled = PluginStore.snapshot("com.idj.bundled.91porn")?.enabled ?? true
+        defer { SourceGate.shared.set(pornSrc, on: origEnabled) }
+        SourceGate.shared.set(pornSrc, on: false)
+        XCTAssertEqual(PluginStore.snapshot("com.idj.bundled.91porn")?.enabled, false)
+        XCTAssertFalse(SourceGate.shared.isEnabled(pornSrc))
+        SourceGate.shared.set(pornSrc, on: true)
+        XCTAssertEqual(PluginStore.snapshot("com.idj.bundled.91porn")?.enabled, true)
+        XCTAssertTrue(SourceGate.shared.isEnabled(pornSrc))
+
+        let id = "com.test.sub.updatable"
+        func makeBundle(version: String) throws -> Data {
+            let m: [String: Any] = [
+                "schema": 1, "id": id, "name": "订阅更新测试", "version": version,
+                "author": ["name": "test"], "type": "comic", "adult": false,
+                "minAppVersion": "1.5", "entry": "main.js",
+                "permissions": ["http": ["example.com"]], "capabilities": ["detail", "pages"]
+            ]
+            return try JSONSerialization.data(withJSONObject: ["manifest": m, "files": ["main.js": Self.stub]])
+        }
+        let v1 = try makeBundle(version: "1.0.0")
+        let v2 = try makeBundle(version: "1.1.0")
+        try PluginStore.shared.commit(PluginInstaller.prepare(bundle: v1, origin: "test"))
+        let subURL = "https://compat.example.org/sub-upd/list.json"
+        let pkgURL = "https://compat.example.org/sub-upd/plugins/updatable.idjplugin"
+        let subBody = Data(#"{"name":"TestSub","plugins":[{"id":"com.test.sub.updatable","manifest":"plugins/updatable.idjplugin","version":"1.1.0"}]}"#.utf8)
+        PluginFixtures.responder = { req in
+            switch req.url?.absoluteString {
+            case subURL: return .init(body: subBody)
+            case pkgURL: return .init(body: v2)
+            default: return nil
+            }
+        }
+        defer {
+            PluginStore.shared.uninstall(id)
+            PluginStore.shared.removeSubscription(subURL)
+            PluginFixtures.responder = nil
+        }
+        try await PluginStore.shared.addSubscription(subURL)
+        let updates = await PluginStore.shared.checkUpdates()
+        XCTAssertTrue(updates.contains { $0.manifest.id == id && $0.manifest.version == "1.1.0" })
+    }
+
     /// The comic plugin sources in this repo pack into valid, installable plugins.
     func testPluginSourcesPackAndValidate() throws {
         let packs = try Self.packedSources()

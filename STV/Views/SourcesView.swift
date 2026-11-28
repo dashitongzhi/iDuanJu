@@ -4,6 +4,8 @@ import SwiftUI
 /// hidden behind Face ID (`SourceGate`).
 struct SourcesView: View {
     @ObservedObject private var gate = SourceGate.shared
+    @ObservedObject private var plugins = PluginStore.shared
+    @ObservedObject private var cms = CMSStore.shared
     @State private var message: String?
     @State private var bufferMB = BufferSettings.megabytes
     @State private var cacheBytes: Int64 = 0
@@ -21,27 +23,50 @@ struct SourcesView: View {
                     DSEmptyState("18+ 片源已锁定", systemImage: "lock.fill", message: "验证后才显示隐藏的片源。", actionTitle: "用 Face ID 解锁") { Task { await gate.unlock() } }
                         .padding(.top, 60)
                 } else {
-                    DSSection("内置", separatorInset: 58) {
+                    DSSection("内置常规片源", separatorInset: 58) {
                         DSRow(title: DramaSource.hongguo.label, icon: "play.rectangle.on.rectangle") { DSStatus(text: "内置", tone: .muted) }
+                        DSRow(title: "包子漫画 · MangaDex", icon: "book.closed") { DSStatus(text: "内置", tone: .muted) }
                     }
-                    DSSection("插件与采集站", separatorInset: 58) {
-                        DSLinkRow("插件管理", route: Route.plugins, icon: "puzzlepiece.extension", subtitle: "导入 .idjplugin 插件、订阅、苹果 CMS 采集站；成人插件在这里解锁后才显示")
-                            .accessibilityIdentifier("sources.plugins")
-                    }
-                    DSSection("18+ 片源（默认隐藏）", separatorInset: 58) {
+                    DSSection("内置 18+ 片源", separatorInset: 58) {
                         DSToggleRow(DramaSource.huangguo.label, isOn: Binding(get: { gate.huangguo }, set: { gate.setHuangguo($0) }), icon: "film.stack",
                                     subtitle: "18+ · 视频站 / App 源 / AI 站；开启后出现在「首页」「搜索」和 AI剧")
                             .accessibilityIdentifier("sources.huangguo")
-                        ForEach(Sites.all.filter(\.isAdult)) { s in siteRow(s) }
+                        ForEach(Sites.builtinSites) { s in siteRow(s) }
+                        let allBuiltinOn = gate.huangguo && Set(Sites.builtinSites).isSubset(of: gate.enabled)
+                        DSRow(allBuiltinOn ? "全部关闭内置 18+ 片源" : "全部开启内置 18+ 片源",
+                              icon: allBuiltinOn ? "minus.circle" : "checkmark.circle") {
+                            gate.setAllBuiltinAdult(!allBuiltinOn)
+                        }
                     }
-                    DSSection("频道与漫画（默认隐藏）",
-                              footer: "开启后，已导入的成人插件/频道才会显示；关闭后收藏、观看记录仍保留在本机，只是不再显示。",
+                    DSSection("扩展插件与采集站",
+                              footer: "这里的启用状态与「插件与订阅管理」实时同步。",
+                              separatorInset: 58) {
+                        DSLinkRow("插件与订阅管理", route: Route.plugins, icon: "puzzlepiece.extension", subtitle: "管理 JS 扩展插件、订阅更新与苹果 CMS 采集站；开关与插件页实时同步")
+                            .accessibilityIdentifier("sources.plugins")
+                        let extPlugins = plugins.visiblePlugins.filter {
+                            !PluginStore.nativeShadowedIDs.contains($0.id) && $0.manifest.adult && [.video, .shortdrama].contains($0.manifest.type)
+                        }
+                        ForEach(extPlugins) { p in
+                            DSToggleRow(p.manifest.name,
+                                        isOn: Binding(get: { p.enabled }, set: { plugins.setEnabled(p.id, $0) }),
+                                        icon: "puzzlepiece.extension",
+                                        subtitle: Self.note(.plugin(p.id)))
+                        }
+                        ForEach(cms.visibleSites.filter(\.adult)) { s in
+                            DSToggleRow(s.name,
+                                        isOn: Binding(get: { s.enabled }, set: { cms.setEnabled(s.key, $0) }),
+                                        icon: "server.rack",
+                                        subtitle: Self.note(s.source))
+                        }
+                    }
+                    DSSection("频道与漫画（18+ 开关）",
+                              footer: "开启后，已标记为成人的频道与成人漫画插件才会显示；关闭后收藏、观看记录仍保留在本机，只是不再显示。",
                               separatorInset: 58) {
                         DSToggleRow("成人 Telegram 频道", isOn: Binding(get: { gate.adultChannels }, set: { gate.setAdultChannels($0) }), icon: "paperplane",
                                     subtitle: "控制你标记为成人的 Telegram 频道")
                             .accessibilityIdentifier("sources.adultChannels")
                         DSToggleRow("成人漫画源", isOn: Binding(get: { gate.adultManga }, set: { gate.setAdultManga($0) }), icon: "book.closed",
-                                    subtitle: "控制你自行导入的成人漫画插件；插件结果一律过滤未成年人相关标签")
+                                    subtitle: "总开关：控制成人漫画插件可见性；单个漫画源启用与账号登录请在「插件与订阅管理」设置")
                     }
                     connections
                     playback
@@ -79,7 +104,7 @@ struct SourcesView: View {
                         }
                     }
                 }
-                if gate.enabled.contains(.missav) {
+                if gate.isEnabled(.missav) {
                     Menu {
                         Button("自动竞速优选") {
                             Task {
@@ -175,8 +200,8 @@ struct SourcesView: View {
         defer { testingRoutes = false }
         await SiteHTTP.shared.resetTransientFailures()
 
-        let checkMissAV = gate.enabled.contains(.missav)
-        let checkJable = gate.enabled.contains(.jable)
+        let checkMissAV = gate.isEnabled(.missav)
+        let checkJable = gate.isEnabled(.jable)
         let checkHuangguo = gate.huangguo
         var collected: [(Int, (name: String, detail: String, ok: Bool))] = []
 
@@ -279,7 +304,7 @@ struct SourcesView: View {
     }
 
     private func siteRow(_ s: DramaSource) -> some View {
-        DSToggleRow(s.label, isOn: Binding(get: { gate.enabled.contains(s) }, set: { gate.set(s, on: $0) }), icon: "globe", subtitle: Self.note(s))
+        DSToggleRow(s.label, isOn: Binding(get: { gate.isEnabled(s) }, set: { gate.set(s, on: $0) }), icon: "globe", subtitle: Self.note(s))
     }
 
     static func note(_ s: DramaSource) -> String {

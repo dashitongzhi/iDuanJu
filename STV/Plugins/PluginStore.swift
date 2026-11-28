@@ -115,16 +115,20 @@ final class PluginStore: ObservableObject {
     }
 
     private func seedBundledIfNeeded() {
-        guard ProcessInfo.processInfo.environment["STV_SKIP_BUNDLED_SEED"] != "1" else { return }
+        let env = ProcessInfo.processInfo.environment
+        guard env["STV_SKIP_BUNDLED_SEED"] != "1",
+              !ProcessInfo.processInfo.arguments.contains("-ui-testing"),
+              env["STV_PLUGIN_DEMO"] != "1",
+              env["STV_PLUGINS_RESET"] != "1" else { return }
         var seeded = (d.dictionary(forKey: Self.seededVersionsKey) as? [String: String]) ?? [:]
         var changed = false
-        let shadowed = plugins.filter { Self.nativeShadowedIDs.contains($0.id) && $0.origin == "内置" }
+        let shadowed = plugins.filter { Self.nativeShadowedIDs.contains($0.id) }
         if !shadowed.isEmpty {
             for p in shadowed {
                 try? FileManager.default.removeItem(at: PluginPaths.dir(p.id))
                 seeded.removeValue(forKey: p.id)
             }
-            plugins.removeAll { Self.nativeShadowedIDs.contains($0.id) && $0.origin == "内置" }
+            plugins.removeAll { Self.nativeShadowedIDs.contains($0.id) }
             changed = true
         }
         for (_, manifest, data) in PluginInstaller.bundled() {
@@ -201,8 +205,10 @@ final class PluginStore: ObservableObject {
 
     func plugin(_ id: String) -> InstalledPlugin? { plugins.first { $0.id == id } }
 
-    /// Installed plugins the current gate lets the user see (adult ones only after the 片源管理 lock is open).
-    var visiblePlugins: [InstalledPlugin] { plugins.filter { !$0.manifest.adult || SourceGate.shared.unlocked } }
+    /// Installed plugins the current gate lets the user see (adult ones only after unlocking).
+    var visiblePlugins: [InstalledPlugin] {
+        plugins.filter { !$0.manifest.adult || ($0.manifest.type == .comic ? SourceGate.shared.showAdultManga : SourceGate.shared.unlocked) }
+    }
 
     // MARK: Install / update
 
@@ -378,16 +384,42 @@ final class PluginStore: ObservableObject {
 
     // MARK: Updates
 
-    /// Pending updates (newer version at `update.url`).
+    /// Pending updates from explicit `manifest.update.url` or subscribed repositories.
     func checkUpdates() async -> [PendingInstall] {
+        if !subscriptions.isEmpty { await refreshSubscriptions() }
+        var subEntries: [String: (entry: PluginSubscription.Entry, origin: String)] = [:]
+        for s in subscriptions {
+            let origin = "订阅：" + s.url
+            for e in s.plugins where !Self.nativeShadowedIDs.contains(e.id) {
+                if let cur = subEntries[e.id] {
+                    let curV = cur.entry.version ?? ""
+                    let newV = e.version ?? ""
+                    if !newV.isEmpty && (curV.isEmpty || PluginManifest.compare(newV, curV) > 0) {
+                        subEntries[e.id] = (e, origin)
+                    }
+                } else {
+                    subEntries[e.id] = (e, origin)
+                }
+            }
+        }
         var out: [PendingInstall] = []
-        for p in plugins {
-            guard let u = p.manifest.update?.url, !u.isEmpty else { continue }
-            do {
-                let pending = try await PluginInstaller.prepare(manifestURL: u, origin: p.origin)
-                if PluginManifest.compare(pending.manifest.version, p.manifest.version) > 0 { out.append(pending) }
-            } catch {
-                PluginLog.add(p.id, "检查更新失败：\(error.localizedDescription)")
+        for p in plugins where !Self.nativeShadowedIDs.contains(p.id) {
+            if let u = p.manifest.update?.url, !u.isEmpty {
+                do {
+                    let pending = try await PluginInstaller.prepare(manifestURL: u, origin: p.origin)
+                    if PluginManifest.compare(pending.manifest.version, p.manifest.version) > 0 { out.append(pending) }
+                } catch {
+                    PluginLog.add(p.id, "检查更新失败：\(error.localizedDescription)")
+                }
+            } else if let sub = subEntries[p.id],
+                      let ver = sub.entry.version,
+                      PluginManifest.compare(ver, p.manifest.version) > 0 {
+                do {
+                    let pending = try await PluginInstaller.prepare(manifestURL: sub.entry.manifest, origin: sub.origin)
+                    if PluginManifest.compare(pending.manifest.version, p.manifest.version) > 0 { out.append(pending) }
+                } catch {
+                    PluginLog.add(p.id, "从订阅检查更新失败：\(error.localizedDescription)")
+                }
             }
         }
         return out
