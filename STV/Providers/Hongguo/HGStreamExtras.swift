@@ -19,7 +19,13 @@ extension HongguoClient {
     private static let webPlayerUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1"
     private static let webSession: URLSession = URLSession(configuration: .ephemeral)
 
-    func resolve(seriesId: String, vid: String) async throws -> HGResolvedVideo {
+    func resolve(seriesId: String, vid: String, ep: Int? = nil) async throws -> HGResolvedVideo {
+        if Self.looksWebVID(vid) {
+            if let hit = cachedResolve(vid) { return hit }
+            let web = try await resolveWeb(seriesId: seriesId, vid: vid, ep: ep)
+            resolveCache[vid] = (web, Date())
+            return web
+        }
         if let hit = cachedResolve(vid), hit.note != "web" { return hit }
         if cachedResolve(vid)?.note == "web" { resolveCache[vid] = nil }
         var lastError: Error?
@@ -33,19 +39,40 @@ extension HongguoClient {
             lastError = error
             NSLog("[HG] signed resolve unavailable, using web fallback vid=%@ error=%@", vid, String(describing: error))
         }
-        if let web = try? await resolveWeb(seriesId: seriesId, vid: vid) {
+        if let web = try? await resolveWeb(seriesId: seriesId, vid: vid, ep: ep) {
             resolveCache[vid] = (web, Date())
             return web
         }
         throw lastError ?? ProviderError.upstream("没有可用播放流")
     }
 
-    private func resolveWeb(seriesId: String, vid: String) async throws -> HGResolvedVideo {
-        guard Self.looksSID(vid) else { throw ProviderError.invalid("红果分集编号") }
-        if let api = try? await resolveWebFallbackAPI(vid: vid), !api.streams.isEmpty {
+    private func webToken(seriesId: String, ep: Int?) async -> String? {
+        guard Self.looksSID(seriesId) else { return nil }
+        let idx = max(0, (ep ?? 1) - 1)
+        if let cached = webVidCache[seriesId], Date().timeIntervalSince(cached.at) < 600 {
+            return cached.vids.indices.contains(idx) ? cached.vids[idx] : nil
+        }
+        _ = try? await webDetail(seriesId: seriesId)
+        guard let list = webVidCache[seriesId]?.vids else { return nil }
+        return list.indices.contains(idx) ? list[idx] : nil
+    }
+
+    private func resolveWeb(seriesId: String, vid: String, ep: Int? = nil) async throws -> HGResolvedVideo {
+        let targetVid: String
+        if Self.looksWebVID(vid) {
+            targetVid = vid
+        } else if Self.looksSID(vid) {
+            guard let mapped = await webToken(seriesId: seriesId, ep: ep) else {
+                throw ProviderError.upstream("官网未公开该集试看流")
+            }
+            targetVid = mapped
+        } else {
+            throw ProviderError.invalid("红果分集编号无效")
+        }
+        if let api = try? await resolveWebFallbackAPI(vid: targetVid, resultVid: vid), !api.streams.isEmpty {
             return api
         }
-        guard Self.looksSID(seriesId), let pageURL = URL(string: Self.webPlayerOrigin + seriesId + "/" + vid) else {
+        guard Self.looksSID(seriesId), let pageURL = URL(string: Self.webPlayerOrigin + seriesId + "/" + targetVid) else {
             throw ProviderError.invalid("红果网页地址")
         }
         var request = URLRequest(url: pageURL, timeoutInterval: 10)
@@ -56,7 +83,7 @@ extension HongguoClient {
             throw ProviderError.upstream("红果网页取流 HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
         }
         let html = String(decoding: data, as: UTF8.self)
-        let prefix = "https://hongguoduanju.com/video/public/\(vid)/"
+        let prefix = "https://hongguoduanju.com/video/public/\(targetVid)/"
         guard let start = html.range(of: prefix) else { throw ProviderError.upstream("红果网页缺少本集 MP4") }
         let tail = html[start.lowerBound...]
         let end = tail.firstIndex(of: "\"") ?? tail.endIndex
@@ -109,7 +136,10 @@ extension HongguoClient {
         }
     }
 
-    func clearResolveCache() { resolveCache.removeAll() }
+    func clearResolveCache() {
+        resolveCache.removeAll()
+        webVidCache.removeAll()
+    }
 
     // MARK: fallback_api / key_seed
 

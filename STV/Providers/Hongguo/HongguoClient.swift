@@ -19,6 +19,7 @@ actor HongguoClient {
     /// Resolved play URLs (hongguo-open-player entry cache, 180 s) + in-flight dedupe for next-episode prefetch.
     var resolveCache: [String: (video: HGResolvedVideo, at: Date)] = [:]
     var resolveInflight: [String: Task<HGResolvedVideo, Error>] = [:]
+    var webVidCache: [String: (vids: [String], at: Date)] = [:]
 
     init() {
         let cfg = URLSessionConfiguration.default
@@ -124,6 +125,7 @@ actor HongguoClient {
         playerBlockedUntil = nil
         HGPlayerIdentity.reset()
         resolveCache.removeAll()
+        webVidCache.removeAll()
     }
 
     /// Last automatic re-registration (soft-reject recovery). Throttle so a blocked network can't hammer device_register.
@@ -756,6 +758,9 @@ actor HongguoClient {
     }
 
     func resolveFresh(vid: String) async throws -> HGResolvedVideo {
+        if Self.looksWebVID(vid) {
+            return try await resolveWebFallbackAPI(vid: vid)
+        }
         guard !vid.isEmpty, vid.count <= 30, vid.allSatisfy(\.isNumber) else {
             throw ProviderError.invalid("红果分集编号无效")
         }
@@ -827,9 +832,6 @@ actor HongguoClient {
         }
 
         HGProtocol.shared.refreshAsync(session: session, force: true)
-        if let web = try? await resolveWebFallbackAPI(vid: vid) {
-            return web
-        }
         if lastErr is PlayerEmptyBody {
             throw ProviderError.upstream("取流被上游空包拒绝，请稍后重试或在「我的」重置红果设备")
         }
@@ -957,7 +959,7 @@ actor HongguoClient {
         throw lastErr
     }
 
-    func resolveWebFallbackAPI(vid: String) async throws -> HGResolvedVideo {
+    func resolveWebFallbackAPI(vid: String, resultVid: String? = nil) async throws -> HGResolvedVideo {
         guard let url = URL(string: "https://hongguoduanju.com/api/video/protected/fallback-play-info") else {
             throw ProviderError.invalid("红果网页接口")
         }
@@ -979,9 +981,10 @@ actor HongguoClient {
         guard let media = URL(string: rawURL), ["http", "https"].contains(media.scheme) else {
             throw ProviderError.upstream("网页备用播放地址无效")
         }
+        let outVid = resultVid ?? vid
         let quality = J.str(d["definition"]).isEmpty ? "360p" : J.str(d["definition"])
-        let stream = HGStream(streamId: "web-\(vid)", quality: quality, url: media.absoluteString, key: "", kind: .mp4Clear)
-        return HGResolvedVideo(vid: vid, url: media.absoluteString, key: nil, duration: J.double(d["duration"]),
+        let stream = HGStream(streamId: "web-\(outVid)", quality: quality, url: media.absoluteString, key: "", kind: .mp4Clear)
+        return HGResolvedVideo(vid: outVid, url: media.absoluteString, key: nil, duration: J.double(d["duration"]),
                                expiresAt: J.int(d["expire_time"]), err: nil, streams: [stream], note: "web")
     }
 
@@ -1636,6 +1639,16 @@ actor HongguoClient {
     // MARK: parsing helpers (list.go parseVideoData etc.)
 
     static func looksSID(_ s: String) -> Bool { (15...25).contains(s.count) && s.allSatisfy(\.isNumber) }
+    nonisolated static func looksWebVID(_ s: String) -> Bool {
+        guard s.hasPrefix("v1_"), (16...80).contains(s.count) else { return false }
+        return s.dropFirst(3).allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+    }
+    nonisolated static func looksEpisodeID(_ s: String) -> Bool {
+        (!s.isEmpty && s.count <= 30 && s.allSatisfy(\.isNumber)) || looksWebVID(s)
+    }
+    nonisolated static func isCloudSyncableVID(_ s: String) -> Bool {
+        (1...20).contains(s.utf8.count) && s != "0" && s.utf8.allSatisfy { (48...57).contains($0) }
+    }
     static func firstID(_ m: [String: Any], _ keys: String...) -> String {
         for k in keys { let s = J.str(m[k]).trimmingCharacters(in: .whitespaces); if looksSID(s) { return s } }
         return ""
@@ -1812,7 +1825,10 @@ extension HongguoClient {
         var vids: [HGEpisode] = []
         for (idx, raw) in J.arr(sd["vid_list"]).enumerated() {
             let vid = J.str(raw).trimmingCharacters(in: .whitespaces)
-            if Self.looksSID(vid) { vids.append(HGEpisode(ep: idx + 1, vid: vid, duration: 0, title: "第\(idx + 1)集")) }
+            if Self.looksEpisodeID(vid) { vids.append(HGEpisode(ep: idx + 1, vid: vid, duration: 0, title: "第\(idx + 1)集")) }
+        }
+        if !vids.isEmpty {
+            webVidCache[sid] = (vids.map(\.vid), Date())
         }
         w.episodes = vids
         w.totalEps = max(J.int(sd["episode_cnt"]), J.int(J.dict(sd["series_episode_info"])["episode_total_cnt"]), vids.count)

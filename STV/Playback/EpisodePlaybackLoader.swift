@@ -10,8 +10,9 @@ enum EpisodePlaybackLoader {
     }
 
     private static func fileURL(vid: String, stream: HGStream) -> URL {
+        let safeVid = vid.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
         let safeId = (stream.streamId ?? stream.quality ?? "default").filter { $0.isLetter || $0.isNumber || $0 == "_" }
-        return cacheDir.appendingPathComponent("\(vid)-\(safeId).mp4")
+        return cacheDir.appendingPathComponent("\(safeVid)-\(safeId).mp4")
     }
 
     private actor Inflight {

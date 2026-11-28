@@ -277,7 +277,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private let sourceResolver: ((Int) async throws -> Source)?
 
     init(series: HGSeries, engine: PlayerEngine? = nil, resolve: ((Int) async throws -> Source)? = nil) {
-        self.series = series
+        var normalized = series
+        normalized.source = normalized.source.canonical
+        self.series = normalized
         self.suppliedEngine = engine
         self.sourceResolver = resolve
         let a = AVPlayerEngine()
@@ -1563,7 +1565,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             if rec.episodeCount == 0 { rec.episodeCount = max(d.totalEps, d.episodes.count) }
         }
         let episode = episodes[i]
-        let episodeID = rec.source == .hongguo && !episode.vid.isEmpty ? episode.vid : nil
+        let episodeID = rec.source == .hongguo && HongguoClient.isCloudSyncableVID(episode.vid) ? episode.vid : nil
         LibraryStore.shared.record(rec, index: i, ep: episode.ep, episodeID: episodeID, seconds: seconds, duration: duration)
     }
 }

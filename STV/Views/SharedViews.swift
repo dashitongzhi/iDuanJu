@@ -259,9 +259,11 @@ struct ErrorStateView: View {
 
 enum Catalog {
     @MainActor private static var details: [String: HGSeriesDetail] = [:]
-    @MainActor static func detail(_ s: HGSeries) async throws -> HGSeriesDetail {
+    @MainActor static func detail(_ raw: HGSeries) async throws -> HGSeriesDetail {
+        var s = raw
+        s.source = s.source.canonical
         if let d = details[s.id] { return d }
-        let d: HGSeriesDetail
+        var d: HGSeriesDetail
         switch s.source {
         case .hongguo: d = try await HongguoClient.shared.detail(seriesId: s.seriesId, web: false)
         case .huangguo: d = try await HuangguoClient.shared.detail(s)
@@ -269,22 +271,27 @@ enum Catalog {
             guard let p = Sites.provider(s.source) else { throw ProviderError.unsupported(s.source.label) }
             d = try await p.detail(s)
         }
+        d.source = s.source
         // live lists are cached (and refreshed) by the TVBox engine; their groups depend on what the user unlocked
         if s.source.tvboxLiveUID == nil { details[s.id] = d }
         return d
     }
 
     /// 红果 second pass: cast / tags / rating from the official site, merged into the cached detail.
-    @MainActor static func enriched(_ s: HGSeries, _ d: HGSeriesDetail) async -> HGSeriesDetail? {
+    @MainActor static func enriched(_ raw: HGSeries, _ d: HGSeriesDetail) async -> HGSeriesDetail? {
+        var s = raw
+        s.source = s.source.canonical
         guard s.source == .hongguo, d.cast.isEmpty, d.tags.isEmpty,
               let w = try? await HongguoClient.shared.webDetail(seriesId: s.seriesId) else { return nil }
         let out = HongguoClient.enrich(details[s.id] ?? d, with: w)
         details[s.id] = out
         return out
     }
-    static func resolve(_ s: HGSeries, _ ep: HGEpisode) async throws -> HGResolvedVideo {
+    static func resolve(_ raw: HGSeries, _ ep: HGEpisode) async throws -> HGResolvedVideo {
+        var s = raw
+        s.source = s.source.canonical
         switch s.source {
-        case .hongguo: return try await HongguoClient.shared.resolve(seriesId: s.seriesId, vid: ep.vid)
+        case .hongguo: return try await HongguoClient.shared.resolve(seriesId: s.seriesId, vid: ep.vid, ep: ep.ep)
         case .huangguo: return try await HuangguoClient.shared.resolve(seriesId: s.seriesId, episode: ep)
         default:
             guard let p = Sites.provider(s.source) else { throw ProviderError.unsupported(s.source.label) }

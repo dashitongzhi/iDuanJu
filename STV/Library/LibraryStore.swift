@@ -13,7 +13,11 @@ struct WatchProgress: Codable, Hashable, Identifiable {
     var id: String { series.id }
     func resumeIndex(in episodes: [HGEpisode]) -> Int? {
         if let episodeID, !episodeID.isEmpty {
-            return episodes.firstIndex { $0.vid == episodeID }
+            if let idx = episodes.firstIndex(where: { $0.vid == episodeID }) { return idx }
+            if !episodes.isEmpty, episodes.allSatisfy({ HongguoClient.looksWebVID($0.vid) }) {
+                return episodes.indices.contains(episodeIndex) ? episodeIndex : nil
+            }
+            return nil
         }
         // Records created before episode IDs were stored still support index-based resume.
         return episodes.indices.contains(episodeIndex) ? episodeIndex : nil
@@ -107,10 +111,16 @@ final class LibraryStore: ObservableObject {
         progress.values.filter { SourceGate.shared.isVisible($0.series) }.sorted { $0.updatedAt > $1.updatedAt }
     }
 
-    func progress(for s: HGSeries) -> WatchProgress? { live[s.id] ?? progress[s.id] }
+    func progress(for s: HGSeries) -> WatchProgress? {
+        var s = s
+        s.source = s.source.canonical
+        return live[s.id] ?? progress[s.id]
+    }
 
     func record(_ s: HGSeries, index: Int, ep: Int, episodeID: String? = nil, seconds: Double, duration: Double) {
         guard seconds.isFinite, seconds >= 0 else { return }
+        var s = s
+        s.source = s.source.canonical
         let old = progress(for: s)
         let entry = WatchProgress(series: s, episodeIndex: index, episodeNumber: ep, episodeID: episodeID,
                                   seconds: seconds, duration: duration.isFinite ? duration : 0, updatedAt: Date())
@@ -157,7 +167,12 @@ final class LibraryStore: ObservableObject {
 
     /// Records from another store (TVBox v1 history): never replaces what is already known.
     func merge(_ list: [WatchProgress]) {
-        let new = list.filter { progress(for: $0.series) == nil }
+        let normalized = list.map { item -> WatchProgress in
+            var copy = item
+            copy.series.source = copy.series.source.canonical
+            return copy
+        }
+        let new = normalized.filter { progress(for: $0.series) == nil }
         guard !new.isEmpty else { return }
         publish()
         for p in new { localProgress[p.id] = p }
@@ -165,6 +180,8 @@ final class LibraryStore: ObservableObject {
     }
 
     func removeProgress(_ s: HGSeries) {
+        var s = s
+        s.source = s.source.canonical
         if s.source == .hongguo, HGAccountSync.shared.active {
             HGAccountSync.shared.removeHistory([s.id])
         }
@@ -182,9 +199,15 @@ final class LibraryStore: ObservableObject {
         saveProgress()
     }
 
-    func isFavorite(_ s: HGSeries) -> Bool { allFavorites.contains { $0.id == s.id } }
+    func isFavorite(_ s: HGSeries) -> Bool {
+        var s = s
+        s.source = s.source.canonical
+        return allFavorites.contains { $0.id == s.id }
+    }
 
     func toggleFavorite(_ s: HGSeries) {
+        var s = s
+        s.source = s.source.canonical
         if s.source == .hongguo, HGAccountSync.shared.active {
             HGAccountSync.shared.favorite(s, enabled: !isFavorite(s))
             return

@@ -91,4 +91,57 @@ final class HGCurrentPlayerTests: XCTestCase {
         XCTAssertNil(signed.headers["x-gorgon"])
         XCTAssertNil(signed.headers["x-ladon"])
     }
+
+    func testWebEpisodeIDValidationAndResumeFallback() throws {
+        XCTAssertTrue(HongguoClient.looksWebVID("v1_Bwm-LAyZnV1YbDhHhYNnjQDek60"))
+        XCTAssertFalse(HongguoClient.looksWebVID("7709153182684826686"))
+        XCTAssertTrue(HongguoClient.looksEpisodeID("v1_Bwm-LAyZnV1YbDhHhYNnjQDek60"))
+        XCTAssertTrue(HongguoClient.looksEpisodeID("7709153182684826686"))
+        for bad in ["", "../etc", "abc", "v1_bad/slash"] {
+            XCTAssertFalse(HongguoClient.looksEpisodeID(bad), bad)
+        }
+        XCTAssertTrue(HongguoClient.isCloudSyncableVID("7709153182684826686"))
+        XCTAssertFalse(HongguoClient.isCloudSyncableVID("v1_Bwm-LAyZnV1YbDhHhYNnjQDek60"))
+
+        let drama = HGSeries(seriesId: "7709153171259542553", title: "测试", cover: "")
+        let progress = WatchProgress(series: drama, episodeIndex: 1, episodeNumber: 2,
+                                     episodeID: "7709153182718364734", seconds: 12, duration: 90,
+                                     updatedAt: Date())
+        let numericMismatch = [
+            HGEpisode(ep: 1, vid: "7709153182684826686", duration: 90, title: "第1集"),
+            HGEpisode(ep: 2, vid: "9999999999999999999", duration: 90, title: "第2集"),
+        ]
+        XCTAssertNil(progress.resumeIndex(in: numericMismatch))
+
+        let webEpisodes = [
+            HGEpisode(ep: 1, vid: "v1_Bwm-LAyZnV1YbDhHhYNnjQDek60", duration: 0, title: "第1集"),
+            HGEpisode(ep: 2, vid: "v1_l3kIVEguT_Nm9-9e8TL87YcTz8M", duration: 0, title: "第2集"),
+        ]
+        XCTAssertEqual(progress.resumeIndex(in: webEpisodes), 1)
+
+        let legacySource = try XCTUnwrap(DramaSource(rawValue: "p.com.iduanju.hongguo"))
+        let legacySeries = HGSeries(source: legacySource, seriesId: "7709153171259542553", title: "测试", cover: "")
+        let resolvedSource = MainActor.assumeIsolated { PlaybackCoordinator(series: legacySeries).series.source }
+        XCTAssertEqual(resolvedSource, .hongguo)
+    }
+
+    func testLiveChongShengGaoSanDetailAndResolve() async throws {
+        let legacySource = try XCTUnwrap(DramaSource(rawValue: "p.com.iduanju.hongguo"))
+        let series = HGSeries(source: legacySource, seriesId: "7709153171259542553", title: "重生高三，请停止你的魅力输出", cover: "")
+        let detail = try await Catalog.detail(series)
+        XCTAssertEqual(detail.source, .hongguo)
+        XCTAssertGreaterThanOrEqual(detail.episodes.count, 100)
+
+        let resolved = try await Catalog.resolve(series, detail.episodes[0])
+        XCTAssertFalse(resolved.streams.isEmpty)
+        let firstURL = try XCTUnwrap(URL(string: resolved.streams[0].url))
+        XCTAssertEqual(firstURL.scheme, "https")
+
+        let web = try await HongguoClient.shared.webDetail(seriesId: "7709153171259542553")
+        XCTAssertFalse(web.episodes.isEmpty)
+        let webResolved = try await HongguoClient.shared.resolve(seriesId: "7709153171259542553", vid: web.episodes[0].vid, ep: 1)
+        XCTAssertFalse(webResolved.streams.isEmpty)
+        let webURL = try XCTUnwrap(URL(string: webResolved.streams[0].url))
+        XCTAssertEqual(webURL.scheme, "https")
+    }
 }
