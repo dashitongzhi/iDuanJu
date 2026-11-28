@@ -248,6 +248,11 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 return est
             }
         }
+        if engine.kind == .avplayer {
+            let clamped = max(0, raw)
+            clockAnchor = (clamped, now, clamped)
+            return clamped
+        }
         guard let a = clockAnchor else { clockAnchor = (raw, now, raw); return raw }
         var est = a.time + (now - a.at) * rate
         if raw != a.raw {

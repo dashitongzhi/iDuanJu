@@ -266,6 +266,24 @@ import AVKit
         XCTAssertNil(co.clock.scrubPreview)
         XCTAssertEqual(co.playhead, 30.0, accuracy: 0.1)
     }
+
+    func testProMotionFineScrubbingAndDirectAVPlayhead() async throws {
+        XCTAssertEqual(ScrubPrecision.multiplier(verticalDistance: 0), 1.0)
+        XCTAssertEqual(ScrubPrecision.multiplier(verticalDistance: 44), 1.0)
+        XCTAssertEqual(ScrubPrecision.multiplier(verticalDistance: 60), 0.5)
+        XCTAssertEqual(ScrubPrecision.multiplier(verticalDistance: 120), 0.25)
+        XCTAssertEqual(ScrubPrecision.multiplier(verticalDistance: 200), 0.1)
+        XCTAssertNil(ScrubPrecision.label(for: 1.0))
+        XCTAssertEqual(ScrubPrecision.label(for: 0.5), "半速精细调节 0.5×")
+        XCTAssertEqual(ScrubPrecision.label(for: 0.25), "四分之一速调节 0.25×")
+        XCTAssertEqual(ScrubPrecision.label(for: 0.1), "极精细调节 0.1×")
+
+        let e = TestPlayerEngine(); e.duration = 60
+        let co = coordinator(e); defer { co.teardown() }
+        co.select(0); try await ready(co, 0)
+        e.currentTime = 12.345
+        XCTAssertEqual(co.playhead, 12.345, accuracy: 0.001)
+    }
 }
 
 @MainActor private final class TestPlayerEngine: PlayerEngine {
