@@ -9,13 +9,14 @@ final class SystemTabBarUITests: XCTestCase {
     func testSystemTabsHideOnPushAndRestoreOnReturn() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchEnvironment["STV_TAB"] = "4"   // 我的 (root tabs: 首页 / TVBox / 找剧 / 搜索 / 我的)
+        app.launchEnvironment["STV_TAB"] = "3"   // 我的 (root tabs: 首页 / TVBox / 找剧 / 我的)
         app.launch()
         let tabs = app.tabBars.firstMatch
         XCTAssertTrue(tabs.waitForExistence(timeout: 10))
-        for title in ["首页", "TVBox", "找剧", "搜索", "我的"] {
+        for title in ["首页", "TVBox", "找剧", "我的"] {
             XCTAssertTrue(tabs.buttons[title].exists, "missing native tab \(title)")
         }
+        XCTAssertFalse(tabs.buttons["搜索"].exists)
         XCTAssertTrue(tabs.buttons["我的"].isSelected)
 
         let sources = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "片源管理")).firstMatch
@@ -32,9 +33,9 @@ final class SystemTabBarUITests: XCTestCase {
         XCTAssertTrue(tabs.waitForExistence(timeout: 5))
         XCTAssertTrue(tabs.buttons["我的"].isSelected)
 
-        // The bar is live again: 搜索 opens its field, 我的 goes back to the profile.
-        tabs.buttons["搜索"].tap()
-        XCTAssertTrue(app.textFields.firstMatch.waitForExistence(timeout: 5))
+        // The bar is live again: 找剧 switches tabs cleanly, 我的 goes back to the profile.
+        tabs.buttons["找剧"].tap()
+        XCTAssertTrue(tabs.buttons["找剧"].isSelected)
         tabs.buttons["我的"].tap()
         XCTAssertTrue(sources.waitForExistence(timeout: 5))
     }

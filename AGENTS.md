@@ -19,7 +19,7 @@
 每次合并 `upstream/main` 时，必须逐项检查并完整保留以下定制：
 
 1. **系统原生 Tab 栏（`STV/Views/RootTabView.swift`）**
-   - 保留系统原生 `TabView`（5 个 Tab：`首页` / `TVBox` / `找剧` / `搜索` / `我的`），不引入上游的悬浮 `GlassTabBar` 与 `GlassNavigationRail`。
+   - 保留系统原生 `TabView`（4 个 Tab：`首页` / `TVBox` / `找剧` / `我的`，搜索从「首页 / 找剧」右上角放大镜按钮进入），不引入上游的悬浮 `GlassTabBar` 与 `GlassNavigationRail`。
    - 推送进入详情或播放器时隐藏 TabBar，返回根页面恢复（`.toolbar(path.isEmpty ? .visible : .hidden, for: .tabBar)`）。
    - 外层保留 `GeometryReader` 注入 `.environment(\.layoutMetrics, ...)`（供上游详情/列表响应式布局读取），并保留冷启动与切前台时触发 `HGAccountSync.shared.refreshIfDue()`。
 2. **红果账号同步与按分集 ID 续播**

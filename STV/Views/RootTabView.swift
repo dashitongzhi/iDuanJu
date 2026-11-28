@@ -1,14 +1,14 @@
 import SwiftUI
 
-/// Five independent navigation stacks hosted by the system tab bar.
+/// Four independent navigation stacks hosted by the system tab bar.
 /// Pushed pages hide the tab bar; returning to a root restores it.
 ///
 /// The system tab bar is deliberate: it carries the platform's own tab semantics (iPad sidebar,
 /// keyboard shortcuts, accessibility roles) and costs no custom overlay to keep in sync.
 struct RootTabView: View {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var tab = Int(ProcessInfo.processInfo.environment["STV_TAB"] ?? "") ?? 0
-    @State private var paths = [NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath()]
+    @State private var tab = min(max(Int(ProcessInfo.processInfo.environment["STV_TAB"] ?? "") ?? 0, 0), 3)
+    @State private var paths = [NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath()]
 
     var body: some View {
         GeometryReader { geo in
@@ -29,14 +29,9 @@ struct RootTabView: View {
                     Label("找剧", systemImage: "square.grid.2x2.fill").accessibilityIdentifier("tab.2")
                 }
                 Tab(value: 3) {
-                    Stack(path: $paths[3]) { SearchView() }
+                    Stack(path: $paths[3]) { ProfileView() }
                 } label: {
-                    Label("搜索", systemImage: "magnifyingglass").accessibilityIdentifier("tab.3")
-                }
-                Tab(value: 4) {
-                    Stack(path: $paths[4]) { ProfileView() }
-                } label: {
-                    Label("我的", systemImage: "person.crop.circle.fill").accessibilityIdentifier("tab.4")
+                    Label("我的", systemImage: "person.crop.circle.fill").accessibilityIdentifier("tab.3")
                 }
             }
             .tint(STVTheme.accent)
