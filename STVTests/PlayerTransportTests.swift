@@ -284,6 +284,14 @@ import AVKit
         e.currentTime = 12.345
         XCTAssertEqual(co.playhead, 12.345, accuracy: 0.001)
     }
+
+    func testEpisodeGridMinimumCellWidthForMultiDigitNumbers() {
+        XCTAssertEqual(LayoutMetrics.episodeMinCellWidth(for: 1), 48)
+        XCTAssertEqual(LayoutMetrics.episodeMinCellWidth(for: 99), 48)
+        XCTAssertEqual(LayoutMetrics.episodeMinCellWidth(for: 100), 58)
+        XCTAssertEqual(LayoutMetrics.episodeMinCellWidth(for: 999), 58)
+        XCTAssertEqual(LayoutMetrics.episodeMinCellWidth(for: 1000), 68)
+    }
 }
 
 @MainActor private final class TestPlayerEngine: PlayerEngine {

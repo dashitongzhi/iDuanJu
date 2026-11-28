@@ -806,7 +806,11 @@ private struct DetailEpisodeGrid: View {
         let resume: Int?
         var body: some View {
             let order = ascending ? Array(range.start...range.end) : Array((range.start...range.end).reversed())
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: columns), spacing: 8) {
+            let maxEp = episodes.map(\.ep).max() ?? episodes.count
+            let gridCols: [GridItem] = named
+                ? Array(repeating: GridItem(.flexible(), spacing: 8), count: columns)
+                : LayoutMetrics.episodeGridItems(maxEpisodeNumber: maxEp, spacing: 8)
+            LazyVGrid(columns: gridCols, spacing: 8) {
                 ForEach(order, id: \.self) { i in
                     if episodes.indices.contains(i) { cell(i, episodes[i]) }
                 }
@@ -818,9 +822,10 @@ private struct DetailEpisodeGrid: View {
             return NavigationLink(value: Route.play(series, i)) {
                 Text(named && !e.title.isEmpty ? e.title : "\(e.ep)")
                     .dsFont(named ? 13 : 15, .semibold, relativeTo: .subheadline)
-                    .lineLimit(named ? 2 : 1).minimumScaleFactor(0.8).multilineTextAlignment(.center)
+                    .monospacedDigit()
+                    .lineLimit(named ? 2 : 1).minimumScaleFactor(0.7).allowsTightening(true).multilineTextAlignment(.center)
                     .foregroundStyle(on ? STVTheme.accent : STVTheme.text)
-                    .padding(.horizontal, named ? 8 : 2)
+                    .padding(.horizontal, named ? 8 : 4)
                     .frame(maxWidth: .infinity, minHeight: 46)
                     .background(on ? STVTheme.accentSoft : STVTheme.glass, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay { if on { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(STVTheme.accentLine, lineWidth: 1) } }

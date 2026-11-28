@@ -524,8 +524,9 @@ struct EpisodesPopover: View {
                         withAnimation(.compatSnappy) { group = i }
                     }
                 }
+                let maxEp = episodes.map(\.ep).max() ?? episodes.count
                 switch style {
-                case .numbers: grid(ranges, columns: layout.episodeGridItems(spacing: 8)) { "\(episodes[$0].ep)" }
+                case .numbers: grid(ranges, columns: LayoutMetrics.episodeGridItems(maxEpisodeNumber: maxEp, spacing: 8)) { "\(episodes[$0].ep)" }
                 case .titles: grid(ranges, columns: [GridItem(.adaptive(minimum: 92), spacing: 8)]) { episodes[$0].title.isEmpty ? "第\(episodes[$0].ep)集" : episodes[$0].title }
                 case .rows: rows
                 }
@@ -558,7 +559,8 @@ struct EpisodesPopover: View {
                     let on = i == current
                     Button { onPick(i) } label: {
                         Text(label(i)).font(.system(size: style == .numbers ? 15 : 13, weight: .semibold).monospacedDigit())
-                            .lineLimit(style == .numbers ? 1 : 2).multilineTextAlignment(.center).padding(.horizontal, 4)
+                            .lineLimit(style == .numbers ? 1 : 2).minimumScaleFactor(0.7).allowsTightening(true)
+                            .multilineTextAlignment(.center).padding(.horizontal, 4)
                             .frame(maxWidth: .infinity, minHeight: 44)
                             .background(Color.white.opacity(on ? 0.20 : 0.08), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                             .overlay(alignment: .topTrailing) { if on { Circle().fill(STVTheme.accent).frame(width: 5, height: 5).padding(6) } }

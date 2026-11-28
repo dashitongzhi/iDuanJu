@@ -1364,11 +1364,13 @@ struct EpisodePickerSheet: View {
                 }
             }
             let r = ranges.indices.contains(group) ? ranges[group] : EpisodeRange(0, max(0, episodes.count - 1))
+            let maxEp = episodes.map(\.ep).max() ?? episodes.count
             ScrollView {
-                LazyVGrid(columns: layout.episodeGridItems(spacing: 8), spacing: 8) {
+                LazyVGrid(columns: LayoutMetrics.episodeGridItems(maxEpisodeNumber: maxEp, spacing: 8), spacing: 8) {
                     ForEach(r.start...r.end, id: \.self) { i in
                         Button { onPick(i) } label: {
-                            Text("\(episodes[i].ep)").font(.subheadline.weight(.semibold))
+                            Text("\(episodes[i].ep)").font(.subheadline.weight(.semibold).monospacedDigit())
+                                .lineLimit(1).minimumScaleFactor(0.7).allowsTightening(true).padding(.horizontal, 4)
                                 .frame(maxWidth: .infinity, minHeight: 42)
                                 .background(current == i ? STVTheme.accent.opacity(0.17) : STVTheme.glass, in: RoundedRectangle(cornerRadius: 10))
                                 .foregroundStyle(current == i ? STVTheme.accent : STVTheme.text)
