@@ -21,6 +21,15 @@ struct LayoutMetrics: Equatable {
     var isLandscape: Bool { width > height }
     var useRail: Bool { width >= 840 }
 
+    /// Horizontal page gutter: 16 phone, 24 tablet portrait/split, 28 tablet landscape.
+    var pagePadding: CGFloat {
+        switch tier {
+        case .expanded: return 28
+        case .medium: return 24
+        case .compact: return 16
+        }
+    }
+
     /// Portrait poster grid columns (home, category, manga, TVBox, library, novel, search).
     var posterCols: Int {
         if width >= 1100 { return 6 }
@@ -75,9 +84,17 @@ private struct LayoutMetricsKey: EnvironmentKey {
     static let defaultValue = LayoutMetrics()
 }
 
+private struct RailLeadingInsetKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
 extension EnvironmentValues {
     var layoutMetrics: LayoutMetrics {
         get { self[LayoutMetricsKey.self] }
         set { self[LayoutMetricsKey.self] = newValue }
+    }
+    var railLeadingInset: CGFloat {
+        get { self[RailLeadingInsetKey.self] }
+        set { self[RailLeadingInsetKey.self] = newValue }
     }
 }

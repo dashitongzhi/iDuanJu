@@ -7,11 +7,22 @@ import SwiftUI
 /// keyboard shortcuts, accessibility roles) and costs no custom overlay to keep in sync.
 struct RootTabView: View {
     @Environment(\.scenePhase) private var scenePhase
-    @State private var tab = min(max(Int(ProcessInfo.processInfo.environment["STV_TAB"] ?? "") ?? 0, 0), 3)
-    @State private var paths = [NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath()]
+    @ObservedObject private var musicPlayer = MusicPlayerEngine.shared
+    @ObservedObject private var gate = SourceGate.shared
+    @State private var tab: Int = {
+        let env = ProcessInfo.processInfo.environment
+        if env["STV_HOME_TAB"] == "music" || env["STV_HOME_SRC"] == "music" { return 4 }
+        return min(max(Int(env["STV_TAB"] ?? "") ?? 0, 0), 4)
+    }()
+    @State private var paths = [NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath()]
+
+    private var tabBarVisible: Bool {
+        paths.indices.contains(tab) ? paths[tab].isEmpty : true
+    }
 
     var body: some View {
         GeometryReader { geo in
+            let metrics = LayoutMetrics(width: geo.size.width, height: geo.size.height)
             TabView(selection: $tab) {
                 Tab(value: 0) {
                     Stack(path: $paths[0]) { HomeView() }
@@ -28,6 +39,13 @@ struct RootTabView: View {
                 } label: {
                     Label("找剧", systemImage: "square.grid.2x2.fill").accessibilityIdentifier("tab.2")
                 }
+                if gate.showMusicTab {
+                    Tab(value: 4) {
+                        Stack(path: $paths[4]) { MusicHomeView(isRootTab: true) }
+                    } label: {
+                        Label("音乐", systemImage: "music.note").accessibilityIdentifier("tab.4")
+                    }
+                }
                 Tab(value: 3) {
                     Stack(path: $paths[3]) { ProfileView() }
                 } label: {
@@ -35,13 +53,29 @@ struct RootTabView: View {
                 }
             }
             .tint(STVTheme.accent)
-            .environment(\.layoutMetrics, LayoutMetrics(width: geo.size.width, height: geo.size.height))
+            .environment(\.layoutMetrics, metrics)
+            .overlay(alignment: .bottom) {
+                if musicPlayer.shouldShowGlobalMiniBar {
+                    MusicMiniPlayerBar()
+                        .padding(.horizontal, 16)
+                        .frame(maxWidth: metrics.useRail ? 440 : 520)
+                        .padding(.bottom, tabBarVisible ? (metrics.useRail ? 18 : 62) : 10)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(DS.select, value: musicPlayer.shouldShowGlobalMiniBar)
         }
         .onAppear {
             Router.handler = { r in paths[tab].append(r) }
             #if DEBUG
             if ProcessInfo.processInfo.environment["STV_TD_OPEN"] == "1" { Router.push(.tdlib) }
             #endif
+        }
+        .onChange(of: gate.showMusicTab) { _, on in
+            if !on && tab == 4 { tab = 0 }
+        }
+        .fullScreenCover(isPresented: $musicPlayer.showFullPlayer) {
+            MusicNowPlayingView()
         }
         // Cold start: restore a saved TDLib login (no network login, nothing is sent).
         .task { await TDLibService.shared.bootstrap() }

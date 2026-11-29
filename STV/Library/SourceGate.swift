@@ -18,7 +18,10 @@ final class SourceGate: ObservableObject {
     @Published private(set) var adultManga: Bool
     /// 黄果 (视频站 / App 源 / AI 站) is 18+: hidden until switched on here, like the long-video sites.
     @Published private(set) var huangguo: Bool
+    /// User-configurable visibility for the bottom Music tab (default ON).
+    @Published private(set) var showMusicTab: Bool
     private let d = UserDefaults.standard
+    private static let showMusicKey = "stv.home.showMusic"
 
     private init() {
         let raw = d.stringArray(forKey: "stv.sources.enabled") ?? []
@@ -33,6 +36,7 @@ final class SourceGate: ObservableObject {
             d.set(true, forKey: "stv.sources.huangguo")
         }
         huangguo = initialHuangguo
+        showMusicTab = (d.object(forKey: Self.showMusicKey) as? Bool) ?? true
         let builtinSet = Set(Sites.builtinSites)
         let mapped = raw.compactMap(DramaSource.init(rawValue:)).map(\.canonical)
         var initialEnabled = Set(mapped.filter { builtinSet.contains($0) })
@@ -117,6 +121,7 @@ final class SourceGate: ObservableObject {
     func setHuangguo(_ on: Bool) { huangguo = on; d.set(on, forKey: "stv.sources.huangguo") }
     func setAdultChannels(_ on: Bool) { adultChannels = on; d.set(on, forKey: "stv.sources.adultChannels") }
     func setAdultManga(_ on: Bool) { adultManga = on; d.set(on, forKey: "stv.sources.adultManga") }
+    func setShowMusicTab(_ on: Bool) { showMusicTab = on; d.set(on, forKey: Self.showMusicKey) }
 
     func reloadFromDefaults() {
         let raw = d.stringArray(forKey: "stv.sources.enabled") ?? []
@@ -127,6 +132,7 @@ final class SourceGate: ObservableObject {
         adultChannels = d.bool(forKey: "stv.sources.adultChannels")
         adultManga = d.bool(forKey: "stv.sources.adultManga")
         huangguo = d.bool(forKey: "stv.sources.huangguo")
+        showMusicTab = (d.object(forKey: Self.showMusicKey) as? Bool) ?? true
     }
 
     func set(_ s: DramaSource, on: Bool) {

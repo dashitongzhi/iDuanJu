@@ -378,6 +378,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     private func activateAudioSession() {
         Self.activeAudioOwners.insert(ObjectIdentifier(self))
+        AppAudioArbiter.shared.videoHooks = AppAudioArbiter.VideoHooks(pauseForMusicTakeover: { [weak self] in
+            self?.setPaused(true)
+        })
+        AppAudioArbiter.shared.claim(.video)
         guard !audioSessionActive else { return }
         do {
             let session = AVAudioSession.sharedInstance()
@@ -427,7 +431,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             let c = MPRemoteCommandCenter.shared()
             [c.playCommand, c.pauseCommand, c.togglePlayPauseCommand].forEach { $0.removeTarget(self) }
             sharedCommandsRegistered = false
-            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            if AppAudioArbiter.shared.canClearNowPlaying(for: .video) {
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            }
         }
         nowPlaying = nil
         if pip?.isPictureInPictureActive == true {
@@ -661,7 +667,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         LibraryStore.shared.flush()
         if !pipActive && !continuePiP && pip?.isPictureInPictureActive != true && !paused {
             pausedByBackground = true
-            setPaused(true)
+            setPaused(true, fromBackground: true)
         } else {
             pausedByBackground = false
         }
@@ -669,7 +675,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     /// Fires before the foreground frame is composited so the inline player never flashes the PiP placeholder pill.
     func willEnterForeground() {
-        pausedByBackground = false
         if pip?.isPictureInPictureActive == true || pipActive {
             continuePiP = false
             restoringPiP = true
@@ -679,6 +684,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     func didBecomeActive() {
         clockAnchor = nil
+        let resumeFromBackground = pausedByBackground
         pausedByBackground = false
         guard backgrounded else { return }
         backgrounded = false
@@ -689,7 +695,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             restoringPiP = true
             pip?.stopPictureInPicture()
         }
-        resumeIfRequested()
+        if resumeFromBackground && !interrupted { setPaused(false) } else { resumeIfRequested() }
         // Engine foreground restoration may itself be asynchronous. Reconcile once afterwards,
         // re-reading intent so a pause pressed in the meantime always wins.
         let token = activation
@@ -1449,7 +1455,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         setPaused(failed || interrupted || (readyIndex != nil && engine.isPaused && !engine.isWaiting) ? false : wantsPlayback)
     }
 
-    private func setPaused(_ value: Bool) {
+    private func setPaused(_ value: Bool, fromBackground: Bool = false) {
+        if !fromBackground { pausedByBackground = false }
         let wasInterrupted = interrupted
         if !value {
             interrupted = false

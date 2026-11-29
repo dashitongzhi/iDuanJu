@@ -78,6 +78,64 @@ struct GlassBackground: ViewModifier {
 
 extension View {
     func stvGlass(_ radius: CGFloat = 20) -> some View { modifier(GlassBackground(radius: radius)) }
+
+    /// Scopes `scheme` strictly to this screen's SwiftUI subtree and its own leaf `UIViewController` (never
+    /// `UINavigationController`, `UITabBarController`, or `UIWindow`), preventing pushed dark pages from turning
+    /// underlying light-mode pages black during back-swipe / pop transitions.
+    func stvLocalColorScheme(_ scheme: ColorScheme) -> some View {
+        self.environment(\.colorScheme, scheme)
+            .background(LocalInterfaceStyleHost(style: scheme == .dark ? .dark : .light))
+    }
+}
+
+private struct LocalInterfaceStyleHost: UIViewRepresentable {
+    let style: UIUserInterfaceStyle
+    func makeUIView(context: Context) -> ProbeView {
+        let v = ProbeView()
+        v.targetStyle = style
+        v.isUserInteractionEnabled = false
+        v.isHidden = true
+        return v
+    }
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        if uiView.targetStyle != style {
+            uiView.targetStyle = style
+            uiView.applyStyle()
+        }
+    }
+
+    final class ProbeView: UIView {
+        var targetStyle: UIUserInterfaceStyle = .dark
+        private weak var appliedVC: UIViewController?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            applyStyle()
+        }
+
+        func applyStyle() {
+            guard let window else { return }
+            let root = window.rootViewController
+            var responder: UIResponder? = self
+            var leafVC: UIViewController?
+            while let cur = responder {
+                if let vc = cur as? UIViewController {
+                    if vc is UINavigationController || vc is UITabBarController || vc is UISplitViewController || vc === root {
+                        break
+                    }
+                    leafVC = vc
+                }
+                responder = cur.next
+            }
+            guard let vc = leafVC else { return }
+            appliedVC = vc
+            if vc.overrideUserInterfaceStyle != targetStyle {
+                vc.overrideUserInterfaceStyle = targetStyle
+                vc.setNeedsStatusBarAppearanceUpdate()
+                vc.navigationController?.setNeedsStatusBarAppearanceUpdate()
+            }
+        }
+    }
 }
 
 struct GlassChip: View {

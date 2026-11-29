@@ -26,6 +26,7 @@ struct SourcesView: View {
                     DSSection("内置常规片源", separatorInset: 58) {
                         DSRow(title: DramaSource.hongguo.label, icon: "play.rectangle.on.rectangle") { DSStatus(text: "内置", tone: .muted) }
                         DSRow(title: "包子漫画 · MangaDex", icon: "book.closed") { DSStatus(text: "内置", tone: .muted) }
+                        DSToggleRow("底部导航显示「音乐」", isOn: Binding(get: { gate.showMusicTab }, set: { gate.setShowMusicTab($0) }), icon: "music.note", subtitle: "在底部导航栏显示独立音乐入口")
                     }
                     DSSection("内置 18+ 片源", separatorInset: 58) {
                         DSToggleRow(DramaSource.huangguo.label, isOn: Binding(get: { gate.huangguo }, set: { gate.setHuangguo($0) }), icon: "film.stack",

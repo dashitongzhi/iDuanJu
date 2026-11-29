@@ -307,6 +307,7 @@ enum AppBackup {
             NovelStore.shared.reloadFromDefaults()
             NovelPrefs.shared.reloadFromDefaults()
             TGStore.shared.reloadFromDefaults()
+            MusicStore.shared.reloadFromDefaults()
             if !decoded.legadoSources.isEmpty {
                 _ = LegadoSourceStore.shared.add(decoded.legadoSources)
             } else {

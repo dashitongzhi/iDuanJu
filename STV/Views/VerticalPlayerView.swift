@@ -287,12 +287,14 @@ struct PlayerScreen: View {
             [.primary("好") { co.pipError = nil }]
         }
         .onAppear {
+            MusicPlayerEngine.shared.enterImmersive("video")
             StatusBarGate.shared.setHidden(landscape || !controlsVisible || panel == .danmaku, animated: false)
         }
         .compatOnChange(of: landscape || !controlsVisible || panel == .danmaku) { hideBar in
             StatusBarGate.shared.setHidden(hideBar)
         }
         .onDisappear {
+            MusicPlayerEngine.shared.leaveImmersive("video")
             StatusBarGate.shared.setHidden(false)
             co.teardown()
             adjuster.restoreBrightness()
