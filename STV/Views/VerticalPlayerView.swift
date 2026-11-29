@@ -107,6 +107,21 @@ struct PlayerScreen: View {
                 let rect = videoRect(area)
                 ZStack(alignment: .topLeading) {
                     Color.black
+                    // Ambient Glass Stage: soft dimmed poster halo behind 9:16 portrait dramas on landscape iPad.
+                    if canShowPadSplit, !series.cover.isEmpty {
+                        CoverBackdrop(url: series.cover)
+                            .opacity(0.24)
+                            .overlay(
+                                RadialGradient(
+                                    colors: [Color.black.opacity(0.18), Color.black.opacity(0.84)],
+                                    center: .center,
+                                    startRadius: 80,
+                                    endRadius: max(full.width, full.height) * 0.65
+                                )
+                            )
+                            .frame(width: full.width, height: full.height)
+                            .allowsHitTesting(false)
+                    }
                     // A single in-window layer remains the PiP source across paging, rotation and buffering.
                     FeedDrift(feed: feed, index: co.current ?? 0, page: full.height, active: !feedSettled) {
                         videoLayer.frame(width: area.width, height: area.height)
@@ -132,17 +147,18 @@ struct PlayerScreen: View {
                         }
                     }
                     .frame(width: full.width, height: full.height)
-                    if !co.pipActive {
+                    let inPiP = co.pipActive && !co.restoringPiP
+                    if !inPiP {
                         PlayerSubtitleOverlay(telemetry: co.telemetry, landscape: landscape, bottom: (landscape ? 70 : 200) + ins.bottom)
                             .frame(width: full.width, height: full.height)
                     }
                     let previewDanmaku = panel == .danmaku
-                    if danmakuAvailable, !co.pipActive, !speedMode,
+                    if danmakuAvailable, !inPiP, !speedMode,
                        (previewDanmaku || (danmaku.enabled && co.current != nil && co.readyIndex == co.current)) {
                         danmakuLayer(co.current ?? 0, full: full, ins: ins, previewActive: previewDanmaku)
                     }
                     // Expanded controls alone need contrast scrims. Compact always-on chrome is transparent.
-                    if !co.pipActive, controlsVisible && !locked && !previewDanmaku {
+                    if !inPiP, controlsVisible && !locked && !previewDanmaku {
                         gradients(full)
                     }
                     if panel != nil {
@@ -150,7 +166,7 @@ struct PlayerScreen: View {
                             .contentShape(Rectangle()).onTapGesture { closePanel() }
                             .accessibilityIdentifier("player.scrim")
                     }
-                    if co.finaleEnded, let pick = nextDramaPick, !co.pipActive {
+                    if co.finaleEnded, let pick = nextDramaPick, !inPiP {
                         NextDramaOverlayCard(
                             pick: pick,
                             paused: panel != nil,
@@ -173,7 +189,7 @@ struct PlayerScreen: View {
                         .position(x: full.width / 2, y: full.height / 2)
                         .transition(.opacity.combined(with: .scale(scale: 0.96)))
                     }
-                    if co.pipActive {
+                    if inPiP {
                         Button { co.togglePiP() } label: { PlayerGlassPill(title: "返回播放器", symbol: "pip.exit", height: 46) }
                         .buttonStyle(PressScale())
                         .position(x: full.width / 2, y: full.height / 2)
@@ -185,7 +201,7 @@ struct PlayerScreen: View {
                                 .position(x: landscape ? full.width / 2 : rect.midX, y: landscape ? full.height / 2 : rect.midY)
                                 .transition(.opacity)
                         }
-                        // Minimal 2 pt bottom progress bar when hidden; top area stays clean over portrait dramas.
+                        // Full controls appear only when HUD chrome is shown; immersive playback stays clean.
                         if !previewDanmaku {
                             controls(full, ins: ins, chrome: controlsVisible && !locked, interactive: !locked && !speedMode)
                         }
@@ -212,14 +228,19 @@ struct PlayerScreen: View {
                     }
                     if let h = adjuster.hud, !speedMode {
                         PlayerAdjustHUD(side: h.side, value: h.value)
-                            .position(x: full.width / 2, y: (landscape ? 24 : ins.top + 64) + 30)
+                            .position(x: full.width / 2, y: (landscape ? 24 : ins.top + 10) + 18)
                             .transition(.opacity).allowsHitTesting(false)
                     }
-                    HiddenVolumeView(adjuster: adjuster).frame(width: 1, height: 1).allowsHitTesting(false)
+                    HiddenVolumeView(adjuster: adjuster)
+                        .frame(width: 160, height: 36)
+                        .offset(x: -3000, y: -3000)
+                        .allowsHitTesting(false)
                     if speedMode {
                         PlayerSpeedHUD(rate: previewRate, pendingLock: pendingLock, pendingCancel: pendingCancel,
                                        hasLockedRate: co.lockedRate != nil)
-                            .position(x: full.width / 2, y: full.height / 2).allowsHitTesting(false)
+                            .position(x: full.width / 2, y: (landscape ? 20 : ins.top + 10) + 18)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                            .allowsHitTesting(false)
                     }
                     if canShowPadSplit && !padDrawerOpen && controlsVisible {
                         Button { withAnimation(.compatSnappy) { padDrawerOpen = true } } label: {
@@ -247,7 +268,6 @@ struct PlayerScreen: View {
         .toolbar(.hidden, for: .navigationBar)
         .toolbar(.hidden, for: .tabBar)
         .statusBarHidden(landscape || !controlsVisible || panel == .danmaku)
-        .preferredColorScheme(.dark)
         .persistentSystemOverlays(.hidden)
         .task(id: co.current) {
             guard !series.source.isLongVideo, suppliedDetail == nil, co.autoNextDrama,
@@ -351,6 +371,7 @@ struct PlayerScreen: View {
         
         .compatOnChange(of: landscape) { l in if !l { locked = false }; panel = nil }
         .sheet(item: $verifyTarget) { t in SiteVerifySheet(target: t) { if let c = co.current { co.activate(c) } } }
+        .stvLocalColorScheme(.dark)
     }
 
     // MARK: Layers
@@ -372,13 +393,14 @@ struct PlayerScreen: View {
     /// top bar / cutout, `DanmakuRegion` decides how many fit above the bottom controls & subtitle guard.
     private func danmakuLayer(_ i: Int, full: CGSize, ins: EdgeInsets, previewActive: Bool = false) -> some View {
         let topSafe = max(stableSafeTop, ins.top)
+        let effectiveArea = canShowPadSplit ? min(danmaku.area.fraction, 0.22) : danmaku.area.fraction
         let r = DanmakuRegion.compute(
             screen: full,
             safeTop: topSafe,
             safeBottom: ins.bottom,
             landscape: landscape,
             showTech: showTech,
-            area: danmaku.area.fraction,
+            area: effectiveArea,
             laneHeight: DanmakuOverlay.laneHeight(danmaku),
             avoidSubtitle: danmaku.avoidSubtitle
         )
@@ -433,7 +455,9 @@ struct PlayerScreen: View {
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 24)
                         .onChanged { val in
-                            guard !isScrollDisabled, abs(val.translation.height) > abs(val.translation.width) else { return }
+                            guard !isScrollDisabled,
+                                  PlayerAdjuster.zone(x: val.startLocation.x, width: geo.size.width, landscape: landscape, edge: edgeBackWidth) == nil,
+                                  abs(val.translation.height) > abs(val.translation.width) else { return }
                             feedSettled = false
                             feed.y = CGFloat(co.current ?? 0) * pageH - val.translation.height
                         }
@@ -455,6 +479,12 @@ struct PlayerScreen: View {
                             releaseHeldIfSettled()
                         }
                 )
+                .onAppear {
+                    if let cur = co.current { feed.y = CGFloat(cur) * pageH }
+                }
+                .compatOnChange(of: pageH) { h in
+                    if let cur = co.current, feedSettled { feed.y = CGFloat(cur) * h }
+                }
                 .compatOnChange(of: co.current) { new in
                     if let new {
                         feed.y = CGFloat(new) * pageH
@@ -468,37 +498,54 @@ struct PlayerScreen: View {
         }
     }
 
-    /// Right-hand persistent drawer for 9:16 short dramas on landscape iPad (Design 03).
+    /// Right-hand frameless smoked-glass drawer for 9:16 short dramas on landscape iPad (Ambient Glass Stage).
     private var padSplitDrawer: some View {
         let ranges = EpisodeGroups.ranges(total: co.episodes.count)
         let curIdx = co.current ?? 0
         return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(co.detail?.title ?? series.title)
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Spacer()
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(co.detail?.title ?? series.title)
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if co.episodes.count > 1 {
+                        Text("第 \(curIdx + 1) / \(co.episodes.count) 集")
+                            .font(.system(size: 12, weight: .medium).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.56))
+                    }
+                }
+                Spacer(minLength: 4)
                 Button { withAnimation(.compatSnappy) { padDrawerOpen = false } } label: {
-                    Text("收起")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(STVTheme.accent)
-                        .padding(.horizontal, 12).frame(height: 30)
-                        .background(STVTheme.accentSoft, in: Capsule())
-                        .contentShape(Capsule())
+                    Image(systemName: "sidebar.trailing")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.86))
+                        .frame(width: 34, height: 34)
+                        .liquidGlass(Circle(), tone: .clear, interactive: true, onMedia: true)
                 }
                 .buttonStyle(PressScale())
+                .accessibilityLabel("收起侧栏")
             }
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
             EpisodePickerSheet(episodes: co.episodes, ranges: ranges, current: curIdx) { i in
                 co.select(i)
             }
             .frame(maxHeight: .infinity)
+            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
             PlayerDecodeSummary(telemetry: co.telemetry, engine: co.engineKind)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 18)
-        .background(Color(red: 0.082, green: 0.094, blue: 0.122).ignoresSafeArea())
-        .overlay(alignment: .leading) { Rectangle().fill(Color.white.opacity(0.08)).frame(width: 1) }
+        .background {
+            ZStack {
+                Color(red: 0.067, green: 0.075, blue: 0.090).opacity(0.92)
+                if !series.cover.isEmpty {
+                    CoverBackdrop(url: series.cover).opacity(0.14)
+                }
+            }
+            .ignoresSafeArea()
+        }
+        .overlay(alignment: .leading) { Rectangle().fill(Color.white.opacity(0.10)).frame(width: 1) }
     }
 
     /// Drop the previous episode's still once the new one has rendered frame 0 and the page has stopped moving.
@@ -593,24 +640,13 @@ struct PlayerScreen: View {
     /// Dim factor for everything but the progress bar while scrubbing (design: 28 %).
     private var dim: Double { scrubbing ? 0.28 : 1 }
 
-    /// `chrome`: auto-hiding controls (top bar, meta row, icon row) are shown.
-    /// `interactive`: the expanded scrubber accepts scrubbing; compact progress never intercepts gestures.
+    /// `chrome`: auto-hiding controls (top bar, meta row, timeline, icon row) are shown.
+    /// `interactive`: the expanded scrubber accepts scrubbing when chrome is visible and unlocked.
     @ViewBuilder private func controls(_ full: CGSize, ins: EdgeInsets, chrome: Bool, interactive: Bool) -> some View {
         ZStack(alignment: .topLeading) {
             if landscape { landscapeControls(full, ins: ins, chrome: chrome, interactive: interactive) }
             else { portraitControls(full, ins: ins, chrome: chrome, interactive: interactive) }
-            if !chrome { compactChrome(full, ins: ins) }
         }
-    }
-
-    /// Unobtrusive bottom-only 2 pt progress while controls are hidden (no top title over portrait dramas).
-    private func compactChrome(_ full: CGSize, ins: EdgeInsets) -> some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 0)
-            if !co.isLive { PlayerCompactProgress(clock: co.clock, co: co) }
-        }
-        .frame(width: full.width, height: full.height)
-        .allowsHitTesting(false)
     }
 
     private func exitPlayer() {
@@ -632,7 +668,7 @@ struct PlayerScreen: View {
                             .disabled(!co.pipPossible).opacity(co.pipPossible ? 1 : 0.5)
                             .accessibilityIdentifier("player.pip")
                         if suppliedDetail == nil { favoriteIcon }
-                        PlayerClusterIcon(symbol: "ellipsis", label: "更多", tint: panel == .more ? STVTheme.accent : .white) { toggle(.more) }
+                        PlayerClusterIcon(symbol: "ellipsis", label: "更多", tint: panel == .more ? PlayerPalette.signal : .white) { toggle(.more) }
                             .accessibilityIdentifier("player.more")
                     }
                 }
@@ -645,44 +681,100 @@ struct PlayerScreen: View {
             }
             Spacer(minLength: 0)
             if let i = co.current, co.episodes.indices.contains(i) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Group {
-                        meta(i, skip: true).padding(.bottom, 8).opacity(scrubbing ? 0 : 1).modifier(ChromeFade(on: chrome, keepAccessible: true))
-                        Text(mainTitle(i))
-                            .font(.system(size: 21, weight: .bold)).lineLimit(1)
-                            .shadow(color: .black.opacity(chrome ? 0 : 0.7), radius: 3)
-                            .accessibilityIdentifier("player.title")
-                            .accessibilityValue("第\(co.episodes[i].ep)集")
-                            .padding(.bottom, 10)
-                    }
-                    .opacity(panel != nil ? 0.35 : 1)
-                    if co.isLive {
-                        HStack(spacing: 10) {
-                            PlayerProgramLine(series: series, channel: co.episodes[i])
-                            Spacer(minLength: 8)
-                            PlayerFullscreenButton { OrientationGate.enterLandscape(); flashChrome() }
+                let e = co.episodes[i]
+                let epBadge = co.episodes.count > 1 ? "第 \(e.ep)/\(co.episodes.count) 集" : "选集"
+                VStack(alignment: .leading, spacing: 8) {
+                    // Single airy title + inline skip-intro row (no redundant stacked metadata bars crowding the bottom)
+                    HStack(alignment: .bottom, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(mainTitle(i))
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(PlayerPalette.ivory)
+                                .lineLimit(1)
+                                .shadow(color: .black.opacity(chrome ? 0.35 : 0.7), radius: 3)
+                                .accessibilityIdentifier("player.title")
+                                .accessibilityValue("第\(e.ep)集")
+                            Text(portraitSubline(i))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.66))
+                                .lineLimit(1)
+                                .accessibilityIdentifier("player.episodeInfo")
+                                .accessibilityValue("第\(e.ep)集")
                         }
-                        .frame(height: 30)
-                        .opacity(panel != nil ? 0.35 : 1)
-                        .allowsHitTesting(interactive)
+                        Spacer(minLength: 8)
+                        if co.channelList { PlayerLiveBadge(replay: co.replay != nil) }
+                        else { skipIntroButton }
+                    }
+                    .opacity(scrubbing ? 0 : (panel != nil ? 0.35 : 1))
+                    .modifier(ChromeFade(on: chrome, keepAccessible: true))
+
+                    if co.isLive {
+                        PlayerProgramLine(series: series, channel: e)
+                            .frame(height: 26)
+                            .opacity(panel != nil ? 0.35 : 1)
+                            .allowsHitTesting(interactive)
                     } else {
-                        PlayerTimelineV3(co: co, scrubbing: $scrubbing, onInteract: flashChrome,
-                                         onFullscreen: { OrientationGate.enterLandscape(); flashChrome() }).id(i)
+                        PlayerTimelineV3(co: co, scrubbing: $scrubbing, onInteract: flashChrome).id(i)
                             .opacity(panel != nil ? 0.35 : 1)
                             .shadow(color: .black.opacity(chrome ? 0 : 0.6), radius: 2)
                             .allowsHitTesting(interactive && co.readyIndex == i)
                     }
-                }
-                .padding(.horizontal, 20)
-                PlayerActionBar(actions: actions(i)).padding(.horizontal, 12).padding(.top, 12)
-                    .padding(.bottom, max(8, ins.bottom - 4))
+
+                    PlayerPortraitDock(
+                        paused: co.paused,
+                        episodeBadge: epBadge,
+                        episodesActive: panel == .episodes,
+                        rateLabel: SpeedPopover.shortLabel(co.playbackRate),
+                        rateAccented: abs(co.playbackRate - 1.0) >= 0.01,
+                        rateActive: panel == .rates,
+                        danmakuAvailable: danmakuAvailable,
+                        danmakuEnabled: danmaku.enabled,
+                        isLive: co.isLive,
+                        liveChannelsTitle: "频道",
+                        liveGuideActive: panel == .guide,
+                        onPlayPause: { co.togglePause(); flashChrome() },
+                        onEpisodes: { toggle(.episodes) },
+                        onRateOrGuide: {
+                            if co.isLive { toggle(.guide) }
+                            else { toggle(.rates) }
+                        },
+                        onDanmakuOrQuality: {
+                            if co.isLive { toggle(.quality) }
+                            else {
+                                guard danmakuAvailable else { showOSD("当前片源不支持弹幕"); return }
+                                danmaku.enabled.toggle(); flashChrome()
+                            }
+                        },
+                        onFullscreen: { OrientationGate.enterLandscape(); flashChrome() }
+                    )
                     .opacity(dim)
                     .modifier(ChromeFade(on: chrome))
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, max(10, ins.bottom))
             }
         }
         .foregroundStyle(.white)
         .frame(width: full.width, height: full.height)
         .modifier(ChromeFade(on: chrome))
+    }
+
+    private func portraitSubline(_ i: Int) -> String {
+        let e = co.episodes[i]
+        if co.channelList {
+            return [e.page ?? "", liveSourceLabel(i)].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+        if suppliedDetail != nil { return "第 \(e.ep) 章 · " + e.title }
+        var parts: [String] = []
+        if !shortFixture { parts.append(series.source.label) }
+        if !lineName.isEmpty { parts.append(lineName) }
+        if let tag = seasonTag { parts.append(tag) }
+        if co.episodes.count > 1 {
+            parts.append(e.title.isEmpty ? "第 \(e.ep) 集 / 共 \(co.episodes.count) 集" : e.title)
+        } else if let q = qualityTag {
+            parts.append(q)
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func mainTitle(_ i: Int) -> String {
@@ -703,14 +795,14 @@ struct PlayerScreen: View {
             }
         } else {
             let on = library.isFavorite(series)
-            PlayerClusterIcon(symbol: on ? "heart.fill" : "heart", label: on ? "取消收藏" : "收藏") {
+            PlayerClusterIcon(symbol: on ? "heart.fill" : "heart", label: on ? "取消收藏" : "收藏", tint: on ? Color(red: 1, green: 0.32, blue: 0.38) : .white) {
                 library.toggleFavorite(series); flashChrome()
             }
         }
     }
 
     /// Title + episode sit beside 返回; tech line, 连播 switch, lock and exit on the right; full-width progress row, then
-    /// 跳过片头 on the left and the labelled glass chips on the right. `compactChrome` is the always-on overlay.
+    /// 跳过片头 on the left and the labelled glass chips on the right. Hidden completely in immersive playback.
     private func landscapeControls(_ full: CGSize, ins: EdgeInsets, chrome: Bool, interactive: Bool) -> some View {
         let side = max(ins.leading, ins.trailing, 64) + 2
         return VStack(spacing: 0) {
@@ -769,7 +861,20 @@ struct PlayerScreen: View {
                             .shadow(color: .black.opacity(chrome ? 0 : 0.6), radius: 2)
                             .allowsHitTesting(interactive && co.readyIndex == i)
                     }
-                    HStack(spacing: 8) {
+                    HStack(spacing: 10) {
+                        Button { co.togglePause(); flashChrome() } label: {
+                            Image(systemName: co.paused ? "play.fill" : "pause.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .offset(x: co.paused ? 1 : 0)
+                                .foregroundStyle(PlayerPalette.ivory)
+                                .frame(width: 36, height: 36)
+                                .background(Color.white.opacity(0.12), in: Circle())
+                                .overlay(Circle().strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(PressScale())
+                        .accessibilityLabel(co.paused ? "播放" : "暂停")
+                        .accessibilityIdentifier("player.playPause")
                         if co.channelList { PlayerLiveBadge(replay: co.replay != nil) } else { skipIntroButton }
                         Spacer(minLength: 8)
                         PlayerActionChips(actions: actions(i))
@@ -820,6 +925,9 @@ struct PlayerScreen: View {
                 showDanmaku: danmakuAvailable,
                 danmakuSummary: danmaku.summary,
                 prebufferInfo: info,
+                qualityLabel: co.lines.count > 1 ? "线路 · \(lineName.isEmpty ? "默认" : lineName)" : (qualityTag.map { "画质 · \($0)" } ?? "画质与线路"),
+                onOpenQuality: { withAnimation(DS.panel) { panel = .quality }; flashChrome() },
+                onOpenAudio: { withAnimation(DS.panel) { panel = .audio }; flashChrome() },
                 onClose: { closePanel() },
                 onOpenDanmaku: { withAnimation(DS.panel) { panel = .danmaku }; flashChrome() },
                 onFillScreen: { fill in
@@ -1020,7 +1128,7 @@ struct PlayerScreen: View {
             switch p {
             case .episodes, .guide: return landscape ? min(tall ? 340 : 380, full.width * 0.48) : full.width - 24
             case .danmaku, .more: return landscape ? 356 : min(500, full.width - 24)
-            case .rates: return landscape ? 230 : full.width - 24
+            case .rates: return landscape ? 340 : full.width - 24
             default: return landscape ? 290 : full.width - 24
             }
         }()
@@ -1061,7 +1169,7 @@ struct PlayerScreen: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.bottom, p == .danmaku ? max(14, ins.bottom) : (max(8, ins.bottom - 4) + 72 + 10))
+            .padding(.bottom, p == .danmaku ? max(14, ins.bottom) : (max(10, ins.bottom) + 52 + 10))
             .frame(width: full.width, height: full.height)
         }
     }
@@ -1070,7 +1178,10 @@ struct PlayerScreen: View {
         let i = co.current ?? 0
         switch p {
         case .rates:
-            SpeedPopover(current: co.playbackRate, landscape: landscape, maxRate: co.engine.maxRate) { r in co.lockRate(r); closePanel() }
+            SpeedPopover(current: co.playbackRate, landscape: landscape, maxRate: co.engine.maxRate, onPick: { r in
+                co.lockRate(r)
+                flashChrome()
+            }, onClose: { closePanel() })
         case .quality:
             ScrollView {
                 QualityPopover(streams: co.streams[i] ?? [], chosen: co.chosen[i], sources: sourceRows,
@@ -1213,13 +1324,15 @@ struct PlayerScreen: View {
 
     private func enterSpeedMode() {
         let base = co.lockedRate ?? co.playbackRate
-        previewRate = base
-        speedBaseIndex = PlaybackCoordinator.stepIndex(of: base)
+        // Instant 2.0× boost on long-press when watching at normal/sub-2× rate; slide left/right to fine-tune.
+        let boosted = base < 2.0 ? min(2.0, co.engine.maxRate) : base
+        previewRate = boosted
+        speedBaseIndex = PlaybackCoordinator.stepIndex(of: boosted)
         lastStepOffset = 0
         pendingLock = false
         pendingCancel = false
-        speedMode = true
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) { speedMode = true }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         if co.paused { co.togglePause() }
         co.applyRate(previewRate)
     }
@@ -1581,7 +1694,7 @@ struct PlayerTouchCatcher: UIViewRepresentable {
         let adjustPan = UIPanGestureRecognizer()
         private var adjustSide: AdjustSide?
         private var speedOrigin: CGPoint = .zero
-        private(set) var speedArmed = false
+        var speedArmed = false
         private weak var view: CatcherView?
 
         func bind(to view: CatcherView) {
@@ -1727,8 +1840,8 @@ struct PlayerTouchCatcher: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            gestureRecognizer === adjustPan && otherGestureRecognizer.view is UIScrollView
-                && otherGestureRecognizer is UIPanGestureRecognizer
+            guard gestureRecognizer === adjustPan, otherGestureRecognizer !== adjustPan else { return false }
+            return otherGestureRecognizer is UIPanGestureRecognizer
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -1835,7 +1948,7 @@ private struct EpisodeFeed18<Stage: View>: View {
                 }
             }
             .scrollTargetLayout()
-            .background(EpisodeFeedScrollConfiguration().allowsHitTesting(false).accessibilityHidden(true))
+            .background(EpisodeFeedScrollConfiguration())
         }
         .scrollTargetBehavior(.paging)
         .scrollIndicators(.hidden)

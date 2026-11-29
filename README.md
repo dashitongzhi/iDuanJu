@@ -62,7 +62,9 @@
 - **无损备份、防掉签自动快照与 WebDAV 多端同步**（合入上游 `v1.6b47`）：在「我的 → 数据备份与迁移」支持导出/导入 `.idjbackup` 全量备份（插件/订阅/采集站/TVBox/本机记录与收藏/小说书源，自动排除敏感凭证与红果云端缓存）、退到后台自动写入系统「文件 → 我的 iPhone → i短剧 → AutoBackup」防证书掉签丢数据，并支持坚果云 / Alist / NAS 等 WebDAV 双向智能合并与自动同步。
 - **按分集 ID 续播**：红果记录以视频 ID 而非目录顺序定位，片源调整顺序后仍能找回对应分集；既有本机记录继续兼容读取。
 - **弱网 / 慢速 Wi-Fi 与连接优化**：全链路禁用容易卡在代理/慢网环境的 HTTP/3（`SiteKit` / `CoverStore` / `LocalHLSProxy` / `PluginNet` / `PluginMedia` / `HLSPlayback` / `HuangguoClient` / `MangaHTTP` / `TVBoxNet` / `HGAccountCloud`），对封面、插件图片与流分片补充瞬时重试；原生 `MissAVProvider` 竞速与 `playlist.m3u8` 自适应 ABR；漫画阅读器按当前页优先顺序预读且单页自动重试；`AVPlayer` 前向缓冲提升至 `15s`，「我的 → 片源管理」支持一键测速、自适应预缓冲预算及清理封面与短剧缓存。
-- **播放器 120 Hz ProMotion 无级进度条、横屏选集、画中画恢复与防黑屏/防断音**：在 `Info.plist` 启用 `CADisableMinimumFrameDurationOnPhone`，进度条与紧凑底线采用 UIKit `CADisplayLink`（`80–120 Hz`）直驱 `CALayer` 渲染并结合 AVPlayer 零滞后硬件时钟与原生触摸追踪；支持点击直达、跟手拖拽及上下拉离进度条触发 `0.5× / 0.25× / 0.1×` 精细调节，同步展示缩略图小窗（含已缓存分集实时预览）与高精度倍速提示；详情页与播放器选集网格按实际容器宽度与三/四位数集号自适应列宽并支持等宽缩放防截断，横屏选集支持全高与安全区适配并自动定位至当前集；长按倍速增加松手兜底检查，锁屏/切换分集/退后台时自动复位避免倍速 HUD 残留；合入上游 `v1.6b47` 核心播放稳定性修复（非首集起播防黑屏 `EpisodeFeed18`、`AVAudioSession` 引用计数与串行 Seek 防断音、PiP 退出保活与弹幕时间轴唤醒）并修复无 PiP 退后台回前台未恢复播放及显式 PiP 暂停误恢复的问题，同时保留上下滑切集并关闭剧集列表的系统轻点顶部回滚。
+- **播放器新版 Filmstrip UI + 120 Hz ProMotion 无级进度条 + iPad 分栏适配与稳定性修复**：
+  - **UI 与手势（合入上游 `2b55e88` / `0acca93` / `50b465f`）**：统一暗底磨砂与原生强调色 `PlayerPalette` 体系，启用全新 Filmstrip 精度时间轴 `PlayerTimelineV3`、简洁竖屏底栏 `PlayerPortraitDock`、刻度级倍速选择面板、顶部不遮挡画面的极简倍速胶囊 `PlayerSpeedHUD`、音量/亮度分区防误触滑动与系统硬件音量修复（`PlayerAdjust`），以及 iPad 宽屏 9:16 环境光晕与分栏选集抽屉。
+  - **保留定制与稳定性保障**：进度条内部继续采用 UIKit `CADisplayLink`（`80–120 Hz`）直驱 `CALayer` 的 `NativeProMotionScrubber`（需在 `Info.plist` 启用 `CADisableMinimumFrameDurationOnPhone`），结合 AVPlayer 零滞后硬件时钟支持 `0.5× / 0.25× / 0.1×` 下拉精细调节与缩略图预览；详情页与播放器选集网格保留三/四位数集号自适应列宽与等宽缩放、横屏全高与安全区适配、长按倍速松手/锁屏/切集/退后台兜底复位；合入上游 `v1.6b47` 播放稳定性修复（`EpisodeFeed18`、`AVAudioSession` 引用计数与串行 Seek、PiP 保活与弹幕时间轴唤醒）及退后台回前台恢复播放修复，并保留 `EpisodeFeedScrollConfiguration` 禁用纵向剧集轻点顶部回滚。
 - 宿主插件框架支持独立浏览器登录页、登录态 Cookie 持久化与密钥清除、简写单字符串 `integrity` 哈希校验，漫画页在站点要求登录或 Cloudflare 验证时给出「去登录 / 去验证」引导。
 
 ## 交流群
