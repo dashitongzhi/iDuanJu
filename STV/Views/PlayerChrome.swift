@@ -1,12 +1,13 @@
 import SwiftUI
 
-/// Direction 1 (Filmstrip Calibration) player color tokens:
-/// Warm charcoal surfaces, ivory telemetry, single film-signal orange (#F26419) for playhead & active speed.
+/// Hybrid player color tokens:
+/// Crisp pure white controls & dark smoked glass with Apple default systemBlue highlights for active
+/// speed/toolbar states and the expanded filmstrip scrubbing state.
 enum PlayerPalette {
-    static let signal = Color(red: 0.949, green: 0.392, blue: 0.098)       // #F26419
-    static let signalSoft = Color(red: 0.949, green: 0.392, blue: 0.098).opacity(0.18)
-    static let ivory = Color(red: 0.937, green: 0.925, blue: 0.902)        // #EFECE6
-    static let hudSurface = Color(red: 0.082, green: 0.078, blue: 0.071).opacity(0.86)
+    static let signal = Color(uiColor: .systemBlue)
+    static let signalSoft = Color(uiColor: .systemBlue).opacity(0.20)
+    static let ivory = Color.white
+    static let hudSurface = Color.black.opacity(0.72)
 }
 
 /// Round Liquid Glass button floating over video (40 pt glass, 44 pt hit area).
@@ -151,11 +152,10 @@ final class NativeProMotionScrubber: UIControl {
         unpassedMajorLayer.strokeColor = UIColor.white.withAlphaComponent(0.36).cgColor
         unpassedMajorLayer.fillColor = nil
         unpassedMajorLayer.lineWidth = 1.2
-        let ivoryCG = UIColor(red: 0.937, green: 0.925, blue: 0.902, alpha: 1).cgColor
-        passedMinorLayer.strokeColor = ivoryCG.copy(alpha: 0.34)
+        passedMinorLayer.strokeColor = UIColor.white.withAlphaComponent(0.38).cgColor
         passedMinorLayer.fillColor = nil
         passedMinorLayer.lineWidth = 0.8
-        passedMajorLayer.strokeColor = ivoryCG.copy(alpha: 0.72)
+        passedMajorLayer.strokeColor = UIColor.white.withAlphaComponent(0.78).cgColor
         passedMajorLayer.fillColor = nil
         passedMajorLayer.lineWidth = 1.2
         passedMaskLayer.backgroundColor = UIColor.black.cgColor
@@ -254,8 +254,7 @@ final class NativeProMotionScrubber: UIControl {
         }
         let buffered = dur > 0 ? min(1, max(shown, (sample?.bufferedUntil ?? 0) / dur)) : 0
 
-        let signalUIColor = UIColor(red: 0.949, green: 0.392, blue: 0.098, alpha: 1) // #F26419
-        let ivoryUIColor = UIColor(red: 0.937, green: 0.925, blue: 0.902, alpha: 1)  // #EFECE6
+        let signalUIColor = UIColor.systemBlue.resolvedColor(with: traitCollection)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -272,18 +271,18 @@ final class NativeProMotionScrubber: UIControl {
             filmstripTicksContainer.isHidden = true
             fillLayer.frame = CGRect(x: 0, y: y, width: max(0, w * CGFloat(shown)), height: barH)
             fillLayer.cornerRadius = corner
-            fillLayer.backgroundColor = ivoryUIColor.withAlphaComponent(compactOpacity ? 0.72 : 0.90).cgColor
+            fillLayer.backgroundColor = UIColor.white.withAlphaComponent(compactOpacity ? 0.60 : 0.90).cgColor
             thumbLayer.isHidden = true
         } else {
             let expanded = expandProgress
-            let needleX = min(max(1.5, w * CGFloat(shown)), max(1.5, w - 1.5))
             if expanded > 0.05 {
-                let boxH: CGFloat = 3.5 + (18.0 - 3.5) * expanded
+                let needleX = min(max(1.5, w * CGFloat(shown)), max(1.5, w - 1.5))
+                let boxH: CGFloat = 4.0 + (18.0 - 4.0) * expanded
                 let boxY = (h - boxH) * 0.5
-                let boxRadius: CGFloat = 1.75 + (6.0 - 1.75) * expanded
+                let boxRadius: CGFloat = 2.0 + (6.0 - 2.0) * expanded
                 trackLayer.frame = CGRect(x: 0, y: boxY, width: w, height: boxH)
                 trackLayer.cornerRadius = boxRadius
-                trackLayer.backgroundColor = UIColor(red: 0.082, green: 0.078, blue: 0.071, alpha: 0.22 + 0.64 * expanded).cgColor
+                trackLayer.backgroundColor = UIColor.black.withAlphaComponent(0.22 + 0.23 * expanded).cgColor
                 trackLayer.borderWidth = 0.5 * expanded
                 trackLayer.borderColor = UIColor.white.withAlphaComponent(0.14 * expanded).cgColor
                 bufferLayer.isHidden = true
@@ -300,8 +299,20 @@ final class NativeProMotionScrubber: UIControl {
                 fillLayer.frame = CGRect(x: 0, y: boxY + boxH - bottomLineH, width: max(3, needleX), height: bottomLineH)
                 fillLayer.cornerRadius = bottomLineH * 0.5
                 fillLayer.backgroundColor = signalUIColor.withAlphaComponent(0.95).cgColor
+
+                let needleW: CGFloat = 3.5
+                let needleH: CGFloat = 22.0
+                thumbLayer.isHidden = false
+                thumbLayer.bounds = CGRect(x: 0, y: 0, width: needleW, height: needleH)
+                thumbLayer.position = CGPoint(x: needleX, y: h * 0.5)
+                thumbLayer.cornerRadius = needleW * 0.5
+                thumbLayer.backgroundColor = signalUIColor.cgColor
+                thumbLayer.shadowColor = signalUIColor.cgColor
+                thumbLayer.shadowOpacity = 0.55
+                thumbLayer.shadowRadius = 5
+                thumbLayer.shadowOffset = .zero
             } else {
-                let barH: CGFloat = 3.5
+                let barH: CGFloat = 4.0
                 let y = (h - barH) * 0.5
                 let corner = barH * 0.5
                 trackLayer.frame = CGRect(x: 0, y: y, width: w, height: barH)
@@ -312,24 +323,23 @@ final class NativeProMotionScrubber: UIControl {
                 bufferLayer.isHidden = false
                 bufferLayer.frame = CGRect(x: 0, y: y, width: w * CGFloat(buffered), height: barH)
                 bufferLayer.cornerRadius = corner
-                bufferLayer.backgroundColor = UIColor.white.withAlphaComponent(0.38).cgColor
+                bufferLayer.backgroundColor = UIColor.white.withAlphaComponent(0.40).cgColor
                 filmstripTicksContainer.isHidden = true
                 fillLayer.frame = CGRect(x: 0, y: y, width: max(barH, w * CGFloat(shown)), height: barH)
                 fillLayer.cornerRadius = corner
-                fillLayer.backgroundColor = ivoryUIColor.cgColor
-            }
+                fillLayer.backgroundColor = UIColor.white.cgColor
 
-            let needleW: CGFloat = 3.0 + (3.5 - 3.0) * expanded
-            let needleH: CGFloat = 13.0 + (22.0 - 13.0) * expanded
-            thumbLayer.isHidden = false
-            thumbLayer.bounds = CGRect(x: 0, y: 0, width: needleW, height: needleH)
-            thumbLayer.position = CGPoint(x: needleX, y: h * 0.5)
-            thumbLayer.cornerRadius = needleW * 0.5
-            thumbLayer.backgroundColor = signalUIColor.cgColor
-            thumbLayer.shadowColor = signalUIColor.cgColor
-            thumbLayer.shadowOpacity = 0.55
-            thumbLayer.shadowRadius = 2 + 3 * expanded
-            thumbLayer.shadowOffset = .zero
+                let knob: CGFloat = 14.0
+                thumbLayer.isHidden = false
+                thumbLayer.bounds = CGRect(x: 0, y: 0, width: knob, height: knob)
+                thumbLayer.position = CGPoint(x: w * CGFloat(shown), y: h * 0.5)
+                thumbLayer.cornerRadius = knob * 0.5
+                thumbLayer.backgroundColor = UIColor.white.cgColor
+                thumbLayer.shadowColor = UIColor.black.cgColor
+                thumbLayer.shadowOpacity = 0.35
+                thumbLayer.shadowRadius = 3
+                thumbLayer.shadowOffset = CGSize(width: 0, height: 1)
+            }
         }
         CATransaction.commit()
     }
@@ -771,9 +781,8 @@ struct PlayerSpeedHUD: View {
         }
         .padding(.horizontal, 14)
         .frame(height: 34)
-        .background(PlayerPalette.hudSurface, in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.42), radius: 10, y: 4)
+        .liquidGlassCapsule(tone: .clear, onMedia: true)
+        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
         .onAppear {
             withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) { pulse = true }
         }

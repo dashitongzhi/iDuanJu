@@ -62,8 +62,8 @@
 - **无损备份、防掉签自动快照与 WebDAV 多端同步**（合入上游 `v1.6b47`）：在「我的 → 数据备份与迁移」支持导出/导入 `.idjbackup` 全量备份（插件/订阅/采集站/TVBox/本机记录与收藏/小说书源，自动排除敏感凭证与红果云端缓存）、退到后台自动写入系统「文件 → 我的 iPhone → i短剧 → AutoBackup」防证书掉签丢数据，并支持坚果云 / Alist / NAS 等 WebDAV 双向智能合并与自动同步。
 - **按分集 ID 续播**：红果记录以视频 ID 而非目录顺序定位，片源调整顺序后仍能找回对应分集；既有本机记录继续兼容读取。
 - **弱网 / 慢速 Wi-Fi 与连接优化**：全链路禁用容易卡在代理/慢网环境的 HTTP/3（`SiteKit` / `CoverStore` / `LocalHLSProxy` / `PluginNet` / `PluginMedia` / `HLSPlayback` / `HuangguoClient` / `MangaHTTP` / `TVBoxNet` / `HGAccountCloud`），对封面、插件图片与流分片补充瞬时重试；原生 `MissAVProvider` 竞速与 `playlist.m3u8` 自适应 ABR；漫画阅读器按当前页优先顺序预读且单页自动重试；`AVPlayer` 前向缓冲提升至 `15s`，「我的 → 片源管理」支持一键测速、自适应预缓冲预算及清理封面与短剧缓存。
-- **播放器新版 Filmstrip（暖炭灰 + 胶片橙）UI + 120 Hz ProMotion 游标刻度进度条 + iPad 分栏适配**：
-  - **UI 与手势（合入上游 `0acca93` / `50b465f` / `2b55e88`）**：采用 Direction 1（Filmstrip Calibration）暖炭灰磨砂 + 象牙白 `#EFECE6` + 胶片信号橙 `#F26419` 色彩体系，启用 3×13pt 垂直胶片橙游标指针与拖动态 18pt 双级刻度尺进度条（`PlayerTimelineV3`）、简洁竖屏底栏 `PlayerPortraitDock`、刻度级倍速选择面板、顶部极简倍速胶囊 `PlayerSpeedHUD`、音量/亮度分区防误触与系统硬件音量修复（`PlayerAdjust`），以及 iPad 宽屏 9:16 环境光晕与分栏选集抽屉。
+- **播放器新版 UI + 120 Hz ProMotion 胶片刻度进度条 + iPad 分栏适配**：
+  - **UI 与手势（融合 `1.6b47` 清晰基底 + `0acca93` 拖动刻度尺与系统蓝联动）**：常规态保留纯白时间码、`4pt` 进度条、`14pt` 圆形游标及黑透磨砂/液态玻璃控件（音量/亮度沿用分区防误触与系统硬件音量修复 `PlayerAdjust`）；按住拖动时平滑展开为 `18pt` 双级胶片刻度尺、底边 Apple 默认系统蓝（`systemBlue`）进度线与 `3.5×22pt` 发光蓝色垂直指针，倍速面板、顶部极简倍速胶囊 `PlayerSpeedHUD` 与工具栏激活态统一使用 Apple 系统蓝高亮，同时包含简洁竖屏底栏 `PlayerPortraitDock` 及 iPad 宽屏 9:16 环境光晕与分栏抽屉。
   - **保留定制与稳定性保障**：进度条内部继续采用 UIKit `CADisplayLink`（`80–120 Hz`）直驱 `CALayer` 的 `NativeProMotionScrubber`（需在 `Info.plist` 启用 `CADisableMinimumFrameDurationOnPhone`），结合 AVPlayer 零滞后硬件时钟支持 `0.5× / 0.25× / 0.1×` 下拉精细调节与缩略图预览；详情页与播放器选集网格保留三/四位数集号自适应列宽与等宽缩放、横屏全高与安全区适配、长按倍速松手/锁屏/切集/退后台兜底复位；合入上游 `v1.6b47` 播放稳定性修复（`EpisodeFeed18`、`AVAudioSession` 引用计数与串行 Seek、PiP 保活与弹幕时间轴唤醒）及退后台回前台恢复播放修复，并保留 `EpisodeFeedScrollConfiguration` 禁用纵向剧集轻点顶部回滚。
 - 宿主插件框架支持独立浏览器登录页、登录态 Cookie 持久化与密钥清除、简写单字符串 `integrity` 哈希校验，漫画页在站点要求登录或 Cloudflare 验证时给出「去登录 / 去验证」引导。
 
