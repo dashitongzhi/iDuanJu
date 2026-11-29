@@ -1,12 +1,12 @@
 import SwiftUI
 
-/// Unified native iOS cinema player color tokens:
-/// Crisp luminous white on dark smoked glass, native accent (`STVTheme.accent`) only for active highlights.
+/// Direction 1 (Filmstrip Calibration) player color tokens:
+/// Warm charcoal surfaces, ivory telemetry, single film-signal orange (#F26419) for playhead & active speed.
 enum PlayerPalette {
-    static let signal = STVTheme.accent
-    static let signalSoft = STVTheme.accent.opacity(0.20)
-    static let ivory = Color.white
-    static let hudSurface = Color.black.opacity(0.72)
+    static let signal = Color(red: 0.949, green: 0.392, blue: 0.098)       // #F26419
+    static let signalSoft = Color(red: 0.949, green: 0.392, blue: 0.098).opacity(0.18)
+    static let ivory = Color(red: 0.937, green: 0.925, blue: 0.902)        // #EFECE6
+    static let hudSurface = Color(red: 0.082, green: 0.078, blue: 0.071).opacity(0.86)
 }
 
 /// Round Liquid Glass button floating over video (40 pt glass, 44 pt hit area).
@@ -117,8 +117,16 @@ final class NativeProMotionScrubber: UIControl {
 
     private let trackLayer = CALayer()
     private let bufferLayer = CALayer()
+    private let filmstripTicksContainer = CALayer()
+    private let unpassedMajorLayer = CAShapeLayer()
+    private let unpassedMinorLayer = CAShapeLayer()
+    private let passedGroupLayer = CALayer()
+    private let passedMaskLayer = CALayer()
+    private let passedMajorLayer = CAShapeLayer()
+    private let passedMinorLayer = CAShapeLayer()
     private let fillLayer = CALayer()
     private let thumbLayer = CALayer()
+    private var cachedTickWidth: CGFloat = 0
     private var displayLink: CADisplayLink?
 
     private var dragFraction: Double = 0
@@ -133,9 +141,30 @@ final class NativeProMotionScrubber: UIControl {
         isAccessibilityElement = false
         backgroundColor = .clear
         layer.masksToBounds = false
-        for sub in [trackLayer, bufferLayer, fillLayer, thumbLayer] {
+        for sub in [trackLayer, bufferLayer, filmstripTicksContainer, fillLayer, thumbLayer] {
             layer.addSublayer(sub)
         }
+        filmstripTicksContainer.masksToBounds = true
+        unpassedMinorLayer.strokeColor = UIColor.white.withAlphaComponent(0.16).cgColor
+        unpassedMinorLayer.fillColor = nil
+        unpassedMinorLayer.lineWidth = 0.8
+        unpassedMajorLayer.strokeColor = UIColor.white.withAlphaComponent(0.36).cgColor
+        unpassedMajorLayer.fillColor = nil
+        unpassedMajorLayer.lineWidth = 1.2
+        let ivoryCG = UIColor(red: 0.937, green: 0.925, blue: 0.902, alpha: 1).cgColor
+        passedMinorLayer.strokeColor = ivoryCG.copy(alpha: 0.34)
+        passedMinorLayer.fillColor = nil
+        passedMinorLayer.lineWidth = 0.8
+        passedMajorLayer.strokeColor = ivoryCG.copy(alpha: 0.72)
+        passedMajorLayer.fillColor = nil
+        passedMajorLayer.lineWidth = 1.2
+        passedMaskLayer.backgroundColor = UIColor.black.cgColor
+        passedGroupLayer.mask = passedMaskLayer
+        passedGroupLayer.addSublayer(passedMinorLayer)
+        passedGroupLayer.addSublayer(passedMajorLayer)
+        filmstripTicksContainer.addSublayer(unpassedMinorLayer)
+        filmstripTicksContainer.addSublayer(unpassedMajorLayer)
+        filmstripTicksContainer.addSublayer(passedGroupLayer)
         syncState()
     }
 
@@ -225,6 +254,9 @@ final class NativeProMotionScrubber: UIControl {
         }
         let buffered = dur > 0 ? min(1, max(shown, (sample?.bufferedUntil ?? 0) / dur)) : 0
 
+        let signalUIColor = UIColor(red: 0.949, green: 0.392, blue: 0.098, alpha: 1) // #F26419
+        let ivoryUIColor = UIColor(red: 0.937, green: 0.925, blue: 0.902, alpha: 1)  // #EFECE6
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if mini {
@@ -233,39 +265,99 @@ final class NativeProMotionScrubber: UIControl {
             let corner: CGFloat = compactOpacity ? 0 : barH * 0.5
             trackLayer.frame = CGRect(x: 0, y: y, width: w, height: barH)
             trackLayer.cornerRadius = corner
+            trackLayer.borderWidth = 0
+            trackLayer.borderColor = nil
             trackLayer.backgroundColor = UIColor.white.withAlphaComponent(compactOpacity ? 0.18 : 0.16).cgColor
             bufferLayer.isHidden = true
+            filmstripTicksContainer.isHidden = true
             fillLayer.frame = CGRect(x: 0, y: y, width: max(0, w * CGFloat(shown)), height: barH)
             fillLayer.cornerRadius = corner
-            fillLayer.backgroundColor = UIColor.white.withAlphaComponent(compactOpacity ? 0.60 : 0.90).cgColor
+            fillLayer.backgroundColor = ivoryUIColor.withAlphaComponent(compactOpacity ? 0.72 : 0.90).cgColor
             thumbLayer.isHidden = true
         } else {
             let expanded = expandProgress
-            let barH: CGFloat = 4 + (8 - 4) * expanded
-            let y = (h - barH) * 0.5
-            let corner = barH * 0.5
-            trackLayer.frame = CGRect(x: 0, y: y, width: w, height: barH)
-            trackLayer.cornerRadius = corner
-            trackLayer.backgroundColor = UIColor.white.withAlphaComponent(0.22).cgColor
-            bufferLayer.isHidden = false
-            bufferLayer.frame = CGRect(x: 0, y: y, width: w * CGFloat(buffered), height: barH)
-            bufferLayer.cornerRadius = corner
-            bufferLayer.backgroundColor = UIColor.white.withAlphaComponent(0.40).cgColor
-            fillLayer.frame = CGRect(x: 0, y: y, width: max(barH, w * CGFloat(shown)), height: barH)
-            fillLayer.cornerRadius = corner
-            fillLayer.backgroundColor = UIColor.white.cgColor
-            let knob: CGFloat = 14 + (20 - 14) * expanded
+            let needleX = min(max(1.5, w * CGFloat(shown)), max(1.5, w - 1.5))
+            if expanded > 0.05 {
+                let boxH: CGFloat = 3.5 + (18.0 - 3.5) * expanded
+                let boxY = (h - boxH) * 0.5
+                let boxRadius: CGFloat = 1.75 + (6.0 - 1.75) * expanded
+                trackLayer.frame = CGRect(x: 0, y: boxY, width: w, height: boxH)
+                trackLayer.cornerRadius = boxRadius
+                trackLayer.backgroundColor = UIColor(red: 0.082, green: 0.078, blue: 0.071, alpha: 0.22 + 0.64 * expanded).cgColor
+                trackLayer.borderWidth = 0.5 * expanded
+                trackLayer.borderColor = UIColor.white.withAlphaComponent(0.14 * expanded).cgColor
+                bufferLayer.isHidden = true
+
+                ensureFilmstripTicks(width: w, boxHeight: 18)
+                filmstripTicksContainer.isHidden = false
+                filmstripTicksContainer.frame = trackLayer.frame
+                filmstripTicksContainer.cornerRadius = boxRadius
+                filmstripTicksContainer.opacity = Float(expanded)
+                passedGroupLayer.frame = CGRect(x: 0, y: 0, width: w, height: boxH)
+                passedMaskLayer.frame = CGRect(x: 0, y: 0, width: needleX, height: boxH)
+
+                let bottomLineH: CGFloat = 2.5
+                fillLayer.frame = CGRect(x: 0, y: boxY + boxH - bottomLineH, width: max(3, needleX), height: bottomLineH)
+                fillLayer.cornerRadius = bottomLineH * 0.5
+                fillLayer.backgroundColor = signalUIColor.withAlphaComponent(0.95).cgColor
+            } else {
+                let barH: CGFloat = 3.5
+                let y = (h - barH) * 0.5
+                let corner = barH * 0.5
+                trackLayer.frame = CGRect(x: 0, y: y, width: w, height: barH)
+                trackLayer.cornerRadius = corner
+                trackLayer.borderWidth = 0
+                trackLayer.borderColor = nil
+                trackLayer.backgroundColor = UIColor.white.withAlphaComponent(0.22).cgColor
+                bufferLayer.isHidden = false
+                bufferLayer.frame = CGRect(x: 0, y: y, width: w * CGFloat(buffered), height: barH)
+                bufferLayer.cornerRadius = corner
+                bufferLayer.backgroundColor = UIColor.white.withAlphaComponent(0.38).cgColor
+                filmstripTicksContainer.isHidden = true
+                fillLayer.frame = CGRect(x: 0, y: y, width: max(barH, w * CGFloat(shown)), height: barH)
+                fillLayer.cornerRadius = corner
+                fillLayer.backgroundColor = ivoryUIColor.cgColor
+            }
+
+            let needleW: CGFloat = 3.0 + (3.5 - 3.0) * expanded
+            let needleH: CGFloat = 13.0 + (22.0 - 13.0) * expanded
             thumbLayer.isHidden = false
-            thumbLayer.bounds = CGRect(x: 0, y: 0, width: knob, height: knob)
-            thumbLayer.position = CGPoint(x: w * CGFloat(shown), y: h * 0.5)
-            thumbLayer.cornerRadius = knob * 0.5
-            thumbLayer.backgroundColor = UIColor.white.cgColor
-            thumbLayer.shadowColor = UIColor.black.cgColor
-            thumbLayer.shadowOpacity = 0.35
-            thumbLayer.shadowRadius = 3
-            thumbLayer.shadowOffset = CGSize(width: 0, height: 1)
+            thumbLayer.bounds = CGRect(x: 0, y: 0, width: needleW, height: needleH)
+            thumbLayer.position = CGPoint(x: needleX, y: h * 0.5)
+            thumbLayer.cornerRadius = needleW * 0.5
+            thumbLayer.backgroundColor = signalUIColor.cgColor
+            thumbLayer.shadowColor = signalUIColor.cgColor
+            thumbLayer.shadowOpacity = 0.55
+            thumbLayer.shadowRadius = 2 + 3 * expanded
+            thumbLayer.shadowOffset = .zero
         }
         CATransaction.commit()
+    }
+
+    private func ensureFilmstripTicks(width w: CGFloat, boxHeight: CGFloat) {
+        guard abs(w - cachedTickWidth) > 0.5 else { return }
+        cachedTickWidth = w
+        let minorPath = CGMutablePath()
+        let majorPath = CGMutablePath()
+        let minorStep: CGFloat = 8
+        let count = Int(w / minorStep)
+        for idx in 1..<count {
+            let x = CGFloat(idx) * minorStep
+            let major = idx % 5 == 0
+            let tickH: CGFloat = major ? 9 : 5
+            let target = major ? majorPath : minorPath
+            target.move(to: CGPoint(x: x, y: boxHeight - 2))
+            target.addLine(to: CGPoint(x: x, y: boxHeight - 2 - tickH))
+        }
+        let boundsRect = CGRect(x: 0, y: 0, width: w, height: boxHeight)
+        for layer in [unpassedMinorLayer, passedMinorLayer] {
+            layer.frame = boundsRect
+            layer.path = minorPath
+        }
+        for layer in [unpassedMajorLayer, passedMajorLayer] {
+            layer.frame = boundsRect
+            layer.path = majorPath
+        }
     }
 
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
@@ -643,7 +735,7 @@ struct PlayerSpeedHUD: View {
 
     private var tint: Color {
         if pendingCancel { return Color(red: 1, green: 0.38, blue: 0.36) }
-        return pendingLock ? STVTheme.accent : .white
+        return pendingLock ? PlayerPalette.signal : PlayerPalette.ivory
     }
 
     var body: some View {
@@ -662,12 +754,12 @@ struct PlayerSpeedHUD: View {
                     Image(systemName: "play.fill").opacity(pulse ? 1 : 0.45)
                 }
                 .font(.system(size: 9, weight: .bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(PlayerPalette.signal)
             }
 
             Text(SpeedPopover.shortLabel(rate))
-                .font(.system(size: 14, weight: .bold).monospacedDigit())
-                .foregroundStyle(.white)
+                .font(.system(size: 14, weight: .bold, design: .monospaced).monospacedDigit())
+                .foregroundStyle(PlayerPalette.ivory)
 
             Rectangle()
                 .fill(.white.opacity(0.18))
@@ -679,8 +771,9 @@ struct PlayerSpeedHUD: View {
         }
         .padding(.horizontal, 14)
         .frame(height: 34)
-        .liquidGlassCapsule(tone: .clear, onMedia: true)
-        .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
+        .background(PlayerPalette.hudSurface, in: Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.42), radius: 10, y: 4)
         .onAppear {
             withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) { pulse = true }
         }

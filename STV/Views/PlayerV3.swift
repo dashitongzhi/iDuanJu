@@ -595,7 +595,7 @@ struct SpeedPopover: View {
                     .frame(height: 5)
                     .padding(.horizontal, 8)
                 Capsule()
-                    .fill(STVTheme.accent)
+                    .fill(PlayerPalette.signal)
                     .frame(width: max(5, innerW * frac), height: 5)
                     .padding(.leading, 8)
                 HStack(spacing: 0) {
