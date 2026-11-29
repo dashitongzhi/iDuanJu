@@ -114,6 +114,18 @@ final class PluginStore: ObservableObject {
         #endif
     }
 
+    func reloadFromDisk() {
+        PluginRuntime.unloadAll()
+        if let data = try? Data(contentsOf: indexURL),
+           let list = try? JSONDecoder().decode([InstalledPlugin].self, from: data) {
+            plugins = list
+        } else {
+            plugins = []
+        }
+        subscriptions = d.data(forKey: Self.subsKey).flatMap { try? JSONDecoder().decode([PluginSubscription].self, from: $0) } ?? []
+        publish()
+    }
+
     private func seedBundledIfNeeded() {
         let env = ProcessInfo.processInfo.environment
         guard env["STV_SKIP_BUNDLED_SEED"] != "1",
@@ -635,6 +647,16 @@ enum PluginRuntime {
     static func unload(_ id: String) {
         lock.lock(); let i = instances.removeValue(forKey: id); jars[id] = nil; lock.unlock()
         i?.shutdown()
+    }
+
+    static func unloadAll() {
+        let all: [PluginInstance] = lock.withLock {
+            let v = Array(instances.values)
+            instances.removeAll()
+            jars.removeAll()
+            return v
+        }
+        for i in all { i.shutdown() }
     }
 
     static func jar(_ id: String) -> PluginCookieJar {

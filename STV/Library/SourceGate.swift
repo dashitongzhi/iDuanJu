@@ -118,6 +118,17 @@ final class SourceGate: ObservableObject {
     func setAdultChannels(_ on: Bool) { adultChannels = on; d.set(on, forKey: "stv.sources.adultChannels") }
     func setAdultManga(_ on: Bool) { adultManga = on; d.set(on, forKey: "stv.sources.adultManga") }
 
+    func reloadFromDefaults() {
+        let raw = d.stringArray(forKey: "stv.sources.enabled") ?? []
+        let builtinSet = Set(Sites.builtinSites)
+        enabled = Set(raw.compactMap(DramaSource.init(rawValue:)).map(\.canonical).filter { builtinSet.contains($0) })
+        lockEnabled = d.bool(forKey: "stv.sources.lock")
+        if !lockEnabled { unlocked = true }
+        adultChannels = d.bool(forKey: "stv.sources.adultChannels")
+        adultManga = d.bool(forKey: "stv.sources.adultManga")
+        huangguo = d.bool(forKey: "stv.sources.huangguo")
+    }
+
     func set(_ s: DramaSource, on: Bool) {
         let c = s.canonical
         guard c.isAdult else { return }

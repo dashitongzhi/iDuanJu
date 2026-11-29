@@ -312,6 +312,22 @@ import AVKit
         XCTAssertFalse(co.restoringPiP)
         XCTAssertFalse(co.paused)
     }
+
+    func testAppBackupAndWebDAVExclusion() async throws {
+        UserDefaults.standard.set("secret-user", forKey: "stv.webdav.user")
+        UserDefaults.standard.set(Data("{\"writes\":true}".utf8), forKey: "stv.hg.account.library.999999")
+        defer {
+            UserDefaults.standard.removeObject(forKey: "stv.webdav.user")
+            UserDefaults.standard.removeObject(forKey: "stv.hg.account.library.999999")
+        }
+        let raw = try await AppBackup.createBackupData()
+        XCTAssertTrue(AppBackup.isBackupData(raw))
+        let archive = try AppBackup.decodeArchive(raw)
+        let plistData = try XCTUnwrap(archive.defaultsPlistBase64.flatMap { Data(base64Encoded: $0) })
+        let dict = try XCTUnwrap(try PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any])
+        XCTAssertNil(dict["stv.webdav.user"])
+        XCTAssertNil(dict["stv.hg.account.library.999999"])
+    }
 }
 
 @MainActor private final class TestPlayerEngine: PlayerEngine {

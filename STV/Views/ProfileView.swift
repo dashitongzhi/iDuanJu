@@ -1,7 +1,11 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ProfileView: View {
     @State private var message: String?
+    @State private var backupBusy: String?
+    @State private var refreshTick = 0
+    @ObservedObject private var webdav = WebDAVSync.shared
 
     var body: some View {
         ScrollView {
@@ -9,7 +13,24 @@ struct ProfileView: View {
                 Text("我的").dsFont(32, .heavy, relativeTo: .largeTitle).foregroundStyle(STVTheme.text).padding(.horizontal, 20)
                     .accessibilityAddTraits(.isHeader)
                 ProfileLibrary()
-                ProfileLinks()
+                ProfileLinks(refreshTick: refreshTick)
+                DSSection(
+                    "数据备份与迁移",
+                    footer: "支持 WebDAV 多端同步进度与插件；换证书自签或换机前也可导出本地备份，退到后台会自动写入系统「文件 → 我的 iPhone → i短剧 → AutoBackup」防掉签。",
+                    separatorInset: 58
+                ) {
+                    DSLinkRow("WebDAV 多端同步", route: Route.webdav, icon: "icloud.and.arrow.up", value: webdav.statusBadge)
+                    DSRow(
+                        backupBusy == "export" ? "正在打包备份…" : "导出全量备份",
+                        icon: "square.and.arrow.up",
+                        subtitle: "插件、片源、观看历史、收藏、书源与小说"
+                    ) { Task { await exportBackup() } }
+                    DSRow(
+                        backupBusy == "import" ? "正在恢复备份…" : "导入备份恢复",
+                        icon: "arrow.down.doc",
+                        subtitle: "导入 .idjbackup 无损合并恢复"
+                    ) { Task { await importBackup() } }
+                }
                 DSSection("维护", separatorInset: 58) {
                     maintenance("清空封面缓存", "photo.stack") { await CoverStore.shared.clear(); message = "封面缓存已清空" }
                     maintenance("清空播放缓存", "trash") {
@@ -37,6 +58,38 @@ struct ProfileView: View {
 
     private func maintenance(_ t: String, _ icon: String, _ action: @escaping () async -> Void) -> some View {
         DSRow(t, icon: icon) { Task { await action() } }
+    }
+
+    private func exportBackup() async {
+        guard backupBusy == nil else { return }
+        backupBusy = "export"
+        defer { backupBusy = nil }
+        do {
+            let url = try await AppBackup.exportTemporaryFile()
+            await SystemFilePicker.shareFile(url)
+        } catch {
+            message = "备份失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func importBackup() async {
+        guard backupBusy == nil else { return }
+        let urls = await SystemFilePicker.pick(types: [.data, .json, .item])
+        guard let url = urls.first else { return }
+        backupBusy = "import"
+        defer { backupBusy = nil }
+        do {
+            let loaded = try await Task.detached(priority: .userInitiated) {
+                try SystemFilePicker.readAndClean(url, maxBytes: 128 << 20)
+            }.value
+            let summary = try await AppBackup.restore(from: loaded.data)
+            refreshTick += 1
+            message = summary.toastText
+        } catch CocoaError.fileReadTooLarge {
+            message = "备份文件过大（超过 128 MB）"
+        } catch {
+            message = "恢复失败：\(error.localizedDescription)"
+        }
     }
 }
 
@@ -66,6 +119,7 @@ private struct ProfileLibrary: View {
 }
 
 private struct ProfileLinks: View {
+    var refreshTick = 0
     @ObservedObject private var gate = SourceGate.shared
     @ObservedObject private var plugins = PluginStore.shared
     @ObservedObject private var cms = CMSStore.shared
@@ -100,7 +154,7 @@ private struct ProfileLinks: View {
                 DSLinkRow("开源许可", route: Route.licenses, icon: "doc.text")
             }
         }
-        .task(id: "\(plugins.revision)|\(gate.unlocked)|\(gate.adultManga)|\(gate.adultChannels)") {
+        .task(id: "\(plugins.revision)|\(gate.unlocked)|\(gate.adultManga)|\(gate.adultChannels)|\(refreshTick)") {
             await Task.yield()
             let hasManga = MangaSourceID.allCases.contains { !$0.isAdult || gate.showAdultManga }
             counts = Counts(channels: TGStore.shared.visibleChannels.isEmpty ? nil : "\(TGStore.shared.visibleChannels.count) 个",

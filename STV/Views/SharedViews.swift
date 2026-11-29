@@ -93,6 +93,7 @@ enum Route: Hashable {
     case plugins
     case tvboxConfig
     case novel
+    case webdav
 }
 
 struct ZoomNamespaceKey: EnvironmentKey { static let defaultValue: Namespace.ID? = nil }
@@ -137,6 +138,7 @@ extension View {
             case .plugins: PluginsView()
             case .tvboxConfig: TVBoxConfigView()
             case .novel: NovelHomeView()
+            case .webdav: WebDAVSyncView()
             }
         }
     }

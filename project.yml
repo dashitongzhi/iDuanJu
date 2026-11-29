@@ -42,7 +42,7 @@ targets:
       PRODUCT_BUNDLE_IDENTIFIER: com.local.STV
       GENERATE_INFOPLIST_FILE: YES
       MARKETING_VERSION: "1.6"
-      CURRENT_PROJECT_VERSION: "50"
+      CURRENT_PROJECT_VERSION: "51"
       SWIFT_EMIT_LOC_STRINGS: YES
       ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
       ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
@@ -72,6 +72,8 @@ targets:
         NSPhotoLibraryAddUsageDescription: 用于把你下载的图片和视频保存到相册
         NSLocalNetworkUsageDescription: 用于连接同一局域网里你配对的安卓设备（TVBox JAR 桥接）和局域网里的片源
         LSApplicationQueriesSchemes: [tg]
+        LSSupportsOpeningDocumentsInPlace: true
+        UIFileSharingEnabled: true
         NSAppTransportSecurity:
           # 「阅读」书源: many novel sites are http-only. (NSAllowsLocalNetworking must not be set alongside:
           # iOS then ignores NSAllowsArbitraryLoads. Arbitrary loads already include the local proxy.)
