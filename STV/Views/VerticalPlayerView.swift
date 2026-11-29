@@ -270,7 +270,11 @@ struct PlayerScreen: View {
             withAnimation(.easeOut(duration: 0.2)) { showChrome = false }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            if speedMode { endSpeedMode() }
             co.didEnterBackground()
+        }
+        .compatOnChange(of: locked) { isLocked in
+            if isLocked, speedMode { endSpeedMode() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             co.didBecomeActive()
@@ -298,6 +302,7 @@ struct PlayerScreen: View {
         }
         .compatOnChange(of: co.current) { new in
             scrubbing = false
+            if speedMode { endSpeedMode() }
             if let new, co.channelList, co.episodes.indices.contains(new) {
                 LiveHooks.remember(co.episodes[new], in: series)
                 showOSD("\(new + 1)  \(co.episodes[new].title)")
@@ -1012,7 +1017,7 @@ struct PlayerScreen: View {
         let tall = co.channelList && (p == .episodes || p == .guide)
         let width: CGFloat = {
             switch p {
-            case .episodes, .guide: return landscape ? (tall ? 340 : 380) : full.width - 24
+            case .episodes, .guide: return landscape ? min(tall ? 340 : 380, full.width * 0.48) : full.width - 24
             case .danmaku, .more: return landscape ? 356 : min(500, full.width - 24)
             case .rates: return landscape ? 230 : full.width - 24
             default: return landscape ? 290 : full.width - 24
@@ -1022,7 +1027,8 @@ struct PlayerScreen: View {
             if tall { return landscape ? full.height - 28 : full.height * 0.62 }
             if p == .danmaku { return landscape ? full.height * 0.86 : full.height * 0.48 }
             if p == .more { return landscape ? full.height * 0.84 : min(520, full.height * 0.72) }
-            return landscape ? (p == .episodes ? min(300, full.height - 60) : full.height - 44 - 110)
+            if landscape && p == .episodes { return max(240, full.height - max(28, ins.top + ins.bottom + 24)) }
+            return landscape ? (full.height - 44 - 110)
                              : min(p == .episodes ? 392 : 440, full.height * 0.52)
         }()
         let body = popoverContent(p)
@@ -1040,9 +1046,9 @@ struct PlayerScreen: View {
                 HStack { Spacer(); body }
                 Spacer(minLength: 0)
             }
-            .padding(.top, (scrolls(p)) ? 14 : 44)
-            .padding(.bottom, (p == .danmaku || p == .more || tall) ? 14 : 0)
-            .padding(.trailing, (p == .danmaku || p == .more || tall) ? max(16, ins.trailing) : 48)
+            .padding(.top, (scrolls(p)) ? max(14, ins.top) : 44)
+            .padding(.bottom, (p == .danmaku || p == .more || p == .episodes || tall) ? max(14, ins.bottom) : 0)
+            .padding(.trailing, (p == .danmaku || p == .more || p == .episodes || tall) ? max(16, ins.trailing) : 48)
             .frame(width: full.width, height: full.height)
         } else {
             VStack {
@@ -1250,6 +1256,7 @@ struct PlayerScreen: View {
     }
 
     private func endSpeedMode() {
+        guard speedMode else { return }
         defer {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                 speedMode = false
@@ -1528,13 +1535,22 @@ struct PlayerTouchCatcher: UIViewRepresentable {
         c.pinch.isEnabled = playbackReady && !locked && !speedMode
         // While speed HUD is up, keep catcher receiving the finger; chrome is hit-disabled.
         uiView.isUserInteractionEnabled = true
-        c.longPress.isEnabled = playbackReady && !locked && speedEnabled
+        let allowLongPress = playbackReady && !locked && speedEnabled
+        if !allowLongPress && c.speedArmed { c.abortSpeedIfActive() }
+        c.longPress.isEnabled = allowLongPress
+        if speedMode && !c.speedArmed && c.longPress.state != .began && c.longPress.state != .changed {
+            DispatchQueue.main.async {
+                if c.speedMode && !c.speedArmed { c.onSpeedEnded() }
+            }
+        }
         c.adjustPan.isEnabled = !locked
         c.doubleTapEnabled = playbackReady && !speedMode && !locked
         c.tap.isEnabled = !speedMode
     }
 
     static func dismantleUIView(_ uiView: CatcherView, coordinator: Coordinator) {
+        coordinator.abortSpeedIfActive()
+        uiView.onTouchesEndedOrCancelled = nil
         uiView.onWindowChanged = nil
         coordinator.mountPinch(in: nil)
     }
@@ -1564,11 +1580,19 @@ struct PlayerTouchCatcher: UIViewRepresentable {
         let adjustPan = UIPanGestureRecognizer()
         private var adjustSide: AdjustSide?
         private var speedOrigin: CGPoint = .zero
-        private var speedArmed = false
+        private(set) var speedArmed = false
         private weak var view: CatcherView?
 
         func bind(to view: CatcherView) {
             self.view = view
+            view.onTouchesEndedOrCancelled = { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self, self.speedArmed else { return }
+                    if self.longPress.numberOfTouches == 0 || (self.longPress.state != .began && self.longPress.state != .changed) {
+                        self.abortSpeedIfActive()
+                    }
+                }
+            }
             tap.addTarget(self, action: #selector(handleTap))
             tap.delegate = self
             tap.cancelsTouchesInView = false
@@ -1623,6 +1647,12 @@ struct PlayerTouchCatcher: UIViewRepresentable {
             }
             lastTap = (now, x)
             onTap()
+        }
+
+        func abortSpeedIfActive() {
+            guard speedArmed else { return }
+            speedArmed = false
+            onSpeedEnded()
         }
 
         @objc private func handleLongPress(_ g: UILongPressGestureRecognizer) {
@@ -1716,6 +1746,7 @@ struct PlayerTouchCatcher: UIViewRepresentable {
 
     final class CatcherView: UIView {
         var onWindowChanged: ((UIWindow?) -> Void)?
+        var onTouchesEndedOrCancelled: (() -> Void)?
         override func didMoveToWindow() { super.didMoveToWindow(); onWindowChanged?(window) }
         var edgeBackWidth: CGFloat = 36
 
@@ -1724,6 +1755,23 @@ struct PlayerTouchCatcher: UIViewRepresentable {
             if point.x < edgeBackWidth { return nil }
             guard self.point(inside: point, with: event) else { return nil }
             return self
+        }
+
+        private func notifyIfAllTouchesEnded(_ event: UIEvent?) {
+            let remaining = event?.allTouches?.contains {
+                $0.view === self && $0.phase != .ended && $0.phase != .cancelled
+            } ?? false
+            if !remaining { onTouchesEndedOrCancelled?() }
+        }
+
+        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesEnded(touches, with: event)
+            notifyIfAllTouchesEnded(event)
+        }
+
+        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+            super.touchesCancelled(touches, with: event)
+            notifyIfAllTouchesEnded(event)
         }
     }
 }

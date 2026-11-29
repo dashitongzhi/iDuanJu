@@ -82,7 +82,8 @@ actor HGAccountCloud {
         guard let url = URL(string: Self.base + path + "?" + signature.query) else {
             throw HGAccountCloudError.invalidResponse
         }
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.assumesHTTP3Capable = false
         request.httpMethod = body == nil ? "GET" : "POST"
         if body != nil { request.httpBody = bytes }
         for (key, value) in signature.headers { request.setValue(value, forHTTPHeaderField: key) }
@@ -92,8 +93,33 @@ actor HGAccountCloud {
         request.setValue("cn", forHTTPHeaderField: "X-Tt-Store-Region")
         request.setValue("did", forHTTPHeaderField: "X-Tt-Store-Region-Src")
         request.setValue(cookie, forHTTPHeaderField: "Cookie")
-        let (data, response) = try await network.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+
+        var lastError: Error?
+        var data = Data()
+        var status = 0
+        for attempt in 0..<2 {
+            try Task.checkCancellation()
+            do {
+                let (d, response) = try await network.data(for: request)
+                data = d
+                status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if attempt == 0 && (500...599).contains(status) {
+                    try? await Task.sleep(for: .milliseconds(400))
+                    continue
+                }
+                lastError = nil
+                break
+            } catch let urlErr as URLError where attempt == 0 && [
+                URLError.Code.timedOut, .networkConnectionLost, .cannotConnectToHost,
+                .cannotFindHost, .notConnectedToInternet, .dnsLookupFailed
+            ].contains(urlErr.code) {
+                lastError = urlErr
+                try? await Task.sleep(for: .milliseconds(400))
+            } catch {
+                throw error
+            }
+        }
+        if let lastError { throw lastError }
         if status == 401 { throw HGAccountCloudError.expired }
         if status == 429 { throw HGAccountCloudError.unavailable("红果限制了同步请求，请稍后再试") }
         guard status == 200, !data.isEmpty else {
@@ -160,23 +186,35 @@ actor HGAccountCloud {
             let next = Int(J.str(data["next_offset"])) ?? 0
             offset = next > offset && next < 10_000_000 ? next : offset + 500
         }
-        try checkDeadline()
-        let packet = try await json("/bookshelf/video/list/v", query: [("target_user_id", uid)])
-        let data = J.dict(packet["data"])
-        guard !J.bool(data["has_more"]), let rows = data["video_shelf_info"] as? [[String: Any]] else {
-            throw HGAccountCloudError.invalidResponse
-        }
         var favorites: [HGSeries] = []
         var seen = Set<String>()
-        for row in rows {
-            let sid = J.firstNonEmpty(J.str(row["series_id_str"]), J.str(row["series_id"]))
-            guard Self.validID(sid) else { throw HGAccountCloudError.invalidResponse }
-            guard seen.insert(sid).inserted else { continue }
-            let key = "hongguo:" + sid
-            var series = progress[key]?.series ?? known[key] ?? HGSeries(seriesId: sid, title: "", cover: "")
-            if series.title.isEmpty { series.title = J.firstNonEmpty(J.str(row["series_name"]), J.str(row["book_name"]), Self.placeholder) }
-            if series.cover.isEmpty { series.cover = J.firstNonEmpty(J.str(row["cover_url"]), J.str(row["thumb_url"])) }
-            favorites.append(series)
+        var shelfOffset = 0
+        for _ in 0..<10 {
+            try checkDeadline()
+            var shelfQuery = [("target_user_id", uid)]
+            if shelfOffset > 0 { shelfQuery.append(("offset", String(shelfOffset))) }
+            let packet = try await json("/bookshelf/video/list/v", query: shelfQuery)
+            let data = J.dict(packet["data"])
+            guard let rows = data["video_shelf_info"] as? [[String: Any]] else {
+                throw HGAccountCloudError.invalidResponse
+            }
+            var added = 0
+            for row in rows {
+                let sid = J.firstNonEmpty(J.str(row["series_id_str"]), J.str(row["series_id"]))
+                guard Self.validID(sid) else { throw HGAccountCloudError.invalidResponse }
+                guard seen.insert(sid).inserted else { continue }
+                added += 1
+                let key = "hongguo:" + sid
+                var series = progress[key]?.series ?? known[key] ?? HGSeries(seriesId: sid, title: "", cover: "")
+                if series.title.isEmpty { series.title = J.firstNonEmpty(J.str(row["series_name"]), J.str(row["book_name"]), Self.placeholder) }
+                if series.cover.isEmpty { series.cover = J.firstNonEmpty(J.str(row["cover_url"]), J.str(row["thumb_url"])) }
+                favorites.append(series)
+            }
+            guard J.bool(data["has_more"]), !rows.isEmpty, added > 0 else { break }
+            let next = Int(J.str(data["next_offset"])) ?? 0
+            let nextOffset = next > shelfOffset ? next : (shelfOffset + rows.count)
+            guard nextOffset > shelfOffset else { break }
+            shelfOffset = nextOffset
         }
         // Membership is authoritative even when card metadata cannot be refreshed.
         var cards = Dictionary((favorites + progress.values.map(\.series)).map { ($0.id, $0) },
@@ -208,27 +246,48 @@ actor HGAccountCloud {
         // The history list carries the video ID and seek time. Accept a newer
         // progress row only if it supplies a complete matching position.
         let ids = cards.values.compactMap { UInt64($0.seriesId) }.sorted()
-        for start in stride(from: 0, to: ids.count, by: 200) {
+        let batches = stride(from: 0, to: ids.count, by: 200).map { start in
+            Array(ids[start..<min(start + 200, ids.count)])
+        }
+        for groupStart in stride(from: 0, to: batches.count, by: 4) {
             try checkDeadline()
-            let batch = Array(ids[start..<min(start + 200, ids.count)])
-            let packet = try await json("/read_progress/get/v", body: ["book_ids": ["2": batch]])
-            let nested = J.dict(packet["data"])
-            guard let rows = (packet["video_data"] ?? nested["video_data"]) as? [[String: Any]]
-            else { throw HGAccountCloudError.invalidResponse }
-            for row in rows {
-                let sid = J.firstNonEmpty(J.str(row["series_id_str"]), J.str(row["series_id"]))
-                let key = "hongguo:" + sid
-                let stamp = J.double(row["last_watch_time"])
-                let index = Int(J.str(row["vid_index"])) ?? 0
-                let vid = J.firstNonEmpty(J.str(row["item_id"]), J.str(row["vid_str"]), J.str(row["vid"]))
-                let pos = Double(J.str(row["current_play_time"])).map { $0 / 1000 }
-                guard let card = cards[key], validPosition(pos), Self.validID(vid), let pos,
-                      stamp.isFinite, stamp > 0, (1...10000).contains(index)
-                else { continue }
-                let date = Date(timeIntervalSince1970: stamp > 100_000_000_000 ? stamp / 1000 : stamp)
-                if progress[key].map({ $0.updatedAt >= date }) != true {
-                    progress[key] = WatchProgress(series: card, episodeIndex: index - 1, episodeNumber: index,
-                        episodeID: vid, seconds: pos, duration: 0, updatedAt: date)
+            let groupBatches = Array(batches[groupStart..<min(groupStart + 4, batches.count)])
+            let collected: [[[String: Any]]] = try await withThrowingTaskGroup(of: [[String: Any]].self) { group in
+                for batch in groupBatches {
+                    group.addTask {
+                        do {
+                            let packet = try await self.json("/read_progress/get/v", body: ["book_ids": ["2": batch]])
+                            let nested = J.dict(packet["data"])
+                            return (packet["video_data"] ?? nested["video_data"]) as? [[String: Any]] ?? []
+                        } catch HGAccountCloudError.expired {
+                            throw HGAccountCloudError.expired
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            return []
+                        }
+                    }
+                }
+                var allRows: [[[String: Any]]] = []
+                for try await rows in group { allRows.append(rows) }
+                return allRows
+            }
+            for rows in collected {
+                for row in rows {
+                    let sid = J.firstNonEmpty(J.str(row["series_id_str"]), J.str(row["series_id"]))
+                    let key = "hongguo:" + sid
+                    let stamp = J.double(row["last_watch_time"])
+                    let index = Int(J.str(row["vid_index"])) ?? 0
+                    let vid = J.firstNonEmpty(J.str(row["item_id"]), J.str(row["vid_str"]), J.str(row["vid"]))
+                    let pos = Double(J.str(row["current_play_time"])).map { $0 / 1000 }
+                    guard let card = cards[key], validPosition(pos), Self.validID(vid), let pos,
+                          stamp.isFinite, stamp > 0, (1...10000).contains(index)
+                    else { continue }
+                    let date = Date(timeIntervalSince1970: stamp > 100_000_000_000 ? stamp / 1000 : stamp)
+                    if progress[key].map({ $0.updatedAt >= date }) != true {
+                        progress[key] = WatchProgress(series: card, episodeIndex: index - 1, episodeNumber: index,
+                            episodeID: vid, seconds: pos, duration: 0, updatedAt: date)
+                    }
                 }
             }
         }

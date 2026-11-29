@@ -135,6 +135,7 @@ final class LibraryStore: ObservableObject {
 
     /// The player closed or the app went to the background: make the latest samples visible and durable.
     func flush() {
+        if HGAccountSync.shared.active { HGAccountSync.shared.flush() }
         guard !live.isEmpty || persistTask != nil else { return }
         publish()
         saveProgress()

@@ -61,4 +61,19 @@ final class HGAccountSyncTests: XCTestCase {
         XCTAssertEqual(progress.seconds, 80.25)
         XCTAssertEqual(progress.updatedAt.timeIntervalSince1970, 1_795_161_600)
     }
+
+    func testCloudValidIDAndNewerPendingMerge() {
+        XCTAssertTrue(HGAccountCloud.validID("7704261333029489688"))
+        XCTAssertFalse(HGAccountCloud.validID("v1_abc123"))
+        XCTAssertFalse(HGAccountCloud.validID(""))
+
+        var state = HGAccountSync.State()
+        let newerLocal = watch(300, episode: 5)
+        let olderCloud = watch(200, episode: 3)
+        state.progress[drama.id] = newerLocal
+        state.pendingProgress[drama.id] = newerLocal
+        state.merge(.init(favorites: [], progress: [drama.id: olderCloud]))
+        XCTAssertEqual(state.progress[drama.id], newerLocal)
+        XCTAssertEqual(state.pendingProgress[drama.id], newerLocal)
+    }
 }

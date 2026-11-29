@@ -59,8 +59,12 @@ final class HGAccountSync {
     @ObservationIgnored private var login: Task<Void, Never>?
     @ObservationIgnored private var sync: Task<Void, Never>?
     @ObservationIgnored private var scheduled: Task<Void, Never>?
+    @ObservationIgnored private var diskPersistTask: Task<Void, Never>?
     @ObservationIgnored private var cloud: HGAccountCloud?
     @ObservationIgnored private var generation = UUID()
+    @ObservationIgnored private var needsFollowupWrite = false
+    @ObservationIgnored private var diskDirty = false
+    @ObservationIgnored private var diskWriteSeq: UInt64 = 0
     private var lastAttempt = Date.distantPast
     private static let keychainService = "com.local.STV.hongguo-account.v1"
 
@@ -137,6 +141,9 @@ final class HGAccountSync {
         login?.cancel(); login = nil
         sync?.cancel(); sync = nil
         scheduled?.cancel(); scheduled = nil
+        diskPersistTask?.cancel(); diskPersistTask = nil
+        needsFollowupWrite = false
+        diskDirty = false
         session = nil
         cloud = nil
         state = State()
@@ -170,7 +177,10 @@ final class HGAccountSync {
         next.progress[progress.id] = progress
         next.pendingProgress[progress.id] = progress
         next.hiddenHistory[progress.id] = nil
-        persist(next)
+        state = next
+        diskDirty = true
+        diskWriteSeq &+= 1
+        persistSoon()
         scheduleWrite()
     }
 
@@ -185,11 +195,59 @@ final class HGAccountSync {
     }
 
     private func scheduleWrite() {
-        guard state.writes, scheduled == nil else { return }
+        guard state.writes else { return }
+        if syncing {
+            needsFollowupWrite = true
+            return
+        }
+        guard scheduled == nil else { return }
         scheduled = Task {
-            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
             scheduled = nil
-            refresh()
+            flushWrites()
+        }
+    }
+
+    func flush() {
+        guard active else { return }
+        diskPersistTask?.cancel()
+        diskPersistTask = nil
+        if diskDirty {
+            persist(state)
+        }
+        if state.writes && pending > 0 {
+            flushWrites()
+        }
+    }
+
+    func flushWrites() {
+        guard let cloud, active, state.writes, pending > 0 else { return }
+        if syncing {
+            needsFollowupWrite = true
+            return
+        }
+        scheduled?.cancel()
+        scheduled = nil
+        syncing = true
+        error = nil
+        let attempt = generation
+        sync = Task {
+            defer {
+                if self.generation == attempt {
+                    self.syncing = false
+                    self.sync = nil
+                    if self.needsFollowupWrite && self.state.writes && self.pending > 0 {
+                        self.needsFollowupWrite = false
+                        self.flushWrites()
+                    }
+                }
+            }
+            do {
+                try await self.uploadPending(cloud: cloud, attempt: attempt)
+            } catch is CancellationError {
+            } catch {
+                if self.generation == attempt, !Task.isCancelled { self.error = Self.safeMessage(error) }
+            }
         }
     }
 
@@ -207,7 +265,14 @@ final class HGAccountSync {
         let attempt = generation
         sync = Task {
             defer {
-                if self.generation == attempt { self.syncing = false; self.sync = nil }
+                if self.generation == attempt {
+                    self.syncing = false
+                    self.sync = nil
+                    if self.needsFollowupWrite && self.state.writes && self.pending > 0 {
+                        self.needsFollowupWrite = false
+                        self.flushWrites()
+                    }
+                }
             }
             do {
                 let records = self.state.favorites + self.state.progress.values.map(\.series)
@@ -220,29 +285,7 @@ final class HGAccountSync {
                 next.lastSync = Date()
                 self.persist(next)
                 if self.state.writes {
-                    // Recheck pending versions after every await so an old confirmation cannot erase a newer change.
-                    for (id, edit) in self.state.pendingFavorites.sorted(by: { $0.key < $1.key }) {
-                        try Task.checkCancellation()
-                        guard self.generation == attempt, self.state.pendingFavorites[id] == edit else { continue }
-                        try await cloud.writeFavorite(edit.series, enabled: edit.enabled)
-                        guard self.generation == attempt else { return }
-                        if self.state.pendingFavorites[id] == edit {
-                            var update = self.state
-                            update.pendingFavorites[id] = nil
-                            self.persist(update)
-                        }
-                    }
-                    for (id, progress) in self.state.pendingProgress.sorted(by: { $0.key < $1.key }) {
-                        try Task.checkCancellation()
-                        guard self.generation == attempt, self.state.pendingProgress[id] == progress else { continue }
-                        try await cloud.writeProgress(progress)
-                        guard self.generation == attempt else { return }
-                        if self.state.pendingProgress[id] == progress {
-                            var update = self.state
-                            update.pendingProgress[id] = nil
-                            self.persist(update)
-                        }
-                    }
+                    try await self.uploadPending(cloud: cloud, attempt: attempt)
                 }
             } catch is CancellationError {
             } catch {
@@ -251,13 +294,67 @@ final class HGAccountSync {
         }
     }
 
+    private func uploadPending(cloud: HGAccountCloud, attempt: UUID) async throws {
+        // Recheck pending versions after every await so an old confirmation cannot erase a newer change.
+        for (id, edit) in self.state.pendingFavorites.sorted(by: { $0.key < $1.key }) {
+            try Task.checkCancellation()
+            guard self.generation == attempt, self.state.pendingFavorites[id] == edit else { continue }
+            do {
+                try await cloud.writeFavorite(edit.series, enabled: edit.enabled)
+            } catch HGAccountCloudError.invalidResponse {
+                // Drop malformed/un-uploadable item instead of blocking future syncs.
+            }
+            guard self.generation == attempt else { return }
+            if self.state.pendingFavorites[id] == edit {
+                var update = self.state
+                update.pendingFavorites[id] = nil
+                self.persist(update)
+            }
+        }
+        for (id, progress) in self.state.pendingProgress.sorted(by: { $0.key < $1.key }) {
+            try Task.checkCancellation()
+            guard self.generation == attempt, self.state.pendingProgress[id] == progress else { continue }
+            do {
+                try await cloud.writeProgress(progress)
+            } catch HGAccountCloudError.invalidResponse {
+                // Drop malformed/un-uploadable item (e.g. non-numeric episode ID) instead of poisoning the queue.
+            }
+            guard self.generation == attempt else { return }
+            if self.state.pendingProgress[id] == progress {
+                var update = self.state
+                update.pendingProgress[id] = nil
+                self.persist(update)
+            }
+        }
+    }
+
+    private func persistSoon() {
+        guard diskPersistTask == nil, let uid = session?.auth.uid else { return }
+        let attempt = generation
+        let seq = diskWriteSeq
+        diskPersistTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            guard let self, self.generation == attempt else { return }
+            self.diskPersistTask = nil
+            let snapshot = self.state
+            let encoded = await Task.detached(priority: .utility) { try? JSONEncoder().encode(snapshot) }.value
+            guard self.generation == attempt, let encoded else { return }
+            UserDefaults.standard.set(encoded, forKey: Self.libraryKey(uid))
+            if self.diskWriteSeq == seq { self.diskDirty = false }
+        }
+    }
+
     private func persist(_ next: State) {
+        diskPersistTask?.cancel()
+        diskPersistTask = nil
+        diskWriteSeq &+= 1
         guard let uid = session?.auth.uid, let bytes = try? JSONEncoder().encode(next) else {
             error = HGAccountCloudError.storage.localizedDescription
             return
         }
         UserDefaults.standard.set(bytes, forKey: Self.libraryKey(uid))
         state = next
+        diskDirty = false
     }
 
     private static func libraryKey(_ uid: String) -> String { "stv.hg.account.library." + uid }

@@ -553,26 +553,30 @@ struct EpisodesPopover: View {
     private func grid(_ ranges: [EpisodeRange], columns: [GridItem], label: @escaping (Int) -> String) -> some View {
         let r = ranges.indices.contains(group) ? ranges[group] : EpisodeRange(0, max(0, episodes.count - 1))
         let range = Array(r.start...max(r.start, min(r.end, episodes.count - 1)))
-        return ScrollView {
-            LazyVGrid(columns: columns, spacing: 8) {
-                ForEach(reversed ? range.reversed() : range, id: \.self) { i in
-                    let on = i == current
-                    Button { onPick(i) } label: {
-                        Text(label(i)).font(.system(size: style == .numbers ? 15 : 13, weight: .semibold).monospacedDigit())
-                            .lineLimit(style == .numbers ? 1 : 2).minimumScaleFactor(0.7).allowsTightening(true)
-                            .multilineTextAlignment(.center).padding(.horizontal, 4)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(Color.white.opacity(on ? 0.20 : 0.08), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                            .overlay(alignment: .topTrailing) { if on { Circle().fill(STVTheme.accent).frame(width: 5, height: 5).padding(6) } }
-                            .foregroundStyle(on ? STVTheme.accent : .white)
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 8) {
+                    ForEach(reversed ? range.reversed() : range, id: \.self) { i in
+                        let on = i == current
+                        Button { onPick(i) } label: {
+                            Text(label(i)).font(.system(size: style == .numbers ? 15 : 13, weight: .semibold).monospacedDigit())
+                                .lineLimit(style == .numbers ? 1 : 2).minimumScaleFactor(0.7).allowsTightening(true)
+                                .multilineTextAlignment(.center).padding(.horizontal, 4)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color.white.opacity(on ? 0.20 : 0.08), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                                .overlay(alignment: .topTrailing) { if on { Circle().fill(STVTheme.accent).frame(width: 5, height: 5).padding(6) } }
+                                .foregroundStyle(on ? STVTheme.accent : .white)
+                        }
+                        .buttonStyle(PressScale())
+                        .accessibilityIdentifier("player.ep.\(episodes[i].ep)")
+                        .accessibilityAddTraits(on ? .isSelected : [])
+                        .id(i)
                     }
-                    .buttonStyle(PressScale())
-                    .accessibilityIdentifier("player.ep.\(episodes[i].ep)")
-                    .accessibilityAddTraits(on ? .isSelected : [])
                 }
             }
+            .scrollIndicators(.hidden)
+            .onAppear { proxy.scrollTo(current, anchor: .center) }
         }
-        .scrollIndicators(.hidden)
     }
 
     private var rows: some View {
