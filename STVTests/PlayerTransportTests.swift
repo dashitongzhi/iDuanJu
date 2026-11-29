@@ -292,6 +292,26 @@ import AVKit
         XCTAssertEqual(LayoutMetrics.episodeMinCellWidth(for: 999), 58)
         XCTAssertEqual(LayoutMetrics.episodeMinCellWidth(for: 1000), 68)
     }
+
+    func testUpstreamV1647CoreFixes() async throws {
+        XCTAssertEqual(FeedDriftMath.offset(feedY: 500, index: 0, page: 800, active: false), 0)
+        XCTAssertEqual(FeedDriftMath.offset(feedY: 900, index: 1, page: 800, active: true), -100)
+
+        let m = try JSONDecoder().decode(PluginManifest.Integrity.self, from: Data("\"sha256-test\"".utf8))
+        XCTAssertEqual(m.hash, "sha256-test")
+
+        let e = TestPlayerEngine()
+        let co = coordinator(e); defer { co.teardown() }
+        co.select(0); try await ready(co, 0)
+        co.handlePiPWillStart()
+        XCTAssertTrue(co.pipActive)
+        XCTAssertTrue(co.handlePiPRestoreUI(matchesController: true))
+        XCTAssertTrue(co.restoringPiP)
+        co.handlePiPDidStop()
+        XCTAssertFalse(co.pipActive)
+        XCTAssertFalse(co.restoringPiP)
+        XCTAssertFalse(co.paused)
+    }
 }
 
 @MainActor private final class TestPlayerEngine: PlayerEngine {

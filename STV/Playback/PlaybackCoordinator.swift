@@ -226,6 +226,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private var nextPrepared = false
     /// A seek in flight: ticks keep showing the target until the core gets there, so the knob never jumps back.
     private var seekHold: (target: Double, until: CFTimeInterval)?
+    /// Serialized seek loop so rapid scrubber taps coalesce cleanly instead of firing overlapping core seeks.
+    private var seekTask: Task<Void, Never>?
+    private var pendingSeekTarget: Double?
     private var pipIdentity: ObjectIdentifier?
     private var timer: Timer?
     private var sharedCommandsRegistered = false
@@ -283,11 +286,18 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private var nowPlaying: MPNowPlayingSession?
     @Published private(set) var pipActive = false
     @Published var pipError: String?
-    private var restoringPiP = false
+    @Published private(set) var restoringPiP = false
+    /// Short post-PiP-stop grace window so a late AVKit `rate = 0` notification right after restore cannot pause playback.
+    private var pipRestoreGraceUntil: Date = .distantPast
+    /// True if `didEnterBackground()` auto-paused before an automatic PiP start callback arrived.
+    private var pausedByBackground = false
     private var backgrounded = false
     @Published private var interrupted = false
     private var recoverInterruptedTransport = false
     private var audioSessionActive = false
+    /// Active coordinators currently owning the shared `AVAudioSession` so an exiting player's `onDisappear`
+    /// teardown cannot deactivate the session out from under a newly mounted player.
+    static var activeAudioOwners: Set<ObjectIdentifier> = []
     private var continuePiP = false
     private let suppliedEngine: PlayerEngine?
     private let sourceResolver: ((Int) async throws -> Source)?
@@ -367,6 +377,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     }
 
     private func activateAudioSession() {
+        Self.activeAudioOwners.insert(ObjectIdentifier(self))
         guard !audioSessionActive else { return }
         do {
             let session = AVAudioSession.sharedInstance()
@@ -382,6 +393,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         guard !teardownCompleted else { return }
         teardownCompleted = true
         activation = UUID()
+        seekTask?.cancel()
+        seekTask = nil
+        pendingSeekTarget = nil
         watchdog?.cancel()
         watchdog = nil
         sleepTimerTask?.cancel()
@@ -439,8 +453,11 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         telemetry.prebuffer = nil
         externalSubtitles.clear()
         LibraryStore.shared.flush()
+        Self.activeAudioOwners.remove(ObjectIdentifier(self))
         if audioSessionActive {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            if Self.activeAudioOwners.isEmpty {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
             audioSessionActive = false
         }
     }
@@ -571,8 +588,18 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
         guard controller === pip else { return }
+        handlePiPWillStart()
+    }
+
+    func handlePiPWillStart() {
+        restoringPiP = false
+        pipRestoreGraceUntil = .distantPast
         pipActive = true
         engine.setPiPActive(true)
+        if pausedByBackground {
+            pausedByBackground = false
+            setPaused(false)
+        }
     }
 
     func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
@@ -585,13 +612,26 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     func pictureInPictureController(_ controller: AVPictureInPictureController,
                                     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completion: @escaping (Bool) -> Void) {
+        completion(handlePiPRestoreUI(matchesController: controller === pip))
+    }
+
+    @discardableResult
+    func handlePiPRestoreUI(matchesController: Bool = true) -> Bool {
         restoringPiP = true
-        completion(controller === pip && observer != nil)
+        pipActive = false
+        return matchesController && observer != nil
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
         guard controller === pip else { return }
+        handlePiPDidStop()
+    }
+
+    func handlePiPDidStop() {
+        let wasRestoring = restoringPiP
         pipActive = false
+        restoringPiP = false
+        clockAnchor = nil
         // A software source or fallback can replace the PiP content during an episode load.
         // That stop belongs to the handover, not to the user pressing the close button.
         if continuePiP {
@@ -600,10 +640,19 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             if readyIndex != nil { refreshPiP() }
         } else {
             engine.setPiPActive(false)
-            if !restoringPiP { setPaused(true) }
-            else { resumeIfRequested() }
+            if !wasRestoring {
+                setPaused(true)
+            } else {
+                pipRestoreGraceUntil = Date().addingTimeInterval(0.35)
+                resumeIfRequested()
+                let token = activation
+                Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard let self, self.activation == token, !self.backgrounded else { return }
+                    self.resumeIfRequested()
+                }
+            }
         }
-        restoringPiP = false
     }
 
     func didEnterBackground() {
@@ -611,11 +660,26 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         save(force: true)
         LibraryStore.shared.flush()
         if !pipActive && !continuePiP && pip?.isPictureInPictureActive != true && !paused {
+            pausedByBackground = true
             setPaused(true)
+        } else {
+            pausedByBackground = false
+        }
+    }
+
+    /// Fires before the foreground frame is composited so the inline player never flashes the PiP placeholder pill.
+    func willEnterForeground() {
+        pausedByBackground = false
+        if pip?.isPictureInPictureActive == true || pipActive {
+            continuePiP = false
+            restoringPiP = true
+            pipActive = false
         }
     }
 
     func didBecomeActive() {
+        clockAnchor = nil
+        pausedByBackground = false
         guard backgrounded else { return }
         backgrounded = false
         audioSessionActive = false
@@ -632,6 +696,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
             guard let self, self.activation == token, !self.backgrounded else { return }
+            if self.restoringPiP, self.pip?.isPictureInPictureActive != true {
+                self.restoringPiP = false
+            }
             self.resumeIfRequested()
         }
     }
@@ -756,6 +823,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         save(force: true)
         let token = UUID()
         activation = token
+        seekTask?.cancel()
+        seekTask = nil
+        pendingSeekTarget = nil
         watchdog?.cancel()
         started = false
         steady = 0
@@ -808,6 +878,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 if series.source.isDynamic { armWatchdog(i, src: src, token: token) }
                 let container = await self.container(of: src, stream: chosen[i])
                 guard activation == token else { return }
+                // Activate the playback audio session BEFORE initializing MPV (`ao=audiounit`) or loading/seeking
+                // an AVPlayerItem at `start > 0` (e.g. resuming from Favorites/History) so audio routing is live.
+                activateAudioSession()
                 let next = chooseEngine(i, src, container)
                 switchEngine(to: next)
                 audioOptions = []; subtitleOptions = []; audioSelected = nil; subtitleSelected = nil
@@ -1384,7 +1457,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         } else { recoverInterruptedTransport = false }
         wantsPlayback = !value
         transportPaused = value
-        if value { continuePiP = false }
+        if value {
+            pipRestoreGraceUntil = .distantPast
+            continuePiP = false
+        }
         if value {
             engine.pause()
             save(force: true)
@@ -1410,6 +1486,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private func bindTransportRequests(_ target: PlayerEngine) {
         target.onPlaybackRequested = { [weak self, weak target] playing in
             guard let self, let target, self.engine === target, !self.restoringPiP else { return }
+            if !playing, Date() < self.pipRestoreGraceUntil {
+                self.resumeIfRequested()
+                return
+            }
             guard self.readyIndex != nil else {
                 // nothing of the current episode is open yet: what the core holds is the one before
                 if playing { target.pause() }
@@ -1463,13 +1543,38 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     func seek(fraction: Double) {
         guard duration > 0, !isLive else { return }
         let f = min(1, max(0, fraction))
-        let target = duration * f
+        let target = max(0, min(duration, duration * f))
         clock.scrubPreview = nil
         clock.update { $0.time = target }
         clockAnchor = (target, CACurrentMediaTime(), target)
         seekHold = (target, CACurrentMediaTime() + 2.5)
-        Task { await engine.seek(to: target) }
+        enqueueSeek(to: target)
         updatePrefetch(at: target, force: true)
+    }
+
+    /// Coalesces rapid scrubber taps so at most one engine seek is in flight at a time, preventing
+    /// CoreMedia / AudioUnit audio-renderer drops caused by overlapping cancelled seeks.
+    private func enqueueSeek(to target: Double) {
+        pendingSeekTarget = target
+        guard seekTask == nil else { return }
+        let token = activation
+        seekTask = Task { @MainActor [weak self] in
+            defer { self?.seekTask = nil }
+            while let self, let nextTarget = self.pendingSeekTarget {
+                self.pendingSeekTarget = nil
+                guard self.activation == token, self.readyIndex != nil else { return }
+                let eng = self.engine
+                await eng.seek(to: nextTarget)
+                guard !Task.isCancelled, self.activation == token, self.engine === eng else { return }
+                if self.pendingSeekTarget == nil, self.wantsPlayback, !self.interrupted {
+                    self.activateAudioSession()
+                    eng.muted = self.muted
+                    if eng.isPaused && !eng.isWaiting {
+                        self.play()
+                    }
+                }
+            }
+        }
     }
 
     /// Live preview while scrubbing: updates `clock.scrubPreview` continuously and seeks locally cached
