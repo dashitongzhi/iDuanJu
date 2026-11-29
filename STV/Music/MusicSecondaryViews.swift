@@ -544,6 +544,30 @@ enum MusicWebLoginGuard {
       } catch (e) {}
     })();
     """
+
+    static let desktopScrollViewportScript: String = """
+    (function() {
+      try {
+        var meta = document.querySelector('meta[name="viewport"]');
+        if (!meta) {
+          meta = document.createElement('meta');
+          meta.setAttribute('name', 'viewport');
+          (document.head || document.documentElement).appendChild(meta);
+        }
+        meta.setAttribute('content', 'width=1200, user-scalable=yes');
+      } catch (e) {}
+      try {
+        var id = 'idj-desktop-scroll-fix';
+        var style = document.getElementById(id);
+        if (!style) {
+          style = document.createElement('style');
+          style.id = id;
+          style.textContent = 'html, body { overflow-x: auto !important; overflow-y: auto !important; touch-action: pan-x pan-y pinch-zoom !important; }';
+          (document.head || document.documentElement).appendChild(style);
+        }
+      } catch (e) {}
+    })();
+    """
 }
 
 struct MusicSourceLoginSheet: View {
@@ -600,6 +624,7 @@ struct MusicSourceLoginSheet: View {
     @State private var webReloadTick: Int = 0
     @State private var webHomeTick: Int = 0
     @State private var webCheckCookieTick: Int = 0
+    @State private var webFitDesktop: Bool = true
 
     @State private var manualCookie: String = ""
 
@@ -665,6 +690,7 @@ struct MusicSourceLoginSheet: View {
             }
             .padding(.top, 4)
         }
+        .interactiveDismissDisabled(mode == .web)
         .onAppear {
             if mode == .qr { startQRFlow() }
         }
@@ -1184,6 +1210,16 @@ struct MusicSourceLoginSheet: View {
                 }
                 .buttonStyle(.plain)
 
+                Button { webFitDesktop.toggle() } label: {
+                    Text(webFitDesktop ? "适配" : "100%")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(webFitDesktop ? YMTheme.accent(scheme) : YMTheme.fg(scheme))
+                        .padding(.horizontal, 9)
+                        .frame(height: 28)
+                        .background(Capsule().fill(YMTheme.fill(scheme)))
+                }
+                .buttonStyle(.plain)
+
                 Button { webHomeTick += 1 } label: {
                     Text("登录页")
                         .font(.system(size: 11, weight: .semibold))
@@ -1214,6 +1250,7 @@ struct MusicSourceLoginSheet: View {
 
             MusicLoginWebView(
                 kind: sourcePref.kind,
+                fitDesktop: webFitDesktop,
                 backTick: webBackTick,
                 reloadTick: webReloadTick,
                 homeTick: webHomeTick,
@@ -1528,8 +1565,37 @@ struct MusicSourceLoginSheet: View {
     }
 }
 
+private final class FitDesktopWebView: WKWebView {
+    var fitDesktop = true {
+        didSet {
+            guard fitDesktop != oldValue else { return }
+            lastAppliedTargetZoom = nil
+            applyTargetZoomIfNeeded()
+        }
+    }
+    private var lastBoundsWidth: CGFloat = 0
+    private var lastAppliedTargetZoom: CGFloat?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if abs(bounds.width - lastBoundsWidth) > 1 {
+            lastBoundsWidth = bounds.width
+            applyTargetZoomIfNeeded()
+        }
+    }
+
+    private func applyTargetZoomIfNeeded() {
+        guard bounds.width > 0 else { return }
+        let targetZoom: CGFloat = fitDesktop ? max(0.30, min(1.0, bounds.width / 1180.0)) : 1.0
+        if let prev = lastAppliedTargetZoom, abs(prev - targetZoom) < 0.005 { return }
+        lastAppliedTargetZoom = targetZoom
+        pageZoom = targetZoom
+    }
+}
+
 private struct MusicLoginWebView: UIViewRepresentable {
     let kind: MusicSourceKind
+    let fitDesktop: Bool
     let backTick: Int
     let reloadTick: Int
     let homeTick: Int
@@ -1543,26 +1609,36 @@ private struct MusicLoginWebView: UIViewRepresentable {
         Coordinator(kind: kind, onStatusChange: onStatusChange, onCookieCaptured: onCookieCaptured)
     }
 
-    func makeUIView(context: Context) -> WKWebView {
+    func makeUIView(context: Context) -> FitDesktopWebView {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .nonPersistent()
         cfg.defaultWebpagePreferences.preferredContentMode = .desktop
         cfg.preferences.javaScriptCanOpenWindowsAutomatically = true
+        cfg.ignoresViewportScaleLimits = true
         cfg.userContentController.addUserScript(
             WKUserScript(source: MusicWebLoginGuard.antiH5UserScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
         )
-        let web = WKWebView(frame: .zero, configuration: cfg)
+        cfg.userContentController.addUserScript(
+            WKUserScript(source: MusicWebLoginGuard.desktopScrollViewportScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+        )
+        let web = FitDesktopWebView(frame: .zero, configuration: cfg)
+        web.fitDesktop = fitDesktop
         web.navigationDelegate = context.coordinator
         web.uiDelegate = context.coordinator
         web.customUserAgent = MusicWebLoginGuard.desktopUserAgent
-        web.allowsBackForwardNavigationGestures = true
+        web.allowsBackForwardNavigationGestures = false
+        web.scrollView.isScrollEnabled = true
+        web.scrollView.bouncesZoom = true
+        web.scrollView.showsHorizontalScrollIndicator = true
+        web.scrollView.showsVerticalScrollIndicator = true
         context.coordinator.webView = web
         web.load(URLRequest(url: loginURL))
         context.coordinator.startPolling(web)
         return web
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {
+    func updateUIView(_ uiView: FitDesktopWebView, context: Context) {
+        uiView.fitDesktop = fitDesktop
         let c = context.coordinator
         if c.lastBackTick != backTick {
             c.lastBackTick = backTick
@@ -1662,6 +1738,7 @@ private struct MusicLoginWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            webView.evaluateJavaScript(MusicWebLoginGuard.desktopScrollViewportScript)
             inspectCookies(webView, manual: false)
         }
 

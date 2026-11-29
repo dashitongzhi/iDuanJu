@@ -204,6 +204,14 @@ final class MusicModuleTests: XCTestCase {
         XCTAssertEqual(proxyDict?["SOCKSEnable"] as? Int, 0)
     }
 
+    func testDesktopWebLoginViewportScriptAllowsScrollAndZoom() {
+        let script = MusicWebLoginGuard.desktopScrollViewportScript
+        XCTAssertTrue(script.contains("user-scalable=yes"))
+        XCTAssertTrue(script.contains("overflow-x: auto"))
+        XCTAssertTrue(script.contains("overflow-y: auto"))
+        XCTAssertTrue(script.contains("pinch-zoom"))
+    }
+
     @MainActor
     func testGlobalMiniBarStaysVisibleOnSecondaryPagesAndHidesOnlyInImmersiveSurfaces() {
         let engine = MusicPlayerEngine.shared
