@@ -143,23 +143,16 @@ extension HongguoClient {
 
     // MARK: fallback_api / key_seed
 
-    /// Inline video_list with decodable renditions → return directly; otherwise negotiate compatible H.264/HEVC via `fallback_api` (`codec_type=1/3`).
-    func materialize(_ vm: [String: Any], vid: String) async throws -> HGResolvedVideo {
-        let seed = Self.keySeed(vm)
-        let inlineResult = Self.hasInlineList(vm) ? Self.parseVideoModel(vm, vid: vid, keySeed: seed) : nil
-        if let inlineResult, !inlineResult.streams.isEmpty { return inlineResult }
-
-        let fb = Self.fallbackAPI(vm["fallback_api"])
-        guard !fb.isEmpty else { return inlineResult ?? Self.parseVideoModel(vm, vid: vid, keySeed: seed) }
+    /// Extract `fallback_api` request candidates (`codec_type=1`, `3`, `0`, then original URL) after validating trusted hosts.
+    static func fallbackCandidateURLs(_ fb: String) throws -> [URL] {
         guard let baseComponents = URLComponents(string: fb),
               let host = baseComponents.host?.lowercased(),
               baseComponents.scheme == "https" || baseComponents.scheme == "http",
               ["fqnovel.com", "snssdk.com", "bytedanceapi.com", "byteimg.com", "pstatp.com"].contains(where: { host == $0 || host.hasSuffix("." + $0) }) else {
             throw ProviderError.upstream("fallback_api 地址不受信任")
         }
-
         var candidateURLs: [URL] = []
-        for codec in ["1", "3"] {
+        for codec in ["1", "3", "0"] {
             var comps = baseComponents
             var items = (comps.queryItems ?? []).filter { $0.name != "codec_type" }
             items.append(URLQueryItem(name: "codec_type", value: codec))
@@ -167,6 +160,31 @@ extension HongguoClient {
             if let u = comps.url, !candidateURLs.contains(u) { candidateURLs.append(u) }
         }
         if let orig = baseComponents.url, !candidateURLs.contains(orig) { candidateURLs.append(orig) }
+        return candidateURLs
+    }
+
+    static func extractFallbackInfo(_ outer: [String: Any]) -> [String: Any]? {
+        let vi = J.dict(outer["video_info"])
+        var badCode = false
+        for c in [outer["code"] ?? outer["Code"], vi["code"] ?? vi["Code"]] where c != nil {
+            if J.int(c) != 0 { badCode = true; break }
+        }
+        if badCode { return nil }
+        let primaryData = J.dict(vi["data"])
+        if !primaryData.isEmpty { return primaryData }
+        let outerData = J.dict(outer["data"])
+        return hasInlineList(outerData) ? outerData : nil
+    }
+
+    /// Inline video_list with decodable renditions → return directly; otherwise negotiate compatible H.264/HEVC via `fallback_api` (`codec_type=1/3/0`).
+    func materialize(_ vm: [String: Any], vid: String) async throws -> HGResolvedVideo {
+        let seed = Self.keySeed(vm)
+        let inlineResult = Self.hasInlineList(vm) ? Self.parseVideoModel(vm, vid: vid, keySeed: seed) : nil
+        if let inlineResult, !inlineResult.streams.isEmpty { return inlineResult }
+
+        let fb = Self.fallbackAPI(vm["fallback_api"])
+        guard !fb.isEmpty else { return inlineResult ?? Self.parseVideoModel(vm, vid: vid, keySeed: seed) }
+        let candidateURLs = try Self.fallbackCandidateURLs(fb)
 
         var lastFallback = inlineResult
         for target in candidateURLs {
@@ -177,14 +195,7 @@ extension HongguoClient {
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 guard status == 200, !data.isEmpty else { continue }
                 let outer = try J.parse(data)
-                let vi = J.dict(outer["video_info"])
-                var badCode = false
-                for c in [outer["code"] ?? outer["Code"], vi["code"] ?? vi["Code"]] where c != nil {
-                    if J.int(c) != 0 { badCode = true; break }
-                }
-                if badCode { continue }
-                var info = J.dict(vi["data"])
-                guard !info.isEmpty else { continue }
+                guard var info = Self.extractFallbackInfo(outer) else { continue }
                 if info["video_duration"] == nil { info["video_duration"] = vm["video_duration"] }
                 if info["url_expire"] == nil { info["url_expire"] = vm["url_expire"] }
                 var r = Self.parseVideoModel(info, vid: vid, keySeed: Self.keySeed(info) ?? seed)

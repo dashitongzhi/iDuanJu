@@ -812,7 +812,7 @@ actor HongguoClient {
         var lastErr: Error = ProviderError.upstream("没有可用播放流")
 
         func tryIdentity(_ identity: HGPlayerIdentity) async throws -> HGResolvedVideo? {
-            let r: HGResolvedVideo
+            var r: HGResolvedVideo
             do {
                 r = try await resolvePreloadV5(vid, identity: identity)
             } catch is PlayerEmptyBody {
@@ -826,8 +826,44 @@ actor HongguoClient {
                 } else {
                     r = try await resolveVideoTabV5(vid, identity: identity)
                 }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let preloadErr {
+                do {
+                    r = try await resolveVideoTabV5(vid, identity: identity)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw preloadErr
+                }
             }
             if r.err == nil, !r.streams.isEmpty { return r }
+
+            if r.err == Self.byteVC2Only || r.streams.isEmpty {
+                let cfgLevel = HGProtocol.shared.current.preloadDeviceLevel
+                let preloadFallbacks: [(Int?, Bool)] = cfgLevel != 4 ? [(4, false), (4, true)] : [(nil, true)]
+                for (level, osPlayer) in preloadFallbacks {
+                    try Task.checkCancellation()
+                    if let cand = try? await resolvePreloadV5(vid, identity: identity, deviceLevel: level, useOSPlayer: osPlayer) {
+                        if cand.err == nil, !cand.streams.isEmpty {
+                            NSLog("[HG] byteVC2Only fallback preload ok vid=%@ level=%d os=%d streams=%d", vid, level ?? cfgLevel, osPlayer ? 1 : 0, cand.streams.count)
+                            return cand
+                        }
+                        r = cand
+                    }
+                }
+                if r.err == Self.byteVC2Only || r.streams.isEmpty {
+                    try Task.checkCancellation()
+                    if let cand = try? await resolveVideoTabV5(vid, identity: identity, deviceLevel: 4, useOSPlayer: true) {
+                        if cand.err == nil, !cand.streams.isEmpty {
+                            NSLog("[HG] byteVC2Only fallback video_tab ok vid=%@ streams=%d", vid, cand.streams.count)
+                            return cand
+                        }
+                        r = cand
+                    }
+                }
+            }
+
             lastErr = ProviderError.upstream(r.err ?? "没有可用播放流")
             return nil
         }
@@ -883,14 +919,14 @@ actor HongguoClient {
         throw lastErr
     }
 
-    private func resolvePreloadV5(_ vid: String, identity: HGPlayerIdentity) async throws -> HGResolvedVideo {
+    private func resolvePreloadV5(_ vid: String, identity: HGPlayerIdentity, deviceLevel: Int? = nil, useOSPlayer: Bool = false) async throws -> HGResolvedVideo {
         let cfg = HGProtocol.shared.current
         let rawBody = J.encodeSorted([
             "biz_param": [
-                "detail_page_version": 0, "device_level": cfg.preloadDeviceLevel,
+                "detail_page_version": 0, "device_level": deviceLevel ?? cfg.preloadDeviceLevel,
                 "disable_digg_stat": false, "disable_video_relate_book": false,
                 "need_all_video_definition": true, "need_mp4_align": false,
-                "use_os_player": false, "use_server_dns": false,
+                "use_os_player": useOSPlayer, "use_server_dns": false,
                 "video_platform": 1024,
             ] as [String: Any],
             "dr_scene": cfg.preloadDrScene,
@@ -949,11 +985,11 @@ actor HongguoClient {
         throw lastErr
     }
 
-    private func resolveVideoTabV5(_ vid: String, identity: HGPlayerIdentity) async throws -> HGResolvedVideo {
+    private func resolveVideoTabV5(_ vid: String, identity: HGPlayerIdentity, deviceLevel: Int? = nil, useOSPlayer: Bool = false) async throws -> HGResolvedVideo {
         let cfg = HGProtocol.shared.current
         let pairs = Self.v5BasePairs(identity) + [
-            ("video_id", vid), ("video_id_type", "0"), ("device_level", String(cfg.tabDeviceLevel)),
-            ("need_all_video_definition", "1"), ("need_mp4_align", "0"), ("use_os_player", "0"),
+            ("video_id", vid), ("video_id_type", "0"), ("device_level", String(deviceLevel ?? cfg.tabDeviceLevel)),
+            ("need_all_video_definition", "1"), ("need_mp4_align", "0"), ("use_os_player", useOSPlayer ? "1" : "0"),
             ("video_platform", "1024"), ("source", "0"), ("from_video_id", ""),
         ]
         let videoTabUA = "com.phoenix.read/73932 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"

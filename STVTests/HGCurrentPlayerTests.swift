@@ -144,4 +144,55 @@ final class HGCurrentPlayerTests: XCTestCase {
         let webURL = try XCTUnwrap(URL(string: webResolved.streams[0].url))
         XCTAssertEqual(webURL.scheme, "https")
     }
+
+    func testByteVC2ParseAndMaterializeFallback() throws {
+        let vc2Only: [String: Any] = [
+            "video_list": [
+                "video_1": [
+                    "codec_type": "bytevc2",
+                    "definition": "720p",
+                    "main_url": "https://example.com/v2.mp4",
+                    "gear_des_key": "0:MP4|1:encrypt|2:bytevc2|4:720p",
+                ]
+            ]
+        ]
+        let parsedOnlyVC2 = HongguoClient.parseVideoModel(vc2Only, vid: "123")
+        XCTAssertTrue(parsedOnlyVC2.streams.isEmpty)
+        XCTAssertEqual(parsedOnlyVC2.err, "该集仅返回 ByteVC2 编码，iOS 无法解码")
+
+        let mixed: [String: Any] = [
+            "video_list": [
+                "video_1": ["codec_type": "bytevc2", "definition": "1080p", "main_url": "https://example.com/v2.mp4"],
+                "video_2": ["codec_type": "bytevc1", "definition": "720p", "main_url": "https://example.com/h265.mp4"],
+                "video_3": ["codec_type": "h264", "definition": "720p", "main_url": "https://example.com/h264.mp4"],
+            ]
+        ]
+        let parsedMixed = HongguoClient.parseVideoModel(mixed, vid: "123")
+        XCTAssertNil(parsedMixed.err)
+        XCTAssertEqual(parsedMixed.streams.count, 2)
+        XCTAssertTrue(parsedMixed.streams.allSatisfy { $0.codec != "bytevc2" })
+        XCTAssertEqual(parsedMixed.streams.first?.codec, "h264")
+
+        let candidates = try HongguoClient.fallbackCandidateURLs("https://api5-normal-sinfonlinea.fqnovel.com/video/model?codec_type=2&vid=123")
+        let codecs = candidates.compactMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "codec_type" }?.value }
+        XCTAssertEqual(codecs, ["1", "3", "0", "2"])
+        XCTAssertThrowsError(try HongguoClient.fallbackCandidateURLs("https://evil.example.com/model?vid=123"))
+
+        let outerFallback: [String: Any] = [
+            "code": 0,
+            "data": ["video_list": ["video_1": ["codec_type": "h264", "main_url": "https://example.com/h264.mp4"]]],
+        ]
+        let extracted = try XCTUnwrap(HongguoClient.extractFallbackInfo(outerFallback))
+        XCTAssertTrue(HongguoClient.hasInlineList(extracted))
+    }
+
+    func testLiveByteVC2FallbackEpisode256() async throws {
+        await HongguoClient.shared.clearResolveCache()
+        let resolved = try await HongguoClient.shared.resolveFresh(vid: "7704261357574556696")
+        XCTAssertNil(resolved.err)
+        XCTAssertFalse(resolved.streams.isEmpty)
+        XCTAssertTrue(resolved.streams.allSatisfy { $0.codec != "bytevc2" })
+        let firstURL = try XCTUnwrap(URL(string: resolved.streams[0].url))
+        XCTAssertEqual(firstURL.scheme, "https")
+    }
 }
