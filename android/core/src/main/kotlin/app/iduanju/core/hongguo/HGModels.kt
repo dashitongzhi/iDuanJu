@@ -25,10 +25,25 @@ data class HGPlayLine(val id: String, val name: String, val episodes: List<HGEpi
 /** External subtitle delivered together with a stream (TVBox `subs`). */
 data class HGSubtitle(val name: String, val url: String, val language: String? = null, val format: String? = null)
 
-data class HGCelebrity(val id: String = "", val name: String = "", val avatar: String = "", val role: String = "", val intro: String = "")
+data class HGCelebrity(val id: String = "", val name: String = "", val avatar: String = "", val role: String = "", val intro: String = "", val pluginId: String? = null)
 
 data class HGActorProfile(val actor: HGCelebrity, val related: List<HGCelebrity>)
 data class HGActorWorks(val items: List<HGSeries>, val total: Int)
+
+/** Ordered read-only content block returned by idj1 plugins (`detail().blocks`). */
+sealed interface HGDetailBlock {
+    val id: String
+    data class Text(override val id: String, val text: String, val heading: Boolean = false) : HGDetailBlock
+    data class Image(override val id: String, val url: String, val caption: String? = null) : HGDetailBlock
+    data class Video(
+        override val id: String,
+        val url: String,
+        val format: String = "mp4",
+        val poster: String? = null,
+        val headers: Map<String, String> = emptyMap(),
+        val caption: String? = null,
+    ) : HGDetailBlock
+}
 
 data class HGSeriesDetail(
     var seriesId: String = "",
@@ -53,6 +68,10 @@ data class HGSeriesDetail(
     var lines: List<HGPlayLine> = emptyList(),
     /** Live channel list: [episodes] are channels (`page` = group name) and there is no timeline to seek. */
     var isLive: Boolean = false,
+    /** Optional ordered rich-content blocks (text / image / video) for idj1 plugins. */
+    var blocks: List<HGDetailBlock> = emptyList(),
+    /** Optional secondary list items returned by `detail({ mode: "list", items })`. */
+    var nestedItems: List<HGSeries> = emptyList(),
 )
 
 data class HGPage(
@@ -89,6 +108,8 @@ data class HGStream(
     val format: String? = null,
     /** May lead into the local network; false for TVBox configs without that permission. */
     val lan: Boolean = true,
+    /** Optional pre-resolved/rewritten HLS playlist text (e.g. plugins decrypting out-of-band AES-128 keys). */
+    val hlsManifest: String? = null,
 ) {
     val id: String get() = streamId
 }

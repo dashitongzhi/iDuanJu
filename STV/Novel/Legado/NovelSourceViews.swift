@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct NovelSourcesView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var store = LegadoSourceStore.shared
+    @ObservedObject private var pluginStore = PluginStore.shared
     @State private var importing = false
     @State private var login: LegadoSource?
     @State private var debugging: LegadoSource?
@@ -13,13 +14,20 @@ struct NovelSourcesView: View {
     @State private var showReplaceRules = false
     @State private var query = ""
     @State private var filter: Filter = .all
+    @State private var selectedGroup: String? = nil
+    @State private var managing = false
+    @State private var selectedIDs: Set<String> = []
+    @State private var confirmDeleteSelected = false
+    @State private var confirmClearAll = false
+    @State private var toast: String?
 
     enum Filter: String, CaseIterable {
-        case all = "全部", on = "已启用", login = "需登录", js = "JS源", failed = "校验失败", unsupported = "不支持"
+        case all = "全部", on = "已启用", off = "已停用", login = "需登录", js = "JS源", failed = "校验失败", unsupported = "不支持"
     }
 
     private struct Board {
         var counts: [Filter: Int] = [:]
+        var groups: [(name: String, count: Int)] = []
         var loggedIn: Set<String> = []
         var checks: [String: LegadoTools.CheckResult] = [:]
         var enabled = 0
@@ -27,32 +35,55 @@ struct NovelSourcesView: View {
     }
     @State private var board = Board()
 
+    private func parseGroups(_ raw: String?) -> [String] {
+        guard let raw, !raw.isEmpty else { return [] }
+        return raw.components(separatedBy: CharacterSet(charactersIn: ",，;；、/|"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     private func classify() {
         var b = Board()
         b.total = store.sources.count
         b.checks = LegadoTools.allChecks()
+        var groupCounts: [String: Int] = [:]
         for s in store.sources {
             let logged = s.hasLogin && LegadoSourceState.isLoggedIn(s.bookSourceUrl)
             if logged { b.loggedIn.insert(s.id) }
             b.counts[.all, default: 0] += 1
             if s.isOn && s.supported { b.enabled += 1; b.counts[.on, default: 0] += 1 }
+            else { b.counts[.off, default: 0] += 1 }
             if s.hasLogin && !logged { b.counts[.login, default: 0] += 1 }
             if s.isJsSource { b.counts[.js, default: 0] += 1 }
             if let chk = b.checks[s.id], chk.status != .ok { b.counts[.failed, default: 0] += 1 }
             if !s.supported { b.counts[.unsupported, default: 0] += 1 }
+            let gs = Set(parseGroups(s.bookSourceGroup))
+            for g in gs { groupCounts[g, default: 0] += 1 }
         }
+        let sortedGroups: [(name: String, count: Int)] = groupCounts
+            .map { (name: $0.key, count: $0.value) }
+            .sorted { $0.count != $1.count ? $0.count > $1.count : $0.name < $1.name }
+        b.groups = Array(sortedGroups.prefix(24))
+        if let g = selectedGroup, groupCounts[g] == nil { selectedGroup = nil }
+        let validIDs = Set(store.sources.map(\.id))
+        if !selectedIDs.isEmpty { selectedIDs = selectedIDs.intersection(validIDs) }
+        if store.sources.isEmpty { managing = false; selectedIDs = [] }
         board = b
     }
 
     private var visible: [LegadoSource] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base: [LegadoSource] = switch filter {
+        var base: [LegadoSource] = switch filter {
         case .all: store.sources
         case .on: store.sources.filter { $0.isOn && $0.supported }
+        case .off: store.sources.filter { !($0.isOn && $0.supported) }
         case .login: store.sources.filter { $0.hasLogin && !board.loggedIn.contains($0.id) }
         case .js: store.sources.filter(\.isJsSource)
         case .failed: store.sources.filter { if let c = board.checks[$0.id] { c.status != .ok } else { false } }
         case .unsupported: store.sources.filter { !$0.supported }
+        }
+        if let grp = selectedGroup {
+            base = base.filter { parseGroups($0.bookSourceGroup).contains(grp) }
         }
         guard !q.isEmpty else { return base }
         return base.filter {
@@ -62,23 +93,81 @@ struct NovelSourcesView: View {
         }
     }
 
+    private var novelPlugins: [InstalledPlugin] {
+        let all = pluginStore.plugins.filter { $0.manifest.type == .novel }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filteredByState: [InstalledPlugin] = switch filter {
+        case .all: all
+        case .on: all.filter(\.enabled)
+        case .off: all.filter { !$0.enabled }
+        case .login: all.filter { $0.manifest.allowsLogin }
+        case .js, .failed, .unsupported: []
+        }
+        guard !q.isEmpty else { return filteredByState }
+        return filteredByState.filter {
+            $0.manifest.name.localizedCaseInsensitiveContains(q)
+            || $0.id.localizedCaseInsensitiveContains(q)
+            || ($0.manifest.description ?? "").localizedCaseInsensitiveContains(q)
+        }
+    }
+
     var body: some View {
         let list = visible
+        let allNovelPlugins = pluginStore.plugins.filter { $0.manifest.type == .novel }
+        let visiblePlugins = novelPlugins
+        let totalCount = board.total + allNovelPlugins.count
+        let enabledCount = board.enabled + allNovelPlugins.filter(\.enabled).count
         List {
             Group {
-                Text("共 \(board.total) 个书源 · 已启用 \(board.enabled) 个")
-                    .dsFont(13, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
-                    .padding(.horizontal, 20).padding(.top, 4)
-                if !store.sources.isEmpty {
+                HStack(spacing: 8) {
+                    Text("共 \(totalCount) 个书源 · 已启用 \(enabledCount) 个")
+                        .dsFont(13, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
+                    Spacer(minLength: 0)
+                    if !store.sources.isEmpty {
+                        Button {
+                            DS.tick()
+                            withAnimation(DS.select) {
+                                managing.toggle()
+                                if !managing { selectedIDs = [] }
+                            }
+                        } label: {
+                            Text(managing ? "完成" : "批量管理")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(managing ? STVTheme.accent : STVTheme.text)
+                                .padding(.horizontal, 12).frame(height: 28)
+                                .background(Capsule().fill(managing ? STVTheme.accentSoft : STVTheme.glass))
+                        }
+                        .buttonStyle(PressScale())
+                        .accessibilityIdentifier("sources.manage")
+                    }
+                }
+                .padding(.horizontal, 20).padding(.top, 4)
+                if !store.sources.isEmpty || !allNovelPlugins.isEmpty {
                     DSTextField("搜索书源名 / 分组 / 域名", text: $query, icon: "magnifyingglass")
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .padding(.horizontal, 16).padding(.top, 8)
                 }
-                filterChips.padding(.top, 10).padding(.bottom, 14)
+                filterChips.padding(.top, 10).padding(.bottom, board.groups.count > 1 || managing ? 6 : 14)
+                if board.groups.count > 1 {
+                    groupChips.padding(.bottom, managing ? 6 : 12)
+                }
+                if managing && !list.isEmpty {
+                    batchSelectionStrip(list).padding(.bottom, 12)
+                }
             }
             .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
-            if store.sources.isEmpty {
-                DSEmptyState("还没有书源", systemImage: "books.vertical", message: "导入「阅读」(Legado) 的书源 JSON 或单文件 JS 书源（.js）。App 不内置任何书源。", actionTitle: "导入书源") { importing = true }
+            if !visiblePlugins.isEmpty {
+                ForEach(Array(visiblePlugins.enumerated()), id: \.element.id) { i, p in
+                    pluginSourceRow(p)
+                        .overlay(alignment: .top) { if i > 0 { Hairline() } }
+                        .padding(.horizontal, 14)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: i == visiblePlugins.count - 1 && !list.isEmpty ? 12 : 0, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(CardSlice(first: i == 0, last: i == visiblePlugins.count - 1).padding(.horizontal, 16))
+                }
+            }
+            if store.sources.isEmpty && allNovelPlugins.isEmpty {
+                DSEmptyState("还没有书源", systemImage: "books.vertical", message: "安装小说插件（.idjplugin），或导入「阅读」(Legado) 的书源 JSON / 单文件 JS 书源。", actionTitle: "导入书源") { importing = true }
                     .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
             }
             ForEach(Array(list.enumerated()), id: \.element.id) { i, s in
@@ -91,32 +180,67 @@ struct NovelSourcesView: View {
             }
             .onDelete { idx in store.remove(Set(idx.map { list[$0].id })) }
             if !store.sources.isEmpty {
-                Text("长按书源可调试、编辑源码或导出 JSON；左滑可删除。").font(.system(size: 12)).foregroundStyle(STVTheme.tertiary)
+                Text(managing ? "点击列表项勾选，可结合上方筛选/搜索/分组一键全选或反选后批量启停、删除。" : "长按书源可调试、编辑源码或导出 JSON；右上角「批量管理」支持数千条书源批量清理。")
+                    .font(.system(size: 12)).foregroundStyle(STVTheme.tertiary)
+                    .padding(.horizontal, 30).padding(.top, 14).padding(.bottom, managing ? 110 : 40)
+                    .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
+            } else if !allNovelPlugins.isEmpty {
+                Text("小说插件已自动接入「搜书」与「排行榜」；如需卸载或更新，请前往「我的 → 插件」。")
+                    .font(.system(size: 12)).foregroundStyle(STVTheme.tertiary)
                     .padding(.horizontal, 30).padding(.top, 14).padding(.bottom, 40)
                     .listRowInsets(EdgeInsets()).listRowBackground(Color.clear).listRowSeparator(.hidden)
             }
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .overlay(alignment: .bottom) { batchActionBar(list) }
         .liquidTopBar {
-            DSNavBar(title: "书源") {
+            DSNavBar(title: managing ? "已选 \(selectedIDs.count) 项" : "书源") {
                 DSBackButton { dismiss() }
             } trailing: {
                 HStack(spacing: 8) {
-                    RoundIconButton(systemName: "wand.and.stars", tone: .glass, size: 40) { showReplaceRules = true }
-                        .accessibilityLabel("替换净化规则")
-                    if !store.sources.isEmpty {
-                        RoundIconButton(systemName: "checkmark.shield", tone: .glass, size: 40) { showChecker = true }
-                            .accessibilityLabel("批量校验书源")
+                    if !managing {
+                        RoundIconButton(systemName: "wand.and.stars", tone: .glass, size: 40) { showReplaceRules = true }
+                            .accessibilityLabel("替换净化规则")
+                        if !store.sources.isEmpty {
+                            RoundIconButton(systemName: "checkmark.shield", tone: .glass, size: 40) { showChecker = true }
+                                .accessibilityLabel("批量校验书源")
+                        }
+                        RoundIconButton(systemName: "plus", tone: .accent, size: 40) { importing = true }
+                            .accessibilityLabel("导入书源").accessibilityIdentifier("sources.add")
+                    } else {
+                        Button {
+                            DS.tick()
+                            withAnimation(DS.select) { managing = false; selectedIDs = [] }
+                        } label: {
+                            Text("完成").font(.system(size: 14, weight: .semibold)).foregroundStyle(STVTheme.accent)
+                                .padding(.horizontal, 14).frame(height: 36)
+                                .background(Capsule().fill(STVTheme.accentSoft))
+                        }
+                        .buttonStyle(PressScale())
                     }
-                    RoundIconButton(systemName: "plus", tone: .accent, size: 40) { importing = true }
-                        .accessibilityLabel("导入书源").accessibilityIdentifier("sources.add")
                 }
             }
         }
         .dsAmbient(cool: true)
         .tint(STVTheme.accent)
         .toolbar(.hidden, for: .navigationBar)
+        .dsToast($toast, icon: "checkmark.circle.fill", bottom: managing ? 84 : 20)
+        .dsConfirm("删除所选的 \(selectedIDs.count) 个书源？", isPresented: $confirmDeleteSelected,
+                   message: "删除后可随时重新导入，不影响已下载的本地书籍。", confirm: "删除") {
+            let count = selectedIDs.count
+            store.remove(selectedIDs)
+            selectedIDs = []
+            toast = "已删除 \(count) 个书源"
+        }
+        .dsConfirm("清空全部 \(board.total) 个书源？", isPresented: $confirmClearAll,
+                   message: "将移除当前全部书源，操作不可撤销。", confirm: "全部清空") {
+            let count = board.total
+            store.removeAll()
+            selectedIDs = []
+            managing = false
+            toast = "已清空全部 \(count) 个书源"
+        }
         .onAppear { classify() }
         .onReceive(store.$sources.receive(on: DispatchQueue.main)) { _ in classify() }
         .compatOnChange(of: login?.id) { classify() }
@@ -133,7 +257,7 @@ struct NovelSourcesView: View {
             NovelSourceCheckView(
                 sources: visible,
                 onDisableFailed: { ids in
-                    for s in store.sources where ids.contains(s.id) { store.setEnabled(s, false) }
+                    store.setEnabledBatch(ids, false)
                     classify()
                 },
                 onDeleteFailed: { ids in
@@ -162,6 +286,156 @@ struct NovelSourcesView: View {
         }
     }
 
+    private var groupChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Button { DS.tick(); withAnimation(DS.select) { selectedGroup = nil } } label: {
+                    Text("全部分组").font(.system(size: 12, weight: selectedGroup == nil ? .semibold : .regular))
+                        .foregroundStyle(selectedGroup == nil ? STVTheme.accent : STVTheme.secondary)
+                        .padding(.horizontal, 10).frame(height: 26)
+                        .background(Capsule().fill(selectedGroup == nil ? STVTheme.accentSoft : STVTheme.glass))
+                }
+                .buttonStyle(PressScale())
+                ForEach(board.groups, id: \.name) { g in
+                    let on = selectedGroup == g.name
+                    Button { DS.tick(); withAnimation(DS.select) { selectedGroup = on ? nil : g.name } } label: {
+                        Text("\(g.name) \(g.count)").font(.system(size: 12, weight: on ? .semibold : .regular))
+                            .foregroundStyle(on ? STVTheme.accent : STVTheme.secondary)
+                            .padding(.horizontal, 10).frame(height: 26)
+                            .background(Capsule().fill(on ? STVTheme.accentSoft : STVTheme.glass))
+                    }
+                    .buttonStyle(PressScale())
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
+    private func batchSelectionStrip(_ list: [LegadoSource]) -> some View {
+        let visibleIDs = Set(list.map(\.id))
+        let allSelected = !visibleIDs.isEmpty && visibleIDs.isSubset(of: selectedIDs)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Button {
+                    DS.tick()
+                    if allSelected { selectedIDs.subtract(visibleIDs) } else { selectedIDs.formUnion(visibleIDs) }
+                } label: {
+                    Text(allSelected ? "取消全选当前" : "全选当前 (\(list.count))")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(STVTheme.accent)
+                        .padding(.horizontal, 12).frame(height: 30)
+                        .background(Capsule().fill(STVTheme.accentSoft))
+                }
+                .buttonStyle(PressScale())
+                .accessibilityIdentifier("sources.selectAll")
+
+                Button {
+                    DS.tick()
+                    for id in visibleIDs {
+                        if selectedIDs.contains(id) { selectedIDs.remove(id) } else { selectedIDs.insert(id) }
+                    }
+                } label: {
+                    Text("反选")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(STVTheme.text)
+                        .padding(.horizontal, 12).frame(height: 30)
+                        .background(Capsule().fill(STVTheme.glass))
+                }
+                .buttonStyle(PressScale())
+
+                if (board.counts[.off] ?? 0) > 0 {
+                    Button {
+                        DS.tick()
+                        selectedIDs.formUnion(store.sources.filter { !($0.isOn && $0.supported) }.map(\.id))
+                    } label: {
+                        Text("勾选已停用 (\(board.counts[.off] ?? 0))")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(STVTheme.secondary)
+                            .padding(.horizontal, 12).frame(height: 30)
+                            .background(Capsule().fill(STVTheme.glass))
+                    }
+                    .buttonStyle(PressScale())
+                }
+
+                if (board.counts[.failed] ?? 0) > 0 {
+                    Button {
+                        DS.tick()
+                        let bad = store.sources.filter { board.checks[$0.id].map { $0.status != .ok } ?? false }.map(\.id)
+                        selectedIDs.formUnion(bad)
+                    } label: {
+                        Text("勾选失败 (\(board.counts[.failed] ?? 0))")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(STVTheme.accentWarm)
+                            .padding(.horizontal, 12).frame(height: 30)
+                            .background(Capsule().fill(STVTheme.glass))
+                    }
+                    .buttonStyle(PressScale())
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+
+    @ViewBuilder
+    private func batchActionBar(_ list: [LegadoSource]) -> some View {
+        if managing && !store.sources.isEmpty {
+            let count = selectedIDs.count
+            HStack(spacing: 6) {
+                Button {
+                    DS.tick()
+                    store.setEnabledBatch(selectedIDs, true)
+                    toast = "已批量启用 \(count) 个书源"
+                } label: {
+                    Text("启用").font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(count > 0 ? STVTheme.text : STVTheme.tertiary)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .background(Capsule().fill(STVTheme.glass))
+                }
+                .buttonStyle(PressScale()).disabled(count == 0)
+
+                Button {
+                    DS.tick()
+                    store.setEnabledBatch(selectedIDs, false)
+                    toast = "已批量停用 \(count) 个书源"
+                } label: {
+                    Text("停用").font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(count > 0 ? STVTheme.text : STVTheme.tertiary)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .background(Capsule().fill(STVTheme.glass))
+                }
+                .buttonStyle(PressScale()).disabled(count == 0)
+
+                Button {
+                    DS.tick()
+                    confirmDeleteSelected = true
+                } label: {
+                    Text(count > 0 ? "删除 (\(count))" : "删除")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(count > 0 ? DSTone.danger : STVTheme.tertiary)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .background(Capsule().fill(count > 0 ? DSTone.dangerSoft : Color.clear))
+                }
+                .buttonStyle(PressScale()).disabled(count == 0)
+
+                Button {
+                    DS.tick()
+                    confirmClearAll = true
+                } label: {
+                    Text("清空").font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(DSTone.danger)
+                        .padding(.horizontal, 12).frame(minHeight: 42)
+                        .background(Capsule().fill(DSTone.dangerSoft.opacity(0.65)))
+                }
+                .buttonStyle(PressScale())
+                .accessibilityIdentifier("sources.clearAll")
+            }
+            .padding(6)
+            .dsBar(28)
+            .padding(.horizontal, 16).padding(.bottom, 10)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
     private func typeBadge(_ s: LegadoSource) -> String? {
         if s.isJsSource { return "JS" }
         if s.isRSS { return "RSS" }
@@ -174,11 +448,38 @@ struct NovelSourcesView: View {
         }
     }
 
+    private func pluginSourceRow(_ p: InstalledPlugin) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(p.manifest.name).font(.system(size: 15, weight: .semibold)).foregroundStyle(STVTheme.text).lineLimit(1)
+                    DSStatus(text: "插件书源", tone: .accent)
+                    Text("v\(p.manifest.version)").font(.system(size: 11)).foregroundStyle(STVTheme.tertiary)
+                }
+                if let desc = p.manifest.description, !desc.isEmpty {
+                    Text(desc).font(.system(size: 12)).foregroundStyle(STVTheme.secondary).lineLimit(1)
+                }
+                Text(p.id).font(.system(size: 11)).foregroundStyle(STVTheme.tertiary).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Toggle("", isOn: Binding(get: { p.enabled }, set: { pluginStore.setEnabled(p.id, $0) }))
+                .labelsHidden()
+                .tint(STVTheme.accent)
+        }
+        .padding(.vertical, 10)
+    }
+
     private func row(_ s: LegadoSource) -> some View {
         let loggedIn = board.loggedIn.contains(s.id)
         let dim = !s.supported
         let check = board.checks[s.id]
+        let checked = selectedIDs.contains(s.id)
         return HStack(spacing: 12) {
+            if managing {
+                Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(checked ? STVTheme.accent : STVTheme.tertiary)
+            }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(s.bookSourceName).font(.system(size: 16, weight: .medium)).foregroundStyle(STVTheme.text).lineLimit(1)
@@ -193,14 +494,21 @@ struct NovelSourcesView: View {
                 Text(subtitle(s)).font(.system(size: 12)).foregroundStyle(STVTheme.secondary).lineLimit(1).opacity(dim ? 0.5 : 1)
             }
             Spacer(minLength: 0)
-            if s.supported, s.hasLogin, !loggedIn {
-                Button { login = s } label: { MiniButtonLabel(title: "登录") }.buttonStyle(PressScale())
+            if !managing {
+                if s.supported, s.hasLogin, !loggedIn {
+                    Button { login = s } label: { MiniButtonLabel(title: "登录") }.buttonStyle(PressScale())
+                }
+                DSSwitchControl(isOn: Binding(get: { s.isOn && s.supported }, set: { store.setEnabled(s, $0) }), label: "启用 \(s.bookSourceName)")
+                    .disabled(!s.supported)
             }
-            DSSwitchControl(isOn: Binding(get: { s.isOn && s.supported }, set: { store.setEnabled(s, $0) }), label: "启用 \(s.bookSourceName)")
-                .disabled(!s.supported)
         }
         .frame(minHeight: 66)
         .contentShape(Rectangle())
+        .onTapGesture {
+            guard managing else { return }
+            DS.tick()
+            if checked { selectedIDs.remove(s.id) } else { selectedIDs.insert(s.id) }
+        }
         .contextMenu {
             if s.hasLogin { Button("登录", systemImage: "person.crop.circle") { login = s } }
             Button("单源调试", systemImage: "ladybug") { debugging = s }
@@ -211,8 +519,10 @@ struct NovelSourcesView: View {
             Button("删除", systemImage: "trash", role: .destructive) { store.remove([s.id]) }
         }
         .swipeActions(edge: .leading) {
-            Button("调试") { debugging = s }.tint(.blue)
-            if s.hasLogin { Button("登录") { login = s }.tint(STVTheme.accent) }
+            if !managing {
+                Button("调试") { debugging = s }.tint(.blue)
+                if s.hasLogin { Button("登录") { login = s }.tint(STVTheme.accent) }
+            }
         }
     }
 
@@ -237,10 +547,11 @@ struct CardSlice: View {
 
 // MARK: - 搜书
 
-/// Searches every enabled 书源 at once; results are merged by 书名 + 作者 as sources answer.
+/// Searches every enabled 书源 & novel plugin at once in one unified result list.
 struct NovelSearchView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var sources = LegadoSourceStore.shared
+    @ObservedObject private var pluginStore = PluginStore.shared
     @State private var query = ""
     @State private var groups: [Group] = []
     @State private var done = 0
@@ -248,12 +559,85 @@ struct NovelSearchView: View {
     @State private var failures = 0
     @State private var task: Task<Void, Never>?
     @State private var manage = false
+    @State private var suggestions: [PluginNovelItem] = []
+    @State private var suggestionTask: Task<Void, Never>?
 
     struct Group: Identifiable, Hashable {
+        enum Kind: Hashable {
+            case legado([LegadoSearchItem])
+            case plugin(pluginID: String, pluginName: String, item: PluginNovelItem)
+        }
         var name: String
         var author: String
-        var items: [LegadoSearchItem]
-        var id: String { name + "|" + author }
+        var kind: Kind
+
+        var id: String {
+            switch kind {
+            case .legado: return "legado|" + name + "|" + author
+            case .plugin(let pid, _, let item): return "plugin|\(pid)|\(item.id)"
+            }
+        }
+        var sourceCount: Int {
+            switch kind {
+            case .legado(let items): return items.count
+            case .plugin: return 1
+            }
+        }
+        var cover: String? {
+            switch kind {
+            case .legado(let items): return items.first { !$0.cover.isEmpty }?.cover
+            case .plugin(_, _, let item): return item.cover.isEmpty ? nil : item.cover
+            }
+        }
+        var meta: String {
+            switch kind {
+            case .legado(let items):
+                let first = items[0]
+                return [author.isEmpty ? nil : author, first.kind.isEmpty ? nil : first.kind].compactMap { $0 }.joined(separator: " · ")
+            case .plugin(_, _, let item):
+                let tags = item.tags.prefix(2).joined(separator: " · ")
+                return [author, tags, item.status].filter { !$0.isEmpty }.joined(separator: " · ")
+            }
+        }
+        var intro: String {
+            switch kind {
+            case .legado(let items):
+                return items.first { !$0.intro.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }?.intro
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "\n", with: " ") ?? ""
+            case .plugin(_, _, let item):
+                return item.desc.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
+            }
+        }
+        var latest: String {
+            switch kind {
+            case .legado(let items): return items[0].latest
+            case .plugin(_, _, let item):
+                if !item.latestChapter.isEmpty { return item.latestChapter }
+                return [item.wordCount, item.score.isEmpty ? "" : "评分 \(item.score)"].filter { !$0.isEmpty }.joined(separator: " · ")
+            }
+        }
+        var badgeText: String {
+            switch kind {
+            case .legado(let items): return "\(items.count) 个书源"
+            case .plugin(_, let name, _): return name
+            }
+        }
+        var badgeAccent: Bool {
+            switch kind {
+            case .legado(let items): return items.count > 1
+            case .plugin: return true
+            }
+        }
+        var sourceCaption: String {
+            switch kind {
+            case .legado(let items):
+                let first = items[0]
+                return (items.count > 1 ? "首选 " : "") + first.sourceName
+            case .plugin(_, let name, _):
+                return name
+            }
+        }
     }
 
     @State private var submitted = ""
@@ -261,13 +645,17 @@ struct NovelSearchView: View {
     @State private var pendingItems: [LegadoSearchItem] = []
     @FocusState private var focused: Bool
 
+    private var activeSourceCount: Int {
+        sources.enabled.count + PluginStore.novelPlugins().count
+    }
+
     /// Unified STVTheme 0-card search: floating glass search bar, live progress line, open hairline results.
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    if sources.enabled.isEmpty {
-                        empty("还没有可用的书源", "先在「书源」里导入「阅读」(Legado) 书源", action: ("管理书源", { manage = true }))
+                    if activeSourceCount == 0 && groups.isEmpty {
+                        empty("还没有可用的书源", "先在「书源」里导入「阅读」(Legado) 书源，或安装一个小说插件", action: ("管理书源", { manage = true }))
                     } else if total > 0 {
                         progress.padding(.horizontal, 18).padding(.top, 10)
                         LazyVStack(spacing: 0) {
@@ -285,8 +673,10 @@ struct NovelSearchView: View {
                         if done >= total && groups.isEmpty {
                             empty("没有找到书籍", "换个关键词，或在书源配置中启用其他来源。")
                         }
+                    } else if !suggestions.isEmpty {
+                        suggestionList.padding(.top, 6)
                     } else {
-                        empty("搜索你的下一本书", "输入书名或作者，同时搜索已启用的书源，相同书籍会自动合并。")
+                        empty("搜索你的下一本书", "输入书名或作者，同时搜索已启用的插件与书源。")
                     }
                 }
                 .padding(.bottom, 40)
@@ -295,8 +685,22 @@ struct NovelSearchView: View {
             .liquidTopBar { topBar }
             .dsAmbient(cool: true)
             .toolbar(.hidden, for: .navigationBar)
-            .navigationDestination(for: Group.self) { g in NovelWebDetailView(items: g.items) }
+            .navigationDestination(for: Group.self) { g in
+                switch g.kind {
+                case .legado(let items): NovelWebDetailView(items: items)
+                case .plugin(let pid, _, let item): PluginNovelDetailView(pluginID: pid, item: item)
+                }
+            }
             .fullScreenCover(isPresented: $manage) { NovelSourcesView() }
+            .compatOnChange(of: query) { value in
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !submitted.isEmpty && trimmed != submitted {
+                    task?.cancel()
+                    submitted = ""; total = 0; groups = []
+                }
+                updateSuggestions(trimmed)
+            }
+            .onDisappear { suggestionTask?.cancel() }
             .onAppear {
                 #if DEBUG
                 if let q = ProcessInfo.processInfo.environment["STV_NOVEL_QUERY"], !q.isEmpty, submitted.isEmpty {
@@ -310,7 +714,7 @@ struct NovelSearchView: View {
 
     private var topBar: some View {
         LiquidGlassGroup(spacing: 8) { HStack(spacing: 8) {
-            DSBackButton { task?.cancel(); dismiss() }
+            DSBackButton { task?.cancel(); suggestionTask?.cancel(); dismiss() }
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass").font(.system(size: 15, weight: .medium)).foregroundStyle(STVTheme.secondary)
                 TextField("", text: $query, prompt: Text("书名或作者").foregroundColor(STVTheme.tertiary))
@@ -319,7 +723,7 @@ struct NovelSearchView: View {
                     .autocorrectionDisabled().textInputAutocapitalization(.never)
                     .accessibilityIdentifier("search.field")
                 if !query.isEmpty {
-                    Button { query = ""; focused = true } label: {
+                    Button { query = ""; suggestions = []; focused = true } label: {
                         Image(systemName: "xmark").font(.system(size: 8.5, weight: .bold)).foregroundStyle(STVTheme.bg)
                             .frame(width: 18, height: 18).background(Circle().fill(STVTheme.tertiary))
                     }
@@ -334,8 +738,8 @@ struct NovelSearchView: View {
             Button { manage = true } label: {
                 HStack(spacing: 4) {
                     Text("书源").font(.system(size: 13, weight: .semibold)).foregroundStyle(STVTheme.text)
-                    if !sources.enabled.isEmpty {
-                        Text("\(sources.enabled.count)").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(STVTheme.accent)
+                    if activeSourceCount > 0 {
+                        Text("\(activeSourceCount)").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(STVTheme.accent)
                     }
                 }
                 .padding(.horizontal, 12).frame(height: 44)
@@ -345,6 +749,55 @@ struct NovelSearchView: View {
             .buttonStyle(GlassPress()).accessibilityIdentifier("search.sources")
         } }
         .padding(.horizontal, 16).padding(.top, 2).padding(.bottom, 8)
+    }
+
+    private var suggestionList: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(suggestions.enumerated()), id: \.element.id) { i, item in
+                Button {
+                    query = item.title
+                    run()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass").font(.system(size: 13)).foregroundStyle(STVTheme.tertiary)
+                        Text(item.title).font(.system(size: 15)).foregroundStyle(STVTheme.text).lineLimit(1)
+                        if !item.author.isEmpty {
+                            Text(item.author).font(.system(size: 12)).foregroundStyle(STVTheme.tertiary).lineLimit(1)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: "arrow.up.left").font(.system(size: 11, weight: .semibold)).foregroundStyle(STVTheme.tertiary)
+                    }
+                    .padding(.horizontal, 18).padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressScale(scale: 0.99))
+                .overlay(alignment: .top) { if i > 0 { Hairline().padding(.horizontal, 18) } }
+            }
+        }
+    }
+
+    private func updateSuggestions(_ trimmed: String) {
+        suggestionTask?.cancel()
+        guard !trimmed.isEmpty, total == 0 else { suggestions = []; return }
+        let providers = PluginStore.novelPlugins(capability: "suggestions")
+        guard !providers.isEmpty else { suggestions = []; return }
+        suggestionTask = Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            var merged: [PluginNovelItem] = []
+            var seen = Set<String>()
+            for p in providers.prefix(3) {
+                if let list = try? await JSNovelProvider(pluginID: p.id).suggestions(trimmed, limit: 8) {
+                    for it in list where seen.insert(it.title).inserted {
+                        merged.append(it)
+                        if merged.count >= 8 { break }
+                    }
+                }
+                if merged.count >= 8 { break }
+            }
+            guard !Task.isCancelled, query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
+            withAnimation(DS.select) { suggestions = merged }
+        }
     }
 
     private var progress: some View {
@@ -379,14 +832,12 @@ struct NovelSearchView: View {
     }
 
     private func resultRow(_ g: Group, lead: Bool) -> some View {
-        let first = g.items[0]
-        let meta = [g.author.isEmpty ? nil : g.author, first.kind.isEmpty ? nil : first.kind].compactMap { $0 }.joined(separator: " · ")
-        let intro = g.items.first { !$0.intro.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }?.intro
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "\n", with: " ") ?? ""
+        let meta = g.meta
+        let intro = g.intro
+        let latest = g.latest
         let exact = !submitted.isEmpty && g.name == submitted
         return HStack(alignment: lead ? .top : .center, spacing: 13) {
-            WebCover(url: g.items.first { !$0.cover.isEmpty }?.cover, title: g.name, author: g.author, corner: lead ? 8 : 7)
+            WebCover(url: g.cover, title: g.name, author: g.author, corner: lead ? 8 : 7)
                 .frame(width: lead ? 64 : 58, height: lead ? 90 : 82)
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 6) {
@@ -396,7 +847,7 @@ struct NovelSearchView: View {
                         .lineLimit(1)
                     if exact { DSStatus(text: "最佳匹配", tone: .accent) }
                     Spacer(minLength: 4)
-                    DSStatus(text: "\(g.items.count) 个书源", tone: g.items.count > 1 ? .accent : .muted)
+                    DSStatus(text: g.badgeText, tone: g.badgeAccent ? .accent : .muted)
                 }
                 if !meta.isEmpty {
                     Text(meta).font(.system(size: 12)).foregroundStyle(STVTheme.secondary).lineLimit(1).padding(.top, 3)
@@ -410,10 +861,10 @@ struct NovelSearchView: View {
                         .padding(.top, 4)
                 }
                 HStack(spacing: 8) {
-                    Text(first.latest.isEmpty ? "" : "最新：" + first.latest)
+                    Text(latest.isEmpty ? "" : latest)
                         .font(.system(size: 11.5)).foregroundStyle(STVTheme.tertiary).lineLimit(1)
                     Spacer(minLength: 4)
-                    Text((g.items.count > 1 ? "首选 " : "") + first.sourceName)
+                    Text(g.sourceCaption)
                         .font(.system(size: 11)).foregroundStyle(STVTheme.secondary).lineLimit(1)
                 }
                 .padding(.top, 6)
@@ -424,39 +875,85 @@ struct NovelSearchView: View {
         .contentShape(Rectangle())
     }
 
+    private enum SourceAnswer {
+        case legado(ok: Bool, items: [LegadoSearchItem])
+        case plugin(ok: Bool, id: String, name: String, items: [PluginNovelItem])
+    }
+
     private func run() {
         let q = query.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return }
         focused = false
+        suggestionTask?.cancel()
+        suggestions = []
         submitted = q
         task?.cancel()
         groups = []; done = 0; failures = 0; pendingItems = []
         let list = sources.enabled
-        total = list.count
+        let novelPlugins = PluginStore.novelPlugins()
+        total = list.count + novelPlugins.count
         task = Task {
             // Sources answer in bursts: merge at most a few times per second instead of re-sorting and re-diffing the whole
             // list for every single answer.
             let flusher = Task { while !Task.isCancelled { try? await Task.sleep(nanoseconds: 180_000_000); flush(q) } }
             defer { flusher.cancel(); flush(q) }
-            await withTaskGroup(of: (Bool, [LegadoSearchItem]).self) { tg in
+            await withTaskGroup(of: SourceAnswer.self) { tg in
                 var it = list.makeIterator()
                 func add() -> Bool {
                     guard let s = it.next() else { return false }
                     tg.addTask {
-                        do { return (true, try await LegadoClient.run { try LegadoClient.search(s, key: q) }) } catch { return (false, []) }
+                        do { return .legado(ok: true, items: try await LegadoClient.run { try LegadoClient.search(s, key: q) }) }
+                        catch { return .legado(ok: false, items: []) }
                     }
                     return true
                 }
                 for _ in 0..<8 { if !add() { break } }
-                for await (ok, items) in tg {
+                for p in novelPlugins {
+                    tg.addTask {
+                        do {
+                            let r = try await JSNovelProvider(pluginID: p.id).search(q, page: 1)
+                            return .plugin(ok: true, id: p.id, name: p.manifest.name, items: r.items)
+                        } catch {
+                            return .plugin(ok: false, id: p.id, name: p.manifest.name, items: [])
+                        }
+                    }
+                }
+                for await answer in tg {
                     if Task.isCancelled { tg.cancelAll(); return }
                     done += 1
-                    if !ok { failures += 1 }
-                    pendingItems += items
+                    switch answer {
+                    case let .legado(ok, items):
+                        if !ok { failures += 1 }
+                        pendingItems += items
+                    case let .plugin(ok, id, name, items):
+                        if !ok { failures += 1 }
+                        if !items.isEmpty { mergePlugin(id: id, name: name, items: items, query: q) }
+                    }
                     _ = add()
                 }
             }
         }
+    }
+
+    private func sortGroups(_ groups: inout [Group], query q: String) {
+        groups.sort { a, b in
+            func rank(_ g: Group) -> Int { g.name == q ? 0 : g.name.contains(q) || g.author == q ? 1 : 2 }
+            let ra = rank(a), rb = rank(b)
+            if ra != rb { return ra < rb }
+            return a.sourceCount > b.sourceCount
+        }
+    }
+
+    private func mergePlugin(id: String, name: String, items: [PluginNovelItem], query q: String) {
+        guard submitted == q else { return }
+        var next = groups
+        var known = Set(next.map(\.id))
+        for item in items {
+            let g = Group(name: item.title, author: item.author.trimmingCharacters(in: .whitespaces), kind: .plugin(pluginID: id, pluginName: name, item: item))
+            if known.insert(g.id).inserted { next.append(g) }
+        }
+        sortGroups(&next, query: q)
+        withAnimation(DS.panel) { groups = next }
     }
 
     private func flush(_ q: String) {
@@ -470,16 +967,23 @@ struct NovelSearchView: View {
         var groups = self.groups
         for it in items {
             let author = it.author.trimmingCharacters(in: .whitespaces)
-            if let i = groups.firstIndex(where: { $0.name == it.name && ($0.author == author || $0.author.isEmpty || author.isEmpty) }) {
-                if !groups[i].items.contains(where: { $0.sourceURL == it.sourceURL }) { groups[i].items.append(it) }
+            if let i = groups.firstIndex(where: {
+                if case .legado = $0.kind {
+                    return $0.name == it.name && ($0.author == author || $0.author.isEmpty || author.isEmpty)
+                }
+                return false
+            }) {
+                if case .legado(var existing) = groups[i].kind {
+                    if !existing.contains(where: { $0.sourceURL == it.sourceURL }) {
+                        existing.append(it)
+                        groups[i].kind = .legado(existing)
+                    }
+                }
             } else {
-                groups.append(Group(name: it.name, author: author, items: [it]))
+                groups.append(Group(name: it.name, author: author, kind: .legado([it])))
             }
         }
-        groups.sort { a, b in
-            func rank(_ g: Group) -> Int { g.name == q ? 0 : g.name.contains(q) || g.author == q ? 1 : 2 }
-            return (rank(a), -a.items.count) < (rank(b), -b.items.count)
-        }
+        sortGroups(&groups, query: q)
         self.groups = groups
     }
 }

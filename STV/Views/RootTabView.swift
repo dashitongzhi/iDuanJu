@@ -1,6 +1,14 @@
 import SwiftUI
 
-/// Four independent navigation stacks hosted by the system tab bar.
+private struct RootTabActiveKey: EnvironmentKey { static let defaultValue = true }
+extension EnvironmentValues {
+    var rootTabActive: Bool {
+        get { self[RootTabActiveKey.self] }
+        set { self[RootTabActiveKey.self] = newValue }
+    }
+}
+
+/// Five independent navigation stacks hosted by the system tab bar.
 /// Pushed pages hide the tab bar; returning to a root restores it.
 ///
 /// The system tab bar is deliberate: it carries the platform's own tab semantics (iPad sidebar,
@@ -26,28 +34,33 @@ struct RootTabView: View {
             TabView(selection: $tab) {
                 Tab(value: 0) {
                     Stack(path: $paths[0]) { HomeView() }
+                        .environment(\.rootTabActive, tab == 0)
                 } label: {
                     Label("首页", systemImage: "play.house.fill").accessibilityIdentifier("tab.0")
                 }
                 Tab(value: 1) {
                     Stack(path: $paths[1]) { TVBoxHubView() }
+                        .environment(\.rootTabActive, tab == 1)
                 } label: {
                     Label("TVBox", systemImage: "tv.fill").accessibilityIdentifier("tab.1")
                 }
                 Tab(value: 2) {
                     Stack(path: $paths[2]) { CategoryView() }
+                        .environment(\.rootTabActive, tab == 2)
                 } label: {
                     Label("找剧", systemImage: "square.grid.2x2.fill").accessibilityIdentifier("tab.2")
                 }
                 if gate.showMusicTab {
                     Tab(value: 4) {
                         Stack(path: $paths[4]) { MusicHomeView(isRootTab: true) }
+                            .environment(\.rootTabActive, tab == 4)
                     } label: {
                         Label("音乐", systemImage: "music.note").accessibilityIdentifier("tab.4")
                     }
                 }
                 Tab(value: 3) {
                     Stack(path: $paths[3]) { ProfileView() }
+                        .environment(\.rootTabActive, tab == 3)
                 } label: {
                     Label("我的", systemImage: "person.crop.circle.fill").accessibilityIdentifier("tab.3")
                 }
@@ -65,6 +78,9 @@ struct RootTabView: View {
             }
             .animation(DS.select, value: musicPlayer.shouldShowGlobalMiniBar)
         }
+        .fullScreenCover(isPresented: $musicPlayer.showFullPlayer) {
+            MusicNowPlayingView()
+        }
         .onAppear {
             Router.handler = { r in paths[tab].append(r) }
             #if DEBUG
@@ -73,9 +89,6 @@ struct RootTabView: View {
         }
         .onChange(of: gate.showMusicTab) { _, on in
             if !on && tab == 4 { tab = 0 }
-        }
-        .fullScreenCover(isPresented: $musicPlayer.showFullPlayer) {
-            MusicNowPlayingView()
         }
         // Cold start: restore a saved TDLib login (no network login, nothing is sent).
         .task { await TDLibService.shared.bootstrap() }

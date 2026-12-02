@@ -35,6 +35,14 @@ object PluginMedia {
         val input = if (t.optString("encoding") == "base64") PluginHost.dec(String(data), "base64") else data
         return PluginHost.aes(false, t.optString("mode", "cbc"), key, iv, input, t.optString("padding", "pkcs7") != "none")
     }
+    /** XOR transform for obfuscated covers (e.g. first N bytes XOR with repeating key). */
+    fun xor(t: JSONObject, data: ByteArray): ByteArray {
+        val key = t.optString("key").toByteArray()
+        if (key.isEmpty()) return data
+        val cap = if (t.has("maxBytes")) t.optInt("maxBytes", data.size) else data.size
+        val n = minOf(maxOf(0, cap), data.size)
+        return data.copyOf().also { b -> for (i in 0 until n) b[i] = (b[i].toInt() xor key[i % key.size].toInt()).toByte() }
+    }
     /** JMComic stripe plan (hect0x7/JMComic-Crawler-Python decode_and_save): (srcY, dstY, height) per band. */
     fun stripes(h: Int, num: Int): List<Triple<Int, Int, Int>> {
         if (num <= 1 || h < num) return emptyList()
@@ -93,12 +101,26 @@ class PluginComic(private val inst: PluginInstance, override val label: String, 
         return MangaDetail(it, PluginOut.s(o.opt("desc"), 4000), status, chs)
     }
     override fun pages(m: MangaItem, c: MangaChapter): List<String> {
-        val o = call("pages", JSONObject().put("chapterId", c.chapterId).put("mangaId", m.mangaId)) as? JSONObject ?: JSONObject()
+        val o = call("pages", JSONObject().put("id", m.mangaId).put("mangaId", m.mangaId).put("chapterId", c.chapterId)) as? JSONObject ?: JSONObject()
         val common = PluginOut.headers(o.opt("headers"))
-        val imgs = PluginOut.objs(o.opt("images"), 2000).mapNotNull { i ->
-            val u = PluginOut.url(i.opt("url")).ifEmpty { return@mapNotNull null }
-            val t = i.optJSONObject("transform")?.takeIf { it.optString("type") in setOf("stripes", "aes") }
-            PluginMedia.ref(pid, u, common + PluginOut.headers(i.opt("headers")), t)
+        val rawArr = o.optJSONArray("images")
+        val imgs = buildList {
+            if (rawArr != null) {
+                val limit = minOf(rawArr.length(), 2000)
+                for (idx in 0 until limit) {
+                    val raw = rawArr.opt(idx)
+                    if (raw is String) {
+                        val u = PluginOut.url(raw)
+                        if (u.isNotEmpty()) add(PluginMedia.ref(pid, u, common, null))
+                    } else if (raw is JSONObject) {
+                        val u = PluginOut.url(raw.opt("url"))
+                        if (u.isNotEmpty()) {
+                            val t = raw.optJSONObject("transform")?.takeIf { it.optString("type") in setOf("stripes", "aes") }
+                            add(PluginMedia.ref(pid, u, common + PluginOut.headers(raw.opt("headers")), t))
+                        }
+                    }
+                }
+            }
         }
         if (imgs.isEmpty()) throw ProviderException.upstream("插件没有返回图片")
         return imgs

@@ -54,20 +54,64 @@ private object ActorRanking {
     var busy by mutableStateOf(false)
     var more by mutableStateOf(true)
     var error by mutableStateOf<String?>(null)
+    var activePluginId by mutableStateOf<String?>(null)
+    var loadedPluginId by mutableStateOf<String?>(null)
     private var offset = 0
     private var session = ""
     private var loadedAt = 0L
-    val stale get() = actors.isEmpty() || SystemClock.elapsedRealtime() - loadedAt > 900_000
+    private var loadGen = 0
+    val stale get() = actors.isEmpty() || loadedPluginId != resolvedPluginId() || SystemClock.elapsedRealtime() - loadedAt > 900_000
+
+    fun invalidate() {
+        loadGen++
+        actors.clear()
+        date = ""
+        busy = false
+        more = true
+        error = null
+        loadedPluginId = null
+        offset = 0
+        session = ""
+        loadedAt = 0L
+    }
+
+    fun availablePlugins(): List<app.iduanju.plugin.PluginStore.Installed> {
+        val ia = IdjApp.instance
+        return ia.plugins.videoPlugins(ia.cms.adultUnlocked, "peopleRank")
+    }
+
+    fun resolvedPluginId(): String? {
+        val list = availablePlugins()
+        val cur = activePluginId
+        return if (cur != null && list.any { it.id == cur }) cur else list.firstOrNull()?.id
+    }
 
     suspend fun load(refresh: Boolean = false) {
-        if (busy || (!refresh && !more)) return
+        val pid = resolvedPluginId() ?: run {
+            more = false; error = null; return
+        }
+        if (refresh) {
+            loadGen++
+            busy = false
+            more = true
+            error = null
+            offset = 0
+            session = ""
+            loadedPluginId = null
+        } else if (busy || !more) {
+            return
+        }
+        val gen = loadGen
+        activePluginId = pid
         busy = true
         error = null
         try {
             val page = withContext(Dispatchers.IO) {
-                if (refresh) HGActorRank.fetch(IdjApp.instance.hongguo)
-                else HGActorRank.fetch(IdjApp.instance.hongguo, offset, session, actors.size)
+                val prov = IdjApp.instance.plugins.video(pid)
+                if (refresh) prov.peopleRank(0, "", 20, 0)
+                else prov.peopleRank(offset, session, 20, actors.size)
             }
+            if (gen != loadGen) return
             if (refresh) actors.clear()
             val seen = actors.mapTo(hashSetOf()) { it.id }
             val fresh = page.actors.filter { seen.add(it.id) }
@@ -76,14 +120,17 @@ private object ActorRanking {
             more = page.hasMore && fresh.isNotEmpty() && actors.size < 300
             offset = page.nextOffset
             session = page.sessionId
+            loadedPluginId = pid
             loadedAt = SystemClock.elapsedRealtime()
         } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { error = e.message ?: "榜单加载失败" }
-        finally { busy = false }
+        catch (e: Exception) { if (gen == loadGen) error = e.message ?: "榜单加载失败" }
+        finally { if (gen == loadGen) busy = false }
     }
 }
 
-internal fun actorRoute(actor: HGCelebrity) = "actor/${Uri.encode(actor.id)}?name=${Uri.encode(actor.name)}&avatar=${Uri.encode(actor.avatar)}&role=${Uri.encode(actor.role)}&intro=${Uri.encode(actor.intro)}"
+internal fun invalidateActorRanking() { ActorRanking.invalidate() }
+
+internal fun actorRoute(actor: HGCelebrity) = "actor/${Uri.encode(actor.id)}?name=${Uri.encode(actor.name)}&avatar=${Uri.encode(actor.avatar)}&role=${Uri.encode(actor.role)}&intro=${Uri.encode(actor.intro)}&pluginId=${Uri.encode(actor.pluginId.orEmpty())}"
 
 @Composable
 fun ActorRankScreen(onBack: () -> Unit) {
@@ -94,19 +141,36 @@ fun ActorRankScreen(onBack: () -> Unit) {
 }
 
 @Composable
-fun ActorRankList(bottomPadding: Dp = 24.dp, state: LazyListState = rememberLazyListState(), header: (@Composable () -> Unit)? = null) {
+fun ActorRankList(bottomPadding: Dp = 24.dp, state: LazyListState = rememberLazyListState(), preferredPluginId: String? = null, header: (@Composable () -> Unit)? = null) {
     val store = ActorRanking
     var gender by rememberSaveable { mutableStateOf(ActorGender.All) }
     val scope = rememberCoroutineScope()
     val navigate = LocalNavigate.current
+    val plugins = store.availablePlugins()
+    val resolvedPid = store.resolvedPluginId()
     val open = { a: HGRankedActor ->
         val role = listOf("剧星榜 No.${a.rank}", a.score).filter(String::isNotEmpty).joinToString(" · ")
-        navigate(actorRoute(HGCelebrity(a.id, a.name, a.avatar, role, a.intro)))
+        navigate(actorRoute(HGCelebrity(a.id, a.name, a.avatar, role, a.intro, pluginId = store.loadedPluginId ?: resolvedPid)))
     }
-    LaunchedEffect(Unit) { if (store.stale) store.load(refresh = true) }
+    LaunchedEffect(preferredPluginId, resolvedPid) {
+        if (!preferredPluginId.isNullOrEmpty() && store.activePluginId != preferredPluginId) {
+            store.activePluginId = preferredPluginId
+        }
+        val target = store.resolvedPluginId()
+        if (target != null && (store.loadedPluginId != target || store.stale)) {
+            store.load(refresh = true)
+        }
+    }
     val list by remember { derivedStateOf { if (gender == ActorGender.All) store.actors.toList() else store.actors.filter { it.gender == gender } } }
-    LaunchedEffect(gender, list.size, store.busy, store.more, store.error) {
-        if (list.size < 20 && store.more && !store.busy && store.error == null) scope.launch { store.load() }
+    LaunchedEffect(gender, list.size, store.busy, store.more, store.error, resolvedPid) {
+        if (resolvedPid != null && list.size < 20 && store.more && !store.busy && store.error == null) scope.launch { store.load() }
+    }
+    if (plugins.isEmpty()) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 24.dp, vertical = 56.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            EmptyState("暂无演员榜插件", note = "安装支持演员榜（peopleRank）的插件后即可查看剧星榜。", icon = Icons.Rounded.PersonOff)
+            GlassButton("前往插件管理") { navigate("plugins") }
+        }
+        return
     }
     var refreshing by remember { mutableStateOf(false) }
     GlassPullToRefresh(refreshing, {
@@ -125,6 +189,19 @@ fun ActorRankList(bottomPadding: Dp = 24.dp, state: LazyListState = rememberLazy
                     Text("剧星榜", Modifier.weight(1f).padding(start = 6.dp).semantics { heading() }, color = IdjThemeColors.text, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                     if (store.date.isNotBlank()) Text("统计截至 ${store.date}", color = IdjThemeColors.secondary, fontSize = 12.sp)
                 }
+            }
+            if (plugins.size > 1) item("plugins", "plugins") {
+                ChipRow(
+                    items = plugins.map { it.id },
+                    selected = resolvedPid.orEmpty(),
+                    label = { id -> plugins.firstOrNull { it.id == id }?.name ?: id },
+                    onSelect = { id ->
+                        if (id != store.activePluginId || store.loadedPluginId != id) {
+                            store.activePluginId = id
+                            scope.launch { store.load(refresh = true) }
+                        }
+                    },
+                )
             }
             item("gender", "gender") { SegmentedTabs(ActorGender.entries, gender, { it.label }, { gender = it }) }
             val podiumSize = if (shown.size >= 3) 3 else 0

@@ -7,10 +7,10 @@ import Network
 
 extension DramaSource {
     /// Long-form single-video sites: no episodes, landscape player, "播放源" instead of "选集".
+    /// Short-drama plugins (`type: "shortdrama"`) use portrait covers and the vertical swipe player.
     var isLongVideo: Bool {
-        if self == .hongguo || self == .huangguo { return false }
         if let p = pluginID, PluginStore.snapshot(p)?.manifest.type == .shortdrama { return false }
-        return true
+        return self != .hongguo && self != .huangguo
     }
     /// Hidden until enabled in 片源管理 (and optionally behind Face ID).
     /// Telegram channel videos play in the long-video player but are not a 片源管理 site
@@ -63,6 +63,7 @@ struct SiteCategory: Hashable, Identifiable {
     /// Path (or full query) relative to the site root, without the paging parameter.
     let path: String
     var isRank = false
+    var group: String? = nil
 }
 
 protocol SiteProvider: Sendable {

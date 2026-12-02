@@ -59,8 +59,10 @@ private var windowOwner: Any? = null
 @Composable
 internal fun PlayerWindowEffects(session: PlayerSession, ui: PlayerUi, enhance: EnhanceState, activity: Activity?, ctx: Context, landscape: Boolean) {
     LaunchedEffect(ui.locked, ui.manualLandscape, activity) { requestOrientation(activity, ui.locked, ui.manualLandscape) }
-    DisposableEffect(activity) {
-        val me = Any().also { windowOwner = it }
+    // Only run the hardware orientation sensor while waiting for the device to match a manual rotation toggle.
+    val watchSensor = ui.manualLandscape != null && !ui.locked
+    DisposableEffect(activity, watchSensor) {
+        if (!watchSensor) return@DisposableEffect onDispose {}
         val listener = object : OrientationEventListener(ctx) {
             override fun onOrientationChanged(orientation: Int) {
                 if (orientation == ORIENTATION_UNKNOWN || ui.locked) return
@@ -75,8 +77,11 @@ internal fun PlayerWindowEffects(session: PlayerSession, ui: PlayerUi, enhance: 
             }
         }
         if (listener.canDetectOrientation()) listener.enable()
+        onDispose { listener.disable() }
+    }
+    DisposableEffect(activity) {
+        val me = Any().also { windowOwner = it }
         onDispose {
-            listener.disable()
             if (windowOwner !== me) return@onDispose
             windowOwner = null
             keepScreenOn(activity, false)
@@ -84,7 +89,11 @@ internal fun PlayerWindowEffects(session: PlayerSession, ui: PlayerUi, enhance: 
             activity?.window?.let { w ->
                 w.colorMode = ActivityInfo.COLOR_MODE_DEFAULT
                 w.attributes = w.attributes.apply { screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE }
-                WindowCompat.getInsetsController(w, w.decorView).show(WindowInsetsCompat.Type.systemBars())
+                val ic = WindowCompat.getInsetsController(w, w.decorView)
+                ic.show(WindowInsetsCompat.Type.systemBars())
+                val sysDark = (ctx.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES
+                ic.isAppearanceLightStatusBars = !sysDark
+                ic.isAppearanceLightNavigationBars = !sysDark
             }
         }
     }
@@ -95,6 +104,8 @@ internal fun PlayerWindowEffects(session: PlayerSession, ui: PlayerUi, enhance: 
     LaunchedEffect(hideBars) {
         val w = activity?.window ?: return@LaunchedEffect
         val ic = WindowCompat.getInsetsController(w, w.decorView)
+        ic.isAppearanceLightStatusBars = false
+        ic.isAppearanceLightNavigationBars = false
         ic.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         if (hideBars) ic.hide(WindowInsetsCompat.Type.systemBars()) else ic.show(WindowInsetsCompat.Type.systemBars())
     }

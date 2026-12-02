@@ -21,12 +21,98 @@ class PluginStore(private val ctx: Context,
 
     private val sp = ctx.getSharedPreferences("idj", Context.MODE_PRIVATE)
     private val root = File(ctx.filesDir, "plugins")
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     val plugins = mutableStateListOf<Installed>()
     private val live = HashMap<String, PluginVideo>()
+    private val danmakuCaps = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val manifestCache = java.util.concurrent.ConcurrentHashMap<String, PluginManifest>()
+    private val capsCache = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
     val logs = HashMap<String, ArrayDeque<String>>()
 
-    init { try { val a = JSONArray(sp.getString(KEY, "[]")); for (i in 0 until a.length()) plugins.add(Installed.of(a.getJSONObject(i))) } catch (_: Exception) {} }
+    init {
+        try { val a = JSONArray(sp.getString(KEY, "[]")); for (i in 0 until a.length()) plugins.add(Installed.of(a.getJSONObject(i))) } catch (_: Exception) {}
+        plugins.forEach { refreshDanmakuCap(it.id) }
+    }
+
+    private fun onMainSync(block: () -> Unit) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) { block(); return }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var err: Throwable? = null
+        mainHandler.post { try { block() } catch (t: Throwable) { err = t } finally { latch.countDown() } }
+        latch.await()
+        err?.let { throw it }
+    }
+
     private fun save() { sp.edit().putString(KEY, JSONArray(plugins.map { it.toJSON() }).toString()).apply() }
+
+    /** Cached manifest loaded from disk (never blocks QuickJS). */
+    fun manifest(id: String): PluginManifest? = manifestCache[id] ?: runCatching {
+        val text = File(root, "$id/bundle.idjplugin").takeIf { it.isFile }?.readText() ?: return null
+        PluginBundle.parse(text).manifest.also { manifestCache[id] = it }
+    }.getOrNull()
+
+    /** Static capability check (manifest.capabilities or source export) — never blocks QuickJS on the main thread. */
+    fun hasCapability(id: String, cap: String): Boolean {
+        val caps = capsCache.getOrPut(id) { detectCapsFromDisk(id) }
+        return cap in caps
+    }
+
+    fun hasDanmakuCapability(id: String): Boolean = danmakuCaps.getOrPut(id) {
+        hasCapability(id, "danmaku")
+    }
+
+    fun videoPlugins(adultUnlocked: Boolean, capability: String? = null): List<Installed> =
+        visible(adultUnlocked).filter {
+            (it.type == "video" || it.type == "shortdrama") && (capability == null || hasCapability(it.id, capability))
+        }
+
+    fun musicPlugins(capability: String? = null): List<Installed> =
+        plugins.filter {
+            it.enabled && it.type == "music" && (capability == null || hasCapability(it.id, capability))
+        }
+
+    private fun refreshDanmakuCap(id: String, bundle: PluginBundle? = null) {
+        if (bundle != null) {
+            manifestCache[id] = bundle.manifest
+            val caps = buildStaticCaps(bundle)
+            capsCache[id] = caps
+            danmakuCaps[id] = "danmaku" in caps
+        } else {
+            val caps = detectCapsFromDisk(id)
+            capsCache[id] = caps
+            danmakuCaps[id] = "danmaku" in caps
+        }
+    }
+
+    private fun buildStaticCaps(b: PluginBundle): Set<String> {
+        val out = HashSet<String>(b.manifest.capabilities)
+        for (name in KNOWN_OPTIONAL_EXPORTS) {
+            if (Regex("""(?:async\s+)?$name\s*(?:\(|:)""").containsMatchIn(b.source)) out.add(name)
+        }
+        return out
+    }
+
+    private fun detectCapsFromDisk(id: String): Set<String> = runCatching {
+        val text = File(root, "$id/bundle.idjplugin").takeIf { it.isFile }?.readText() ?: return emptySet()
+        val b = PluginBundle.parse(text)
+        manifestCache[id] = b.manifest
+        buildStaticCaps(b)
+    }.getOrDefault(emptySet())
+
+    fun reloadFromDisk() {
+        synchronized(live) { live.values.forEach { runCatching { it.inst.close() } }; live.clear() }
+        danmakuCaps.clear()
+        manifestCache.clear()
+        capsCache.clear()
+        onMainSync {
+            plugins.clear()
+            runCatching { val a = JSONArray(sp.getString(KEY, "[]")); for (i in 0 until a.length()) plugins.add(Installed.of(a.getJSONObject(i))) }
+            plugins.forEach { refreshDanmakuCap(it.id) }
+            subscriptions.clear()
+            runCatching { val a = JSONArray(sp.getString(SUBS, "[]")); for (i in 0 until a.length()) subscriptions.add(PluginSubscription.fromJSON(a.getJSONObject(i))) }
+            app.iduanju.ui.profile.invalidateActorRanking()
+        }
+    }
 
     fun log(id: String, m: String) {
         android.util.Log.i("idj-plugin", "[$id] $m")
@@ -38,31 +124,150 @@ class PluginStore(private val ctx: Context,
         val b = PluginBundle.parse(text)
         val dir = File(root, b.manifest.id)
         val probe = PluginInstance(b, PluginHost(b.manifest, dir, log = { log(b.manifest.id, it) }), ::QuickJSEngine)
-        probe.close()
+        try {
+            val missing = b.manifest.type?.required.orEmpty().filterNot { probe.has(it) }
+            if (missing.isNotEmpty()) {
+                throw PluginException("E_INSTALL", "脚本缺少必需导出函数：${missing.joinToString("、")}")
+            }
+        } finally {
+            probe.close()
+        }
         dir.mkdirs(); File(dir, "bundle.idjplugin").writeText(text)
         synchronized(live) { live.remove(b.manifest.id)?.inst?.close() }
+        refreshDanmakuCap(b.manifest.id, b)
         val m = b.manifest
-        val rec = Installed(m.id, m.name, m.typeRaw, m.adult, m.version, plugins.firstOrNull { it.id == m.id }?.enabled ?: true, origin)
-        val i = plugins.indexOfFirst { it.id == m.id }
-        if (i >= 0) plugins[i] = rec else plugins.add(rec)
-        save(); log(m.id, "✓ 已安装 ${m.name} ${m.version}")
-        return rec
+        var rec: Installed? = null
+        onMainSync {
+            val r = Installed(m.id, m.name, m.typeRaw, m.adult, m.version, plugins.firstOrNull { it.id == m.id }?.enabled ?: true, origin)
+            val i = plugins.indexOfFirst { it.id == m.id }
+            if (i >= 0) plugins[i] = r else plugins.add(r)
+            save()
+            app.iduanju.ui.home.PluginEditorialCache.invalidate(m.id)
+            app.iduanju.ui.home.BoardCache.invalidate(m.id)
+            app.iduanju.ui.search.clearSearchHotCache()
+            app.iduanju.ui.profile.invalidateActorRanking()
+            rec = r
+        }
+        log(m.id, "✓ 已安装 ${m.name} ${m.version}")
+        return rec!!
     }
 
     fun remove(id: String) {
         synchronized(live) { live.remove(id)?.inst?.close() }
-        File(root, id).deleteRecursively(); plugins.removeAll { it.id == id }; save()
+        danmakuCaps.remove(id)
+        manifestCache.remove(id)
+        capsCache.remove(id)
+        File(root, id).deleteRecursively()
+        onMainSync {
+            plugins.removeAll { it.id == id }
+            save()
+            app.iduanju.ui.home.PluginEditorialCache.invalidate(id)
+            app.iduanju.ui.home.BoardCache.invalidate(id)
+            app.iduanju.ui.search.clearSearchHotCache()
+            app.iduanju.ui.profile.invalidateActorRanking()
+        }
+        runCatching { app.iduanju.IdjApp.instance.pluginAccounts.onPluginRemoved(id) }
     }
 
-    fun setEnabled(id: String, on: Boolean) { val i = plugins.indexOfFirst { it.id == id }; if (i >= 0) { plugins[i] = plugins[i].copy(enabled = on); save() } }
+    fun clearData(id: String) {
+        synchronized(live) { live.remove(id)?.inst?.close() }
+        val dir = File(root, id)
+        runCatching { File(dir, "cookies.json").delete() }
+        runCatching { File(dir, "storage.json").delete() }
+        onMainSync {
+            app.iduanju.ui.home.PluginEditorialCache.invalidate(id)
+            app.iduanju.ui.home.BoardCache.invalidate(id)
+            app.iduanju.ui.search.clearSearchHotCache()
+            app.iduanju.ui.profile.invalidateActorRanking()
+        }
+        runCatching { app.iduanju.IdjApp.instance.pluginAccounts.onPluginDataCleared(id) }
+        log(id, "已清除 cookie 与插件存储")
+    }
 
-    fun visible(adultUnlocked: Boolean) = plugins.filter { it.enabled && (!it.adult || adultUnlocked) }
+    fun clearCookies(id: String) {
+        synchronized(live) { live[id]?.inst?.host?.clearCookies() }
+        runCatching { File(root, "$id/cookies.json").delete() }
+    }
+
+    fun importWebCookies(id: String, url: String, rawCookies: String, ua: String = "") {
+        val v = runCatching { video(id) }.getOrNull() ?: return
+        v.inst.host.importCookies(url, rawCookies)
+        if (ua.isNotBlank()) v.inst.host.learnedUA = ua
+        log(id, "已从登录/验证页同步 Cookie")
+    }
+
+    fun setEnabled(id: String, on: Boolean) {
+        onMainSync {
+            val i = plugins.indexOfFirst { it.id == id }
+            if (i >= 0) {
+                plugins[i] = plugins[i].copy(enabled = on)
+                save()
+                app.iduanju.ui.profile.invalidateActorRanking()
+            }
+        }
+    }
+
+    fun setEnabledBatch(ids: Set<String>, on: Boolean): Int {
+        if (ids.isEmpty()) return 0
+        var changed = 0
+        onMainSync {
+            for (i in plugins.indices) {
+                val p = plugins[i]
+                if (p.id in ids && p.enabled != on) {
+                    plugins[i] = p.copy(enabled = on)
+                    changed++
+                }
+            }
+            if (changed > 0) {
+                save()
+                app.iduanju.ui.profile.invalidateActorRanking()
+            }
+        }
+        return changed
+    }
+
+    fun removeBatch(ids: Set<String>): Int {
+        if (ids.isEmpty()) return 0
+        var removed = 0
+        synchronized(live) {
+            for (id in ids) live.remove(id)?.inst?.close()
+        }
+        for (id in ids) {
+            danmakuCaps.remove(id)
+            manifestCache.remove(id)
+            capsCache.remove(id)
+            File(root, id).deleteRecursively()
+        }
+        onMainSync {
+            val before = plugins.size
+            plugins.removeAll { it.id in ids }
+            removed = before - plugins.size
+            if (removed > 0) {
+                save()
+                for (id in ids) {
+                    app.iduanju.ui.home.PluginEditorialCache.invalidate(id)
+                    app.iduanju.ui.home.BoardCache.invalidate(id)
+                }
+                app.iduanju.ui.search.clearSearchHotCache()
+                app.iduanju.ui.profile.invalidateActorRanking()
+            }
+        }
+        for (id in ids) {
+            runCatching { app.iduanju.IdjApp.instance.pluginAccounts.onPluginRemoved(id) }
+        }
+        return removed
+    }
+
+    fun visible(adultUnlocked: Boolean) = plugins
+        .filter { it.enabled && (!it.adult || adultUnlocked) }
+        .sortedBy { it.adult }
 
     /** Loaded video/shortdrama provider (lazily creates the QuickJS instance on the caller's IO thread). */
     fun video(id: String): PluginVideo = synchronized(live) {
         live[id]?.takeIf { it.inst.broken == null }?.let { return it }
         val text = File(root, "$id/bundle.idjplugin").takeIf { it.exists() }?.readText() ?: throw PluginException("E_INTERNAL", "插件未安装")
         val b = PluginBundle.parse(text)
+        refreshDanmakuCap(id, b)
         val host = PluginHost(b.manifest, File(root, id), log = { log(id, it) }).apply {
             onVerifyRequired = { url ->
                 app.iduanju.ui.components.SiteVerifyHost.requestUserVerificationBlocking(b.manifest.name, url) { rawCookies, ua ->
@@ -75,6 +280,15 @@ class PluginStore(private val ctx: Context,
         live[id] = v; v
     }
 
+    /** Novel plugin runtime (shares the QuickJS instance with [video]) — idj1 `type: "novel"`. */
+    fun novel(id: String): PluginNovel = PluginNovel(video(id).inst)
+
+    /** Enabled `type: "novel"` plugins, optionally filtered by a declared capability (e.g. `accountBookshelf`). */
+    fun novelPlugins(adultUnlocked: Boolean = false, capability: String? = null): List<Installed> =
+        visible(adultUnlocked).filter {
+            it.type == "novel" && (capability == null || hasCapability(it.id, capability))
+        }
+
     /** Comic plugin as a manga provider (shares the QuickJS instance with [video]). */
     fun comic(id: String): app.iduanju.core.plugin.PluginComic {
         val v = video(id); val m = v.inst.bundle.manifest
@@ -83,7 +297,7 @@ class PluginStore(private val ctx: Context,
     /** Media allow-list for idjimg:// refs (manifest media + http domains); null when the plugin is missing or disabled. */
     fun mediaPolicy(id: String): app.iduanju.core.plugin.DomainPolicy? {
         if (plugins.none { it.id == id && it.enabled }) return null
-        return runCatching { video(id).inst.bundle.manifest }.getOrNull()?.let { app.iduanju.core.plugin.DomainPolicy(it.mediaDomains + it.httpDomains) }
+        return manifest(id)?.let { app.iduanju.core.plugin.DomainPolicy(it.mediaDomains + it.httpDomains) }
     }
 
     // MARK: subscriptions (iOS PluginStore.subscriptions, key stv.plugins.subscriptions)
@@ -94,16 +308,62 @@ class PluginStore(private val ctx: Context,
     fun addSubscription(url: String): PluginSubscription {
         val u = url.trim()
         val sub = PluginSubscription.apply(subscriptionLoader(u), u)
-        subscriptions.removeAll { it.url == u }; subscriptions.add(sub); saveSubs(); return sub
+        onMainSync { subscriptions.removeAll { it.url == u }; subscriptions.add(sub); saveSubs() }
+        return sub
     }
-    fun refreshSubscriptions() {
-        for (i in subscriptions.indices) {
-            val s = subscriptions[i]
-            subscriptions[i] = runCatching { PluginSubscription.apply(subscriptionLoader(s.url), s.url) }.getOrElse { s.copy(error = (it as? PluginException)?.friendly ?: it.message) }
+    fun refreshSubscription(url: String): PluginSubscription? {
+        val u = url.trim()
+        var existing: PluginSubscription? = null
+        onMainSync { existing = subscriptions.firstOrNull { it.url == u } }
+        val base = existing ?: return null
+        val updated = runCatching { PluginSubscription.apply(subscriptionLoader(u), u) }
+            .getOrElse { base.copy(error = (it as? PluginException)?.friendly ?: it.message) }
+        onMainSync {
+            val idx = subscriptions.indexOfFirst { it.url == u }
+            if (idx >= 0) subscriptions[idx] = updated else subscriptions.add(updated)
+            saveSubs()
         }
-        saveSubs()
+        return updated
     }
-    fun removeSubscription(url: String) { subscriptions.removeAll { it.url == url }; saveSubs() }
+
+    fun refreshSubscriptions() {
+        val snap = ArrayList<PluginSubscription>()
+        onMainSync { snap.addAll(subscriptions) }
+        if (snap.isEmpty()) return
+        val workers = minOf(6, maxOf(1, snap.size))
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(workers)
+        val updated = try {
+            val futures = snap.map { s ->
+                pool.submit<PluginSubscription> {
+                    runCatching { PluginSubscription.apply(subscriptionLoader(s.url), s.url) }
+                        .getOrElse { s.copy(error = (it as? PluginException)?.friendly ?: it.message) }
+                }
+            }
+            futures.mapIndexed { idx, f ->
+                runCatching { f.get() }.getOrElse { snap[idx].copy(error = it.message ?: "刷新失败") }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+        onMainSync {
+            subscriptions.clear()
+            subscriptions.addAll(updated)
+            saveSubs()
+        }
+    }
+
+    fun removeFailedSubscriptions(): Int {
+        var removed = 0
+        onMainSync {
+            val before = subscriptions.size
+            subscriptions.removeAll { !it.error.isNullOrBlank() }
+            removed = before - subscriptions.size
+            if (removed > 0) saveSubs()
+        }
+        return removed
+    }
+
+    fun removeSubscription(url: String) { onMainSync { subscriptions.removeAll { it.url == url }; saveSubs() } }
 
     sealed class Pasted {
         data class Plugin(val rec: Installed) : Pasted()
@@ -152,12 +412,25 @@ class PluginStore(private val ctx: Context,
     /** iOS bundles adult comic plugins under 推荐插件 (never auto-installed). */
     fun bundled(): List<String> = runCatching { ctx.assets.list("plugins")?.filter { it.endsWith(".idjplugin") }?.sorted() ?: emptyList() }.getOrDefault(emptyList())
     fun bundledText(name: String): String = ctx.assets.open("plugins/$name").use { it.readBytes().toString(Charsets.UTF_8) }
-    /** (file, manifest) for 推荐插件; unparsable files are skipped. */
-    fun bundledManifests(): List<Pair<String, PluginManifest>> = bundled().mapNotNull { f -> runCatching { f to PluginBundle.parse(bundledText(f)).manifest }.getOrNull() }
+    /** (file, manifest) for 推荐插件; unparsable files and native built-in duplicates are skipped. */
+    fun bundledManifests(): List<Pair<String, PluginManifest>> = bundled().mapNotNull { f ->
+        runCatching { f to PluginBundle.parse(bundledText(f)).manifest }.getOrNull()
+    }.filterNot { (_, m) -> m.id in NATIVE_BUNDLED_SKIP_IDS }
 
     companion object {
+        private val NATIVE_BUNDLED_SKIP_IDS = setOf("com.iduanju.hongguo", "com.iduanju.huangguo")
         const val KEY = "stv.plugins.index"
         const val SUBS = "stv.plugins.subscriptions"
+        private val KNOWN_OPTIONAL_EXPORTS = listOf(
+            "danmaku", "filterPanel", "peopleRank", "person", "suggestions",
+            "charts", "playlists", "playlistDetail", "daily", "fm", "lyrics", "artist", "album", "accountPlaylists",
+            "authQrStart", "authQrPoll",
+            "accountProfile", "accountLogout", "accountHistory", "accountReportProgress",
+            "accountFavorites", "accountSetFavorite",
+            // type: "novel" (SPEC_ZH §6.6)
+            "chapters", "content", "contentBatch", "reviews", "paragraphComments", "audioPlay",
+            "accountBookshelf", "accountSetBookshelf", "accountReportNovelProgress",
+        )
         private val http = okhttp3.OkHttpClient.Builder().callTimeout(20, java.util.concurrent.TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).build()
 
         fun checkedDownloadURL(value:String):okhttp3.HttpUrl {

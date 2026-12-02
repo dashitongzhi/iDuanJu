@@ -7,18 +7,18 @@ final class PlayerAdjustTests: XCTestCase {
         let w: CGFloat = 400, e: CGFloat = 36
         XCTAssertNil(PlayerAdjuster.zone(x: 20, width: w, landscape: false, edge: e), "edge-back strip")
         XCTAssertEqual(PlayerAdjuster.zone(x: 60, width: w, landscape: false, edge: e), .brightness)
-        XCTAssertNil(PlayerAdjuster.zone(x: 81, width: w, landscape: false, edge: e), "middle pages")
+        XCTAssertNil(PlayerAdjuster.zone(x: 115, width: w, landscape: false, edge: e), "middle pages")
         XCTAssertNil(PlayerAdjuster.zone(x: 200, width: w, landscape: false, edge: e))
-        XCTAssertNil(PlayerAdjuster.zone(x: 319, width: w, landscape: false, edge: e))
+        XCTAssertNil(PlayerAdjuster.zone(x: 285, width: w, landscape: false, edge: e))
         XCTAssertEqual(PlayerAdjuster.zone(x: 350, width: w, landscape: false, edge: e), .volume)
     }
     func testLandscapeReservesMiddleForEpisodePaging() {
         let w: CGFloat = 900, e: CGFloat = 36
         XCTAssertNil(PlayerAdjuster.zone(x: 10, width: w, landscape: true, edge: e))
         XCTAssertEqual(PlayerAdjuster.zone(x: 100, width: w, landscape: true, edge: e), .brightness)
-        for x: CGFloat in [180, 300, 450, 600, 720] {
-            XCTAssertNil(PlayerAdjuster.zone(x: x, width: w, landscape: true, edge: e), "middle pages at \(x)")
-        }
+        XCTAssertEqual(PlayerAdjuster.zone(x: 300, width: w, landscape: true, edge: e), .brightness)
+        XCTAssertNil(PlayerAdjuster.zone(x: 450, width: w, landscape: true, edge: e), "middle band")
+        XCTAssertEqual(PlayerAdjuster.zone(x: 600, width: w, landscape: true, edge: e), .volume)
         XCTAssertEqual(PlayerAdjuster.zone(x: 800, width: w, landscape: true, edge: e), .volume)
         XCTAssertNil(PlayerAdjuster.zone(x: 899, width: w, landscape: true, edge: e), "system edge")
     }

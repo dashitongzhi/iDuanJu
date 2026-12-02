@@ -128,23 +128,29 @@ final class WebDAVSync: ObservableObject {
 
         _ = try await Self.probeAndEnsureFolder(target)
 
-        // 1. Pull remote snapshot if present and smart-merge locally.
+        // 1. Pull remote snapshot if present, preserve peer native blobs, and smart-merge locally.
         var mergedRemote = false
+        var carryover: AppBackup.RemoteCarryover? = nil
         if let remoteData = try await Self.getFile(target) {
             if AppBackup.isBackupData(remoteData) {
+                carryover = AppBackup.extractCarryover(from: remoteData)
                 _ = try await AppBackup.restore(from: remoteData)
                 mergedRemote = true
             }
         }
 
-        // 2. Pack merged local state and upload back to WebDAV.
-        let localData = try await AppBackup.createBackupData()
+        // 2. Pack merged local state (preserving peer native snapshot) and upload back to WebDAV.
+        let localData = try await AppBackup.createBackupData(preserving: carryover)
         try await Self.putFile(target, data: localData)
 
         let plugins = PluginStore.shared.plugins.count
         let history = LibraryStore.shared.progress.count
         let favs = LibraryStore.shared.allFavorites.count
-        let msg = (mergedRemote ? "双向合并完成" : "首次上传完成") + " · 插件 \(plugins) · 进度 \(history) · 收藏 \(favs)"
+        let books = NovelStore.shared.books.count
+        let mf = MusicFreePluginStore.shared.plugins.count
+        let bookPart = books > 0 ? " · 小说 \(books)" : ""
+        let mfPart = mf > 0 ? " · 音源 \(mf)" : ""
+        let msg = (mergedRemote ? "双向合并完成" : "首次上传完成") + " · 插件 \(plugins) · 进度 \(history) · 收藏 \(favs)\(bookPart)\(mfPart)"
         recordStatus(msg, stampDate: true)
         return msg
     }

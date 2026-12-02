@@ -4,9 +4,12 @@ import SwiftUI
 /// hidden behind Face ID (`SourceGate`).
 struct SourcesView: View {
     @ObservedObject private var gate = SourceGate.shared
-    @ObservedObject private var plugins = PluginStore.shared
-    @ObservedObject private var cms = CMSStore.shared
+    @ObservedObject private var pluginStore = PluginStore.shared
+    @ObservedObject private var cmsStore = CMSStore.shared
+    @ObservedObject private var danmaku = DanmakuSettings.shared
     @State private var message: String?
+    @State private var showHomeOrder = false
+    @State private var showAdultManage = false
     @State private var bufferMB = BufferSettings.megabytes
     @State private var cacheBytes: Int64 = 0
     @State private var mediaCacheBytes: Int64 = 0
@@ -15,6 +18,21 @@ struct SourcesView: View {
     @State private var testingRoutes = false
     @State private var routeResults: [(name: String, detail: String, ok: Bool)] = []
     @State private var currentMissAVMirror: String? = nil
+    @State private var defaultRate: Double = {
+        let saved = UserDefaults.standard.double(forKey: "stv.player.rate")
+        let options: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
+        guard saved > 0 else { return 1.0 }
+        return options.min(by: { abs($0 - saved) < abs($1 - saved) }) ?? 1.0
+    }()
+    @State private var autoNext: Bool = UserDefaults.standard.object(forKey: "stv.player.autoNext") as? Bool ?? true
+    @State private var autoNextDrama: Bool = UserDefaults.standard.object(forKey: "stv.player.autoNextDrama") as? Bool ?? true
+
+    private static let rateOptions: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
+
+    private var homeOrderSummary: String {
+        let labels = HomeSource.all.prefix(4).map(\.label)
+        return labels.joined(separator: " · ") + (HomeSource.all.count > 4 ? "…" : "")
+    }
 
     var body: some View {
         ScrollView {
@@ -26,7 +44,17 @@ struct SourcesView: View {
                     DSSection("内置常规片源", separatorInset: 58) {
                         DSRow(title: DramaSource.hongguo.label, icon: "play.rectangle.on.rectangle") { DSStatus(text: "内置", tone: .muted) }
                         DSRow(title: "包子漫画 · MangaDex", icon: "book.closed") { DSStatus(text: "内置", tone: .muted) }
+                    }
+                    DSSection("首页展示与排序", separatorInset: 58) {
+                        DSRow("首页来源排序", icon: "arrow.up.arrow.down", subtitle: homeOrderSummary, value: gate.homeOrder.isEmpty ? "默认" : "自定义", chevron: true) {
+                            showHomeOrder = true
+                        }
+                        .accessibilityIdentifier("sources.homeOrder")
+                        DSToggleRow("显示「频道」标签", isOn: Binding(get: { gate.showChannelsTab }, set: { gate.setShowChannelsTab($0) }), icon: "paperplane")
+                        DSToggleRow("显示「漫画」标签", isOn: Binding(get: { gate.showMangaTab }, set: { gate.setShowMangaTab($0) }), icon: "book")
+                        DSToggleRow("显示「小说」标签", isOn: Binding(get: { gate.showNovelTab }, set: { gate.setShowNovelTab($0) }), icon: "text.book.closed")
                         DSToggleRow("底部导航显示「音乐」", isOn: Binding(get: { gate.showMusicTab }, set: { gate.setShowMusicTab($0) }), icon: "music.note", subtitle: "在底部导航栏显示独立音乐入口")
+                        DSToggleRow("启用苹果 CMS 采集站", isOn: Binding(get: { gate.enableCMS }, set: { gate.setEnableCMS($0) }), icon: "server.rack", subtitle: "默认关闭；开启后可在「插件」中管理采集站并在首页与搜索中显示")
                     }
                     DSSection("内置 18+ 片源", separatorInset: 58) {
                         DSToggleRow(DramaSource.huangguo.label, isOn: Binding(get: { gate.huangguo }, set: { gate.setHuangguo($0) }), icon: "film.stack",
@@ -39,38 +67,41 @@ struct SourcesView: View {
                             gate.setAllBuiltinAdult(!allBuiltinOn)
                         }
                     }
-                    DSSection("扩展插件与采集站",
-                              footer: "这里的启用状态与「插件与订阅管理」实时同步。",
+                    DSSection(gate.enableCMS ? "扩展插件与采集站" : "扩展插件",
+                              footer: "这里的启用状态与「插件管理」实时同步。",
                               separatorInset: 58) {
-                        DSLinkRow("插件与订阅管理", route: Route.plugins, icon: "puzzlepiece.extension", subtitle: "管理 JS 扩展插件、订阅更新与苹果 CMS 采集站；开关与插件页实时同步")
+                        DSLinkRow("插件管理", route: Route.plugins, icon: "puzzlepiece.extension", subtitle: gate.enableCMS ? "导入 .idjplugin 插件、订阅、苹果 CMS 采集站与账号登录" : "导入 .idjplugin 插件、订阅与账号登录")
                             .accessibilityIdentifier("sources.plugins")
-                        let extPlugins = plugins.visiblePlugins.filter {
+                        let adultPlugins = pluginStore.plugins.filter {
                             !PluginStore.nativeShadowedIDs.contains($0.id) && $0.manifest.adult && [.video, .shortdrama].contains($0.manifest.type)
                         }
-                        ForEach(extPlugins) { p in
-                            DSToggleRow(p.manifest.name,
-                                        isOn: Binding(get: { p.enabled }, set: { plugins.setEnabled(p.id, $0) }),
-                                        icon: "puzzlepiece.extension",
-                                        subtitle: Self.note(.plugin(p.id)))
-                        }
-                        ForEach(cms.visibleSites.filter(\.adult)) { s in
-                            DSToggleRow(s.name,
-                                        isOn: Binding(get: { s.enabled }, set: { cms.setEnabled(s.key, $0) }),
-                                        icon: "server.rack",
-                                        subtitle: Self.note(s.source))
+                        let adultCMS = gate.enableCMS ? cmsStore.sites.filter { $0.adult && $0.origin != "TVBox" && !$0.origin.hasPrefix("TVBox") } : []
+                        let adultTotal = adultPlugins.count + adultCMS.count
+                        let adultEnabledCount = adultPlugins.filter(\.enabled).count + adultCMS.filter(\.enabled).count
+                        if adultTotal > 0 {
+                            DSRow(
+                                "管理 18+ 扩展片源",
+                                icon: "lock.shield",
+                                subtitle: "支持搜索过滤与一键全开 / 全停，避免长列表占屏",
+                                value: "已启用 \(adultEnabledCount)/\(adultTotal)",
+                                chevron: true
+                            ) {
+                                showAdultManage = true
+                            }
                         }
                     }
                     DSSection("频道与漫画（18+ 开关）",
                               footer: "开启后，已标记为成人的频道与成人漫画插件才会显示；关闭后收藏、观看记录仍保留在本机，只是不再显示。",
                               separatorInset: 58) {
                         DSToggleRow("成人 Telegram 频道", isOn: Binding(get: { gate.adultChannels }, set: { gate.setAdultChannels($0) }), icon: "paperplane",
-                                    subtitle: "控制你标记为成人的 Telegram 频道")
+                                    subtitle: "你标记为成人的 Telegram 频道；开启后才出现在「频道」")
                             .accessibilityIdentifier("sources.adultChannels")
                         DSToggleRow("成人漫画源", isOn: Binding(get: { gate.adultManga }, set: { gate.setAdultManga($0) }), icon: "book.closed",
-                                    subtitle: "总开关：控制成人漫画插件可见性；单个漫画源启用与账号登录请在「插件与订阅管理」设置")
+                                    subtitle: "总开关：控制成人漫画插件可见性；单个漫画源启用与账号登录请在「插件管理」设置；插件结果一律过滤未成年人相关标签")
                     }
                     connections
                     playback
+                    danmakuPreferences
                     privacy
                 }
             }
@@ -79,6 +110,8 @@ struct SourcesView: View {
         .compatDefaultScrollAnchor(DebugScroll.anchor)
         .dsNavigation("片源管理")
         .dsToast($message, icon: "checkmark.circle.fill")
+        .sheet(isPresented: $showHomeOrder) { HomeSourceOrderSheet() }
+        .sheet(isPresented: $showAdultManage) { AdultSourcesManageSheet() }
         .task { if gate.lockEnabled { await gate.unlock() } }
         .task { cacheBytes = await Task.detached { PrefetchStore.shared.totalBytes() }.value }
         .task { mediaCacheBytes = await Task.detached { CoverStore.diskBytes() + EpisodePlaybackLoader.diskBytes() }.value }
@@ -145,6 +178,29 @@ struct SourcesView: View {
     private var playback: some View {
         DSSection("播放设置", separatorInset: 58) {
             VStack(alignment: .leading, spacing: 12) {
+                DSRowLabel(title: "默认播放倍速", icon: "speedometer", subtitle: "打开任意剧集时默认生效，支持播放器内随时微调")
+                SegmentedTabs(
+                    items: Self.rateOptions,
+                    selection: $defaultRate,
+                    label: { String(format: $0.truncatingRemainder(dividingBy: 1) == 0 ? "%.1f×" : "%.2f×", $0) },
+                    idPrefix: "settings.rate"
+                )
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("settings.rate")
+                .compatOnChange(of: defaultRate) { v in
+                    UserDefaults.standard.set(v, forKey: "stv.player.rate")
+                }
+            }
+            .dsRow(vertical: 14)
+            DSToggleRow("自动连播下一集", isOn: Binding(get: { autoNext }, set: {
+                autoNext = $0
+                UserDefaults.standard.set($0, forKey: "stv.player.autoNext")
+            }), icon: "play.square.stack", subtitle: "当前集播完自动切至下一集")
+            DSToggleRow("播完连刷推荐", isOn: Binding(get: { autoNextDrama }, set: {
+                autoNextDrama = $0
+                UserDefaults.standard.set($0, forKey: "stv.player.autoNextDrama")
+            }), icon: "sparkles.tv", subtitle: "追完最后一集后自动衔接下一部推荐短剧")
+            VStack(alignment: .leading, spacing: 12) {
                 DSRowLabel(title: "长视频预缓冲", icon: "arrow.down.circle", subtitle: "播放时从当前位置向后预先下载到本机，弱网下拖动/连续观看更流畅；短剧仍按预加载后续 3–4 集")
                 SegmentedTabs(items: BufferSettings.options, selection: $bufferMB, label: { BufferSettings.label($0) }, idPrefix: "settings.prebuffer")
                     .accessibilityElement(children: .contain)
@@ -179,6 +235,45 @@ struct SourcesView: View {
                     message = "已清空封面与短剧缓存"
                 }
             }
+        }
+    }
+
+    private var danmakuPreferences: some View {
+        DSSection("全局弹幕偏好", separatorInset: 58) {
+            DSToggleRow("默认开启弹幕", isOn: $danmaku.enabled, icon: "text.bubble", subtitle: "进入播放器时默认展示顶部弹幕流")
+            VStack(alignment: .leading, spacing: 12) {
+                DSRowLabel(title: "弹幕显示区域", icon: "rectangle.topthird.inset.filled", subtitle: "限制弹幕仅在画面顶部指定占比内滚动，避免遮挡主角")
+                SegmentedTabs(
+                    items: Array(DanmakuSettings.Area.allCases),
+                    selection: $danmaku.area,
+                    label: { $0.label },
+                    idPrefix: "settings.dm.area"
+                )
+            }
+            .dsRow(vertical: 14)
+            VStack(alignment: .leading, spacing: 12) {
+                DSRowLabel(title: "弹幕滚动速度", icon: "hare", subtitle: "调整弹幕横穿画面的默认流速")
+                SegmentedTabs(
+                    items: Array(DanmakuSettings.Speed.allCases),
+                    selection: $danmaku.speed,
+                    label: { $0.label },
+                    idPrefix: "settings.dm.speed"
+                )
+            }
+            .dsRow(vertical: 14)
+            VStack(alignment: .leading, spacing: 8) {
+                DSRowLabel(title: "弹幕不透明度", icon: "circle.lefthalf.filled", value: "\(Int((danmaku.opacity * 100).rounded()))%")
+                Slider(value: $danmaku.opacity, in: 0.20...1.0, step: 0.05)
+                    .tint(STVTheme.accent)
+            }
+            .dsRow(vertical: 12)
+            VStack(alignment: .leading, spacing: 8) {
+                DSRowLabel(title: "弹幕字号缩放", icon: "textformat.size", value: "\(Int(danmaku.fontPoints.rounded())) pt")
+                Slider(value: $danmaku.fontScale, in: 0.65...1.40, step: 0.05)
+                    .tint(STVTheme.accent)
+            }
+            .dsRow(vertical: 12)
+            DSToggleRow("智能防挡字幕", isOn: $danmaku.avoidSubtitle, icon: "captions.bubble", subtitle: "自动避开底部字幕显示区")
         }
     }
 
@@ -306,6 +401,126 @@ struct SourcesView: View {
 
     private func siteRow(_ s: DramaSource) -> some View {
         DSToggleRow(s.label, isOn: Binding(get: { gate.isEnabled(s) }, set: { gate.set(s, on: $0) }), icon: "globe", subtitle: Self.note(s))
+    }
+
+    fileprivate struct HomeSourceOrderSheet: View {
+        @Environment(\.dismiss) private var dismiss
+        @ObservedObject private var gate = SourceGate.shared
+        @ObservedObject private var pluginStore = PluginStore.shared
+        @ObservedObject private var cmsStore = CMSStore.shared
+        @State private var list: [HomeSource] = HomeSource.all
+        @State private var draggingRow = false
+
+        var body: some View {
+            DSSheet("首页来源排序", subtitle: "按住右侧 ≡ 直接上下拖动排序", onClose: { dismiss() }) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HomeSourceOrderRows(
+                            sources: list,
+                            onChange: { updated in
+                                list = updated
+                                gate.setHomeOrder(updated.map(\.key))
+                            },
+                            onDraggingChange: { draggingRow = $0 }
+                        )
+                        if !gate.homeOrder.isEmpty {
+                            Button {
+                                DS.tick()
+                                withAnimation(DS.select) {
+                                    gate.resetHomeOrder()
+                                    list = HomeSource.all
+                                }
+                            } label: {
+                                PillButtonPlain(title: "恢复默认顺序", expand: true)
+                            }
+                            .buttonStyle(PressScale(scale: 0.98))
+                        }
+                        Text("新启用或新安装的插件会自动排在末尾，也可以随时在首页右上角展开面板里点击「排序」快速调整。")
+                            .dsFont(12, relativeTo: .caption).foregroundStyle(STVTheme.tertiary).lineSpacing(3).padding(.horizontal, 4)
+                    }
+                    .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 28)
+                }
+                .scrollDisabled(draggingRow)
+            }
+            .compatOnChange(of: "\(gate.revision)-\(pluginStore.revision)-\(cmsStore.revision)") { _ in list = HomeSource.all }
+            .dsSheetChrome([.medium, .large])
+        }
+    }
+
+    fileprivate struct AdultSourcesManageSheet: View {
+        @Environment(\.dismiss) private var dismiss
+        @ObservedObject private var gate = SourceGate.shared
+        @ObservedObject private var pluginStore = PluginStore.shared
+        @ObservedObject private var cmsStore = CMSStore.shared
+        @State private var query = ""
+
+        private var adultPlugins: [InstalledPlugin] {
+            let all = pluginStore.plugins.filter { $0.manifest.adult && [.video, .shortdrama].contains($0.manifest.type) }
+            let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !q.isEmpty else { return all }
+            return all.filter { $0.manifest.name.localizedCaseInsensitiveContains(q) || $0.id.localizedCaseInsensitiveContains(q) }
+        }
+
+        private var adultCMS: [CMSSite] {
+            guard gate.enableCMS else { return [] }
+            let all = cmsStore.sites.filter { $0.adult && $0.origin != "TVBox" && !$0.origin.hasPrefix("TVBox") }
+            let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !q.isEmpty else { return all }
+            return all.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.api.localizedCaseInsensitiveContains(q) }
+        }
+
+        var body: some View {
+            DSSheet("18+ 片源管理", subtitle: "共 \(adultPlugins.count + adultCMS.count) 个匹配片源", onClose: { dismiss() }) {
+                List {
+                    Group {
+                        DSTextField("搜索 18+ 插件或采集站…", text: $query, icon: "magnifyingglass")
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        HStack(spacing: 8) {
+                            Button {
+                                DS.tick()
+                                pluginStore.setEnabledBatch(Set(adultPlugins.map(\.id)), true)
+                                for c in adultCMS { cmsStore.setEnabled(c.key, true) }
+                            } label: { PillButtonPlain(title: "当前全开", expand: true) }
+                            .buttonStyle(PressScale())
+                            Button {
+                                DS.tick()
+                                pluginStore.setEnabledBatch(Set(adultPlugins.map(\.id)), false)
+                                for c in adultCMS { cmsStore.setEnabled(c.key, false) }
+                            } label: { PillButtonPlain(title: "当前全停", expand: true) }
+                            .buttonStyle(PressScale())
+                        }
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 18, bottom: 6, trailing: 18))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+
+                    ForEach(adultPlugins) { p in
+                        DSToggleRow(
+                            p.manifest.name,
+                            isOn: Binding(get: { p.enabled }, set: { pluginStore.setEnabled(p.id, $0) }),
+                            icon: "puzzlepiece.extension",
+                            subtitle: "JS 插件 · " + (p.manifest.httpDomains.first ?? p.manifest.id)
+                        )
+                        .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 0, trailing: 18))
+                        .listRowBackground(STVTheme.card)
+                    }
+                    ForEach(adultCMS) { c in
+                        DSToggleRow(
+                            c.name,
+                            isOn: Binding(get: { c.enabled }, set: { cmsStore.setEnabled(c.key, $0) }),
+                            icon: "server.rack",
+                            subtitle: "苹果 CMS · " + (URL(string: c.api)?.host ?? c.api)
+                        )
+                        .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 0, trailing: 18))
+                        .listRowBackground(STVTheme.card)
+                    }
+                }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+            }
+            .dsSheetChrome([.medium, .large])
+        }
     }
 
     static func note(_ s: DramaSource) -> String {

@@ -39,17 +39,33 @@ enum MusicPlayMode: String, CaseIterable {
 /// - Acquires `PlaybackBackgroundLease` during manual background track changes or auto-fallback resolution.
 /// - Smooth 180ms fade-out on video/TTS interruption & 500ms fade-in on smart resume via `AppAudioArbiter`.
 /// - Supports Sleep Timer with 30s smooth background fade-out.
+/// High-frequency (4 Hz) playback clock isolated from `MusicPlayerEngine` so periodic `currentTime`
+/// ticks ONLY re-render the Now Playing scrubber instead of invalidating `RootTabView` and every music screen.
+@MainActor
+final class MusicPlaybackClock: ObservableObject {
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+}
+
 @MainActor
 final class MusicPlayerEngine: ObservableObject {
     static let shared = MusicPlayerEngine()
+
+    let clock = MusicPlaybackClock()
 
     @Published private(set) var currentTrack: MusicTrack?
     @Published private(set) var queue: [MusicTrack] = []
     @Published private(set) var currentIndex: Int = 0
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var isLoading: Bool = false
-    @Published private(set) var currentTime: Double = 0
-    @Published private(set) var duration: Double = 0
+    private(set) var currentTime: Double {
+        get { clock.currentTime }
+        set { clock.currentTime = newValue }
+    }
+    private(set) var duration: Double {
+        get { clock.duration }
+        set { clock.duration = newValue }
+    }
     @Published private(set) var lyrics: [MusicLyricLine] = []
     @Published private(set) var activeLyricIndex: Int = 0
     @Published private(set) var signalPath: MusicSignalPath?
@@ -60,7 +76,9 @@ final class MusicPlayerEngine: ObservableObject {
     @Published var playbackRate: Float = 1.0 {
         didSet { if isPlaying { player.rate = playbackRate } }
     }
-    @Published var showFullPlayer: Bool = false
+    @Published var showFullPlayer: Bool = false {
+        didSet { if showFullPlayer { updateActiveLyric(at: clock.currentTime) } }
+    }
     @Published var miniBarDismissed: Bool = false
     @Published private(set) var sleepRemainingSec: Int?
     @Published private(set) var immersiveHolders: Set<String> = []
@@ -206,8 +224,8 @@ final class MusicPlayerEngine: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        let clamped = min(max(0, seconds), max(duration, 1))
-        currentTime = clamped
+        let clamped = min(max(0, seconds), max(clock.duration, 1))
+        clock.currentTime = clamped
         player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600), toleranceBefore: CMTime(seconds: 0.15, preferredTimescale: 600), toleranceAfter: CMTime(seconds: 0.15, preferredTimescale: 600))
         updateActiveLyric(at: clamped)
         updateLockScreenInfo()
@@ -375,8 +393,8 @@ final class MusicPlayerEngine: ObservableObject {
         activeLoadTask?.cancel()
         fadeTask?.cancel()
         currentTrack = track
-        currentTime = 0
-        duration = track.durationSec
+        clock.currentTime = 0
+        clock.duration = track.durationSec
         lyrics = []
         activeLyricIndex = 0
         isLoading = true
@@ -499,7 +517,31 @@ final class MusicPlayerEngine: ObservableObject {
                 case .readyToPlay:
                     self.isLoading = false
                     let d = observed.duration.seconds
-                    if d.isFinite && d > 1 { self.duration = d }
+                    if d.isFinite && d > 1 {
+                        if abs(self.clock.duration - d) >= 0.25 {
+                            self.clock.duration = d
+                        }
+                        // Universal preview guard: if actual decoded stream is ~15-65s on a full-length song, mark accurately as preview.
+                        if track.durationSec > 75 && d >= 10 && d <= 65 && d < track.durationSec * 0.55 && self.activeEntitlement != .preview {
+                            self.activeEntitlement = .preview
+                            let secInt = Int(round(d))
+                            if !self.activeQualityLabel.contains("试听") {
+                                self.activeQualityLabel = "\(self.activeQualityLabel) · \(secInt)s试听"
+                            }
+                            if var cur = self.currentTrack, cur.id == track.id {
+                                cur.entitlement = .preview
+                                cur.qualityLabel = self.activeQualityLabel
+                                self.currentTrack = cur
+                            }
+                            self.statusMessage = "当前音频仅返回 \(secInt) 秒试听片段，可点「换源」或登录账号听完整版"
+                        }
+                    }
+                    if MusicFXStore.shared.settings.on {
+                        Task { @MainActor in
+                            _ = await MusicFXTap.apply(on: true, item: observed, qualityLabel: self.activeQualityLabel)
+                            self.refreshSignalPathOutput()
+                        }
+                    }
                     if !didInitialSeek && resumeSec > 1.0 {
                         didInitialSeek = true
                         let target = min(resumeSec, max(self.duration - 1, 0))
@@ -535,7 +577,9 @@ final class MusicPlayerEngine: ObservableObject {
             }
         }
 
-        let outputName = AVAudioSession.sharedInstance().currentRoute.outputs.first?.portName ?? "本机扬声器"
+        MusicAudioRoute.shared.refresh()
+        let route = MusicAudioRoute.shared
+        let fx = MusicFXStore.shared.settings
         let isLossless = resolved.qualityLabel.localizedCaseInsensitiveContains("FLAC")
             || resolved.qualityLabel.localizedCaseInsensitiveContains("ALAC")
             || resolved.qualityLabel.localizedCaseInsensitiveContains("Hi-Res")
@@ -546,19 +590,49 @@ final class MusicPlayerEngine: ObservableObject {
             sourceStage: "\(resolved.actualSource.fullName) · 客户端直解",
             streamStage: resolved.isCached ? "本机 LRU 离线缓存" : "直连 CDN / NAS 原流（零中转）",
             decodeStage: "AVPlayer 本机硬解 · \(resolved.qualityLabel)",
-            outputStage: outputName,
-            isLossless: isLossless,
+            processingStage: fx.on ? "均衡器已开启（\(fx.preset) · 12 段实时 DSP · 非直通）" : "无处理 · 原始直通",
+            outputStage: route.formattedOutputStage,
+            deviceCapabilityNote: route.capabilityNote,
+            isLossless: isLossless && !route.isBluetooth,
             isCached: resolved.isCached
         )
 
         if resolved.actualSource != track.source {
             statusMessage = "已自动换源至 \(resolved.actualSource.label)（\(resolved.qualityLabel)）"
         } else if resolved.entitlement == .preview {
-            statusMessage = "当前歌曲仅返回试听片段，可点「换源」切其他平台"
+            statusMessage = "当前歌曲仅返回试听片段，可点「换源」切其他平台或登录账号"
         }
 
         updateLockScreenInfo()
         fetchArtworkForLockScreen(urlString: track.coverURL)
+    }
+
+    /// Live attach/detach of Yimeng 12-biquad MTAudioProcessingTap on the current AVPlayerItem (zero restart).
+    func applyEffectsState() {
+        let on = MusicFXStore.shared.settings.on
+        let item = player.currentItem
+        let q = activeQualityLabel
+        Task { @MainActor in
+            _ = await MusicFXTap.apply(on: on, item: item, qualityLabel: q)
+            refreshSignalPathOutput()
+        }
+    }
+
+    func refreshSignalPathOutput() {
+        guard var sp = signalPath else { return }
+        let route = MusicAudioRoute.shared
+        let fx = MusicFXStore.shared.settings
+        sp.processingStage = fx.on ? "均衡器已开启（\(fx.preset) · 12 段实时 DSP · 非直通）" : "无处理 · 原始直通"
+        sp.outputStage = route.formattedOutputStage
+        sp.deviceCapabilityNote = route.capabilityNote
+        let rawLossless = activeQualityLabel.localizedCaseInsensitiveContains("FLAC")
+            || activeQualityLabel.localizedCaseInsensitiveContains("ALAC")
+            || activeQualityLabel.localizedCaseInsensitiveContains("Hi-Res")
+            || activeQualityLabel.contains("母带")
+            || activeQualityLabel.contains("无损")
+            || activeQualityLabel.contains("SQ")
+        sp.isLossless = rawLossless && !route.isBluetooth && !fx.on
+        signalPath = sp
     }
 
     private func handleItemFailure(for track: MusicTrack, failedURL: URL, error: Error?) {
@@ -598,14 +672,22 @@ final class MusicPlayerEngine: ObservableObject {
 
     private func onTimeTick(_ sec: Double) {
         guard sec.isFinite, sec >= 0 else { return }
-        currentTime = sec
-        if let itemDur = player.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 1 {
-            duration = itemDur
+        if isPlaying || abs(clock.currentTime - sec) >= 0.25 {
+            if abs(clock.currentTime - sec) >= 0.05 {
+                clock.currentTime = sec
+            }
         }
-        updateActiveLyric(at: sec)
+        if let itemDur = player.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 1 {
+            if abs(clock.duration - itemDur) >= 0.25 {
+                clock.duration = itemDur
+            }
+        }
+        if showFullPlayer {
+            updateActiveLyric(at: sec)
+        }
 
         // Pre-resolve next track when <= 20s remain so background transition is gapless & never suspended.
-        let remaining = duration - sec
+        let remaining = clock.duration - sec
         if isPlaying, remaining > 1, remaining <= 20, queue.count > 1, playMode != .loopOne {
             let nextIdx = (currentIndex + 1) % queue.count
             let nextTrack = queue[nextIdx]
@@ -800,14 +882,22 @@ final class MusicPlayerEngine: ObservableObject {
     }
 
     private func backgroundCacheIfEligible(url: URL, headers: [String: String], for track: MusicTrack) {
+        let dir = MusicStore.shared.cacheDirectory
+        let maxMB = MusicStore.shared.settings.maxCacheMB
+        let base = MusicStore.safeCacheStem(for: track.id)
         Task.detached(priority: .background) {
             var req = URLRequest(url: url)
             for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
             guard let (data, resp) = try? await MusicDirectNet.mediaSession.data(for: req),
                   let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  data.count <= 45 * 1024 * 1024 else { return }
+                  data.count > 16_384,
+                  data.count <= 45 * 1024 * 1024,
+                  let ext = MusicStore.detectAudioExtension(data: data, url: url) else { return }
+            MusicStore.writeCachedAudioOffMain(data: data, ext: ext, base: base, dir: dir, maxCacheMB: maxMB)
+            let stats = MusicStore.computeCacheStats(in: dir)
             await MainActor.run {
-                MusicStore.shared.cacheAudioData(data, for: track, sourceURL: url)
+                MusicStore.shared.refreshCacheStats()
+                _ = stats
             }
         }
     }

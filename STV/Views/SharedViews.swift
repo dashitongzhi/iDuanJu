@@ -50,6 +50,13 @@ struct BoardSpec: Hashable, Identifiable {
         case .site(_, let c): c.title
         }
     }
+    var isRank: Bool {
+        switch kind {
+        case .hongguo: true
+        case .huangguo: false
+        case .site(_, let c): c.isRank
+        }
+    }
     func fetch(_ prev: HGPage, _ seen: [HGSeries]) async throws -> HGPage {
         switch kind {
         case .hongguo(let g, let s):
@@ -60,6 +67,9 @@ struct BoardSpec: Hashable, Identifiable {
             #if DEBUG
             if let fx = HeroFixtures.page(src, c) { return fx }
             #endif
+            if src.pluginID != nil {
+                return try await JSVideoProvider(source: src).listBoard(c, prev: prev, seenIds: seen.map(\.seriesId))
+            }
             guard let p = Sites.provider(src) else { throw ProviderError.unsupported(src.label) }
             return try await p.list(c, page: max(1, prev.nextOffset ?? 1))
         }
@@ -73,7 +83,8 @@ enum Route: Hashable {
     case actor(HGCelebrity)
     case search
     case searchFromSource(DramaSource)
-    case searchFor(String)
+    case searchInFolder(String)
+    case searchFor(String, source: DramaSource? = nil)
     case actorRank
     case favorites
     case history
@@ -98,6 +109,7 @@ enum Route: Hashable {
     case mangaLibrary
     case tdChat(Int64, String)
     case plugins
+    case contentFilter
     case tvboxConfig
     case novel
     case webdav
@@ -125,7 +137,8 @@ extension View {
             case .actor(let a): ActorView(actor: a)
             case .search: SearchView(pushed: true)
             case .searchFromSource(let source): SearchView(pushed: true, initialSource: source)
-            case .searchFor(let q): SearchView(pushed: true, initialQuery: q)
+            case .searchInFolder(let fid): SearchView(pushed: true, initialFolderID: fid)
+            case .searchFor(let q, let src): SearchView(pushed: true, initialQuery: q, initialSource: src)
             case .actorRank: ActorRankView()
             case .favorites: LibraryListView(kind: .favorites)
             case .history: LibraryListView(kind: .history)
@@ -144,16 +157,17 @@ extension View {
             case .musicArtist(let ref): MusicArtistDetailView(ref: ref)
             case .musicAlbum(let ref): MusicAlbumDetailView(ref: ref)
             case .musicChart(let c):
-                MusicTrackListView(title: c.name, subtitle: c.updatedLabel, sourceLabel: c.source.label, tracks: c.tracks, canClone: true)
+                MusicTrackListView(title: c.name, subtitle: c.updatedLabel, sourceLabel: c.displaySourceLabel, tracks: c.tracks, canClone: true)
             case .musicPlaylist(let p):
                 MusicTrackListView(
                     title: p.name,
                     subtitle: p.subtitle,
-                    sourceLabel: p.source?.label ?? "本地歌单",
+                    sourceLabel: p.pluginId.flatMap { PluginStore.snapshot($0)?.manifest.name } ?? p.source?.label ?? "本地歌单",
                     tracks: p.tracks,
                     canClone: p.isCloud,
                     remoteSource: p.source,
                     remotePlaylistId: p.remoteId,
+                    remotePluginId: p.pluginId,
                     playlistId: p.id
                 )
             case .musicDailyRec(let list):
@@ -162,6 +176,7 @@ extension View {
             case .mangaLibrary: MangaLibraryView()
             case .tdChat(let id, let t): TDChatView(chatId: id, title: t)
             case .plugins: PluginsView()
+            case .contentFilter: ContentFilterSettingsView()
             case .tvboxConfig: TVBoxConfigView()
             case .novel: NovelHomeView()
             case .webdav: WebDAVSyncView()

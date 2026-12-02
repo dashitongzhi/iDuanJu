@@ -207,8 +207,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// Container found by reading the first bytes of an address that does not say what it is.
     private var probed: [String: MediaContainer] = [:]
     private var watchdog: Task<Void, Never>?
-    /// True once the current item has shown a frame (or moved its clock: audio-only streams).
-    private var started = false
+    /// True once the current item has actually rendered a frame or begun advancing playback
+    /// (not merely loaded playlist metadata / duration).
+    @Published private(set) var hasFirstFrame = false
     private var startPosition = 0.0
     /// Position to keep when the same episode is reopened from another 线路.
     private var carryPosition: (index: Int, seconds: Double)?
@@ -283,7 +284,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private var statusObservation: NSKeyValueObservation?
     @Published private(set) var waitingForMedia = false
     private var audioObservers: [NSObjectProtocol] = []
-    private var nowPlaying: MPNowPlayingSession?
     @Published private(set) var pipActive = false
     @Published var pipError: String?
     @Published private(set) var restoringPiP = false
@@ -317,14 +317,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     func start() {
         guard observer == nil else { return }
         teardownCompleted = false
-        let player = av.player
-        let session = MPNowPlayingSession(players: [player])
-        session.automaticallyPublishesNowPlayingInfo = true
-        nowPlaying = session
-        let commands = session.remoteCommandCenter
-        commands.playCommand.addTarget(self, action: #selector(remotePlay))
-        commands.pauseCommand.addTarget(self, action: #selector(remotePause))
-        commands.togglePlayPauseCommand.addTarget(self, action: #selector(remoteToggle))
+        // Do not create MPNowPlayingSession for AVPlayer: on iOS 16.1 its deallocation leaves
+        // a stale KVO observance on the player, which can trap in AVPlayer's later rate callback.
+        // Shared remote commands and MPNowPlayingInfoCenter.default() serve both engines.
         #if DEBUG
         // UI tests: an interruption that never ends (STV_FAKE_INTERRUPT=<seconds after start>).
         if let s = ProcessInfo.processInfo.environment["STV_FAKE_INTERRUPT"].flatMap(Double.init) {
@@ -345,17 +340,33 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             }
         })
         bindTransportRequests(engine)
-        // One clock for both cores (AVPlayer periodic observers do not exist on Aether's software route).
+        observer = NSObject()
+        startTimer()
+        registerSharedCommands()
+    }
+
+    private func startTimer() {
+        guard !teardownCompleted, timer == nil else { return }
+        // One clock for both cores (AVPlayer periodic observers do not exist on MPV).
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
-        observer = t
-        registerSharedCommands()
     }
 
-    /// Lock-screen / headset commands while Aether plays (AVPlayer's own MPNowPlayingSession covers the fallback).
+    private func pauseTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func setPrefetchPaused(_ paused: Bool) {
+        for tok in prefetchTokens.values {
+            LocalHLSProxy.shared.setPaused(tok, paused)
+        }
+    }
+
+    /// Lock-screen / headset commands for either playback core.
     private func registerSharedCommands() {
         guard !sharedCommandsRegistered else { return }
         sharedCommandsRegistered = true
@@ -366,7 +377,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     }
 
     private func publishNowPlaying() {
-        guard engineKind == .mpv, let i = readyIndex, episodes.indices.contains(i) else { return }
+        guard AppAudioArbiter.shared.canClearNowPlaying(for: .video), let i = readyIndex, episodes.indices.contains(i) else { return }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
             MPMediaItemPropertyTitle: detail?.title ?? series.title,
             MPMediaItemPropertyAlbumTitle: series.source.isLongVideo ? series.source.label : "第\(episodes[i].ep)集",
@@ -424,9 +435,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         av.stop()
         mpvInstance?.shutdown()
         mpvInstance = nil
-        if let commands = nowPlaying?.remoteCommandCenter {
-            [commands.playCommand, commands.pauseCommand, commands.togglePlayPauseCommand].forEach { $0.removeTarget(self) }
-        }
         if sharedCommandsRegistered {
             let c = MPRemoteCommandCenter.shared()
             [c.playCommand, c.pauseCommand, c.togglePlayPauseCommand].forEach { $0.removeTarget(self) }
@@ -435,7 +443,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             }
         }
-        nowPlaying = nil
         if pip?.isPictureInPictureActive == true {
             pip?.stopPictureInPicture()
         }
@@ -444,6 +451,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         pipActive = false
         pipPossible = false
         readyIndex = nil
+        hasFirstFrame = false
+        waitingForMedia = false
         current = nil
         finaleEnded = false
         backgrounded = false
@@ -459,9 +468,12 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         telemetry.prebuffer = nil
         externalSubtitles.clear()
         LibraryStore.shared.flush()
-        Self.activeAudioOwners.remove(ObjectIdentifier(self))
+        let removedOwner = Self.activeAudioOwners.remove(ObjectIdentifier(self)) != nil
+        if removedOwner && Self.activeAudioOwners.isEmpty {
+            AppAudioArbiter.shared.release(.video)
+        }
         if audioSessionActive {
-            if Self.activeAudioOwners.isEmpty {
+            if Self.activeAudioOwners.isEmpty && AppAudioArbiter.shared.activeOwner == .none {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
             audioSessionActive = false
@@ -507,6 +519,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         streams[i] = list
         chosen[i] = stream
         readyIndex = nil
+        hasFirstFrame = false
         wantsPlayback = true
         activate(i)
     }
@@ -526,8 +539,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             attempts.removeAll()
             PlayLinePrefs.set(lines[index].id, for: series)
         }
-        if started, !isLive { carryPosition = (next, seekHold?.target ?? engine.currentTime) }
+        if hasFirstFrame, !isLive { carryPosition = (next, seekHold?.target ?? engine.currentTime) }
         readyIndex = nil
+        hasFirstFrame = false
         tasks.values.forEach { $0.cancel() }
         tasks.removeAll()
         prefetchTokens.values.forEach { LocalHLSProxy.shared.release($0) }
@@ -580,8 +594,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         if pip.isPictureInPictureActive {
             continuePiP = false
             restoringPiP = true
+            pipActive = false
             pip.stopPictureInPicture()
         } else if pip.isPictureInPicturePossible {
+            restoringPiP = false
             pip.startPictureInPicture()
         }
     }
@@ -611,9 +627,15 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         guard controller === pip else { return }
         pipActive = false
+        restoringPiP = false
         engine.setPiPActive(false)
         continuePiP = false
         if !backgrounded { pipError = error.localizedDescription }
+    }
+
+    func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        guard controller === pip else { return }
+        if !continuePiP { pipActive = false }
     }
 
     func pictureInPictureController(_ controller: AVPictureInPictureController,
@@ -670,6 +692,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             setPaused(true, fromBackground: true)
         } else {
             pausedByBackground = false
+            if !pipActive && !continuePiP { setPrefetchPaused(true) }
         }
     }
 
@@ -679,6 +702,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             continuePiP = false
             restoringPiP = true
             pipActive = false
+            pip?.stopPictureInPicture()
         }
     }
 
@@ -691,8 +715,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         audioSessionActive = false
         continuePiP = false
         if !pipActive { engine.setPiPActive(false) }
+        if readyIndex != nil { startTimer() }
         if pip?.isPictureInPictureActive == true {
             restoringPiP = true
+            pipActive = false
             pip?.stopPictureInPicture()
         }
         if resumeFromBackground && !interrupted { setPaused(false) } else { resumeIfRequested() }
@@ -826,6 +852,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     func activate(_ i: Int) {
         guard i == current, episodes.indices.contains(i), observer != nil else { return }
+        startTimer()
         save(force: true)
         let token = UUID()
         activation = token
@@ -833,7 +860,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         seekTask = nil
         pendingSeekTarget = nil
         watchdog?.cancel()
-        started = false
+        hasFirstFrame = false
+        waitingForMedia = wantsPlayback
         steady = 0
         nextPrepared = false
         if (attempts[i]?.failures ?? 0) == 0 { openedAt = Date() }
@@ -976,6 +1004,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 if continuePiP { engine.setPiPActive(true) }
                 refreshPiP()
                 if wantsPlayback, !interrupted { play() }
+                waitingForMedia = wantsPlayback && !interrupted && !next.hasRenderedFrame
                 if !series.source.isDynamic { armWatchdog(i, src: src, token: token) }
                 if pipActive, engine.pipIdentity == pipIdentity { continuePiP = false }
                 scheduleShortDramaPrefetch(after: i, token: token)
@@ -984,7 +1013,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                     let next = episodes.indices.filter { $0 > i && $0 <= i + 3 }.map { episodes[$0].vid }
                     Task { await HongguoClient.shared.prefetch(vids: next) }
                 }
-                if engineKind == .avplayer { _ = await nowPlaying?.becomeActiveIfPossible() } else { publishNowPlaying() }
+                publishNowPlaying()
             } catch {
                 guard activation == token, !(error is CancellationError) else { return }
                 // Resolving failed (dead line, parser down): the same episode on another line may be fine.
@@ -1015,8 +1044,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         }
     }
 
-    /// Seconds to the first frame. Short for dynamic sources (several lines, often dead ones).
-    private var patience: Double { isLive ? 6 : (series.source.isDynamic ? 8 : 15) }
+    /// Seconds to the first frame. Short for dynamic short-drama/TVBox sources; long-video overseas CDNs get 15 s.
+    private var patience: Double { isLive ? 6 : (series.source.isLongVideo ? 15 : (series.source.isDynamic ? 8 : 15)) }
 
     /// No frame after a while: move on instead of leaving a spinner. A user pause, an interruption or background time never
     /// counts as a stall.
@@ -1027,7 +1056,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             var waited = 0.0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
-                guard let self, !Task.isCancelled, self.activation == token, !self.started else { return }
+                guard let self, !Task.isCancelled, self.activation == token, !self.hasFirstFrame else { return }
                 guard self.wantsPlayback, !self.interrupted, !self.backgrounded else { continue }
                 waited += 0.5
                 guard waited >= patience else { continue }
@@ -1108,8 +1137,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         return true
     }
 
-    /// Pre-downloads and decrypts the next 1–2 short-drama episodes to local disk so episode transitions
-    /// open from `.file(...)` immediately without network stall or loading flash.
+    /// Pre-downloads and decrypts the immediate next short-drama episode to local disk so episode transitions
+    /// open from `.file(...)` immediately without network stall, avoiding duplicate proxy downloads.
     private func scheduleShortDramaPrefetch(after i: Int, token: UUID) {
         mediaPrefetchTask?.cancel()
         mediaPrefetchTask = Task { @MainActor [weak self] in
@@ -1117,14 +1146,23 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             if !self.series.source.isLongVideo, self.sourceResolver == nil {
                 try? await Task.sleep(for: .milliseconds(350))
                 guard !Task.isCancelled, self.activation == token else { return }
-                for target in [i + 1, i + 2] where self.episodes.indices.contains(target) {
-                    guard !Task.isCancelled, self.activation == token else { return }
-                    _ = try? await self.prepare(target)
-                    guard !Task.isCancelled, self.activation == token,
-                          let stream = self.chosen[target],
-                          stream.kind == .mp4Cenc || (stream.kind == .mp4Clear && !stream.url.hasPrefix("tdfile://") && !stream.url.hasPrefix("file://")) else {
-                        continue
+                let target = i + 1
+                guard self.episodes.indices.contains(target) else { return }
+                if self.chosen[target] == nil {
+                    let ep = self.episodes[target]
+                    let preferredId = SitePrefs.preferredStream[self.series.id]
+                    let wantedId = self.wanted[target]
+                    if let r = try? await Catalog.resolve(self.series, ep),
+                       let best = r.streams.first(where: { $0.id == wantedId }) ?? r.streams.first(where: { $0.id == preferredId }) ?? r.streams.first {
+                        guard !Task.isCancelled, self.activation == token else { return }
+                        self.streams[target] = r.streams
+                        self.chosen[target] = best
+                        self.resolvedAt[target] = Date()
+                        if let dm = r.danmaku, !dm.isEmpty { self.danmakuURL[target] = dm }
                     }
+                }
+                guard !Task.isCancelled, self.activation == token, let stream = self.chosen[target] else { return }
+                if stream.kind == .mp4Cenc || (stream.kind == .mp4Clear && !stream.url.hasPrefix("tdfile://") && !stream.url.hasPrefix("file://")) {
                     let vid = self.episodes[target].vid
                     if let local = try? await EpisodePlaybackLoader.playableFile(vid: vid, stream: stream) {
                         guard !Task.isCancelled, self.activation == token else { return }
@@ -1137,6 +1175,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                             self.firstFrames[target] = frame
                         }
                     }
+                } else {
+                    _ = try? await self.prepare(target)
                 }
             } else if !self.series.source.isTVBox, self.episodes.indices.contains(i + 1) {
                 // TVBox waits until the end is near (`tick`): resolving may need a hidden browser
@@ -1194,6 +1234,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// that sends nothing to one core sends nothing to the other.
     private func playbackFailed(_ i: Int, src: Source, container: MediaContainer, engine kind: PlayerEngineKind, error: Error?, stalled: Bool = false) {
         readyIndex = nil
+        hasFirstFrame = false
+        waitingForMedia = false
         watchdog?.cancel()
         var a = attempts[i] ?? Attempts()
         a.engines.insert(kind)
@@ -1233,6 +1275,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private func fail(_ i: Int, error: Error?, stalled: Bool) {
         activation = UUID()   // whatever is still opening does not matter any more
         readyIndex = nil
+        hasFirstFrame = false
+        waitingForMedia = false
         if stalled { engine.stop() } else { engine.pause() }
         let at = resolvedAt[i]
         dropAddress(i)
@@ -1368,7 +1412,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                     // and MPVKit can also play encrypted HLS with custom headers.
                     if LocalHLSProxy.token(of: s.url) != nil, let u = URL(string: s.url) { return .direct(u) }
                     let keyData = s.key.isEmpty ? nil : Bytes.fromHex(s.key).map { Data($0) }
-                    if let p = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: 0, hlsKey: keyData),
+                    if let p = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: 0, hlsKey: keyData, inlineManifest: s.hlsManifest),
                        let u = URL(string: p) {
                         if let tok = LocalHLSProxy.token(of: p) {
                             if let old = self?.prefetchTokens[i], old != tok { LocalHLSProxy.shared.release(old) }
@@ -1393,6 +1437,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private func prebuffered(_ s: HGStream, budget: Int, index i: Int) -> Source? {
         if let tok = LocalHLSProxy.token(of: s.url) {           // SupJav: already proxied
             LocalHLSProxy.shared.enablePrefetch(tok, budget: budget)
+            if let old = prefetchTokens[i], old != tok { LocalHLSProxy.shared.release(old) }
             prefetchTokens[i] = tok
             return nil
         }
@@ -1400,12 +1445,13 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         let keyData = s.key.isEmpty ? nil : Bytes.fromHex(s.key).map { Data($0) }
         switch s.kind {
         case _ where series.source.isTVBox: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, lan: s.lan)
-        case .hls: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget)
-        case .hlsAES: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, hlsKey: keyData)
+        case .hls: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, inlineManifest: s.hlsManifest)
+        case .hlsAES: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, hlsKey: keyData, inlineManifest: s.hlsManifest)
         case .mp4Clear: proxied = LocalHLSProxy.shared.mp4URL(s.url, headers: s.headers, budget: budget)
         default: proxied = nil
         }
         guard let proxied, let u = URL(string: proxied), let tok = LocalHLSProxy.token(of: proxied) else { return nil }
+        if let old = prefetchTokens[i], old != tok { LocalHLSProxy.shared.release(old) }
         prefetchTokens[i] = tok
         return .direct(u)
     }
@@ -1434,6 +1480,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private func tdStream(_ ref: TDFileRef, source: TDFileStreamSource, budget: Int, index i: Int) -> Source? {
         guard let proxied = LocalHLSProxy.shared.tdURL(ref, budget: budget, source: source),
               let u = URL(string: proxied), let tok = LocalHLSProxy.token(of: proxied) else { return nil }
+        if let old = prefetchTokens[i], old != tok { LocalHLSProxy.shared.release(old) }
         prefetchTokens[i] = tok
         return .direct(u)
     }
@@ -1470,19 +1517,24 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         }
         if value {
             engine.pause()
+            setPrefetchPaused(true)
             save(force: true)
         } else if readyIndex != nil {
+            startTimer()
             // An explicit play wins over a stale interruption: iOS does not promise an `.ended` (another app's
             // audio, PiP interrupted by another app), and waiting for it left ▶ dead until the player was reopened.
             if duration > 0, engine.currentTime >= duration - 0.15, engine.kind == .avplayer { seek(fraction: 0) }
             play()
         } else if let current, errors[current] != nil {
+            startTimer()
             retry(current)
         }
         publishNowPlaying()
     }
 
     private func play() {
+        startTimer()
+        setPrefetchPaused(false)
         activateAudioSession()
         let rate = min(playbackRate, engine.maxRate)
         let recover = recoverInterruptedTransport
@@ -1549,6 +1601,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     func seek(fraction: Double) {
         guard duration > 0, !isLive else { return }
+        startTimer()
         let f = min(1, max(0, fraction))
         let target = max(0, min(duration, duration * f))
         clock.scrubPreview = nil
@@ -1598,7 +1651,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             av.scrub(to: target)
         }
     }
-
     /// Follow the playhead (seek restarts prefetch from the new position) and refresh the HUD figure.
     private func updatePrefetch(at t: Double, force: Bool = false) {
         guard let i = readyIndex, let tok = prefetchTokens[i] else { return }
@@ -1656,17 +1708,21 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         let stopped = engine.isPaused && !waiting
         if stopped != transportPaused { transportPaused = stopped }
         if waiting != waitingForMedia { waitingForMedia = waiting }
+        if stopped && !wantsPlayback && seekHold == nil && seekTask == nil {
+            pauseTimer()
+            return
+        }
         let s = engine.presentationSize
         if s.width > 0, s != videoSize { videoSize = s }
-        if !started, (s.width > 0 && !waiting) || t > startPosition + 0.5 {
-            started = true
+        if !hasFirstFrame, (!waiting && !stopped && engine.hasRenderedFrame) || (!waiting && !stopped && t > startPosition + 0.15) {
+            hasFirstFrame = true
             watchdog?.cancel()
             if let i = readyIndex { attempts[i]?.engines = [] }
         }
         // a minute without trouble earns a fresh failure budget
-        if started, !stopped, !waiting { steady += 0.25 }
+        if hasFirstFrame, !stopped, !waiting { steady += 0.25 }
         if steady >= 60, let i = readyIndex, attempts[i] != nil { attempts[i] = nil }
-        if started, !nextPrepared, autoNext, series.source.tvboxUID != nil, d.isFinite, d > 0, d - t <= 60, let i = readyIndex, episodes.indices.contains(i + 1) {
+        if hasFirstFrame, !nextPrepared, autoNext, series.source.tvboxUID != nil, d.isFinite, d > 0, d - t <= 60, let i = readyIndex, episodes.indices.contains(i + 1) {
             nextPrepared = true
             Task { [weak self] in _ = try? await self?.prepare(i + 1) }
         }
@@ -1699,7 +1755,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         guard let i = readyIndex, episodes.indices.contains(i) else { return }
         guard force || Date().timeIntervalSince(lastSave) > 4 else { return }
         // A seek in flight counts from its target; before the first frame the core still reports the old item's clock.
-        guard started || !force else { return }
+        guard hasFirstFrame || !force else { return }
         let seconds = seekHold?.target ?? (force ? engine.currentTime : time)
         guard seconds.isFinite, seconds > 0 else { return }
         lastSave = Date()
@@ -1713,5 +1769,19 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         let episode = episodes[i]
         let episodeID = rec.source == .hongguo && HongguoClient.isCloudSyncableVID(episode.vid) ? episode.vid : nil
         LibraryStore.shared.record(rec, index: i, ep: episode.ep, episodeID: episodeID, seconds: seconds, duration: duration)
+        if let pid = series.source.pluginID {
+            let posMs = Int64((seconds * 1000).rounded())
+            let durMs = Int64((max(0, duration) * 1000).rounded())
+            PluginAccountManager.shared.reportProgressAsync(
+                pluginID: pid,
+                seriesId: series.seriesId,
+                episodeId: episode.vid,
+                episodeNumber: episode.ep,
+                positionMs: posMs,
+                durationMs: durMs,
+                accumulatedMs: max(1500, posMs),
+                force: force
+            )
+        }
     }
 }

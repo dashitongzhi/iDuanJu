@@ -82,6 +82,10 @@ globalThis.__host = (function (hr) { return function (n, a) {
       post: async (url, body, o) => call('http.request', opt(o, { url: String(url), method: 'POST', body: body })),
       allowed: (url) => call('http.allowed', { url: String(url) })
     },
+    cookie: {
+      get: (url, name) => call('cookie.get', { url: String(url), name: name == null ? '' : String(name) }),
+      set: (url, name, value) => { call('cookie.set', { url: String(url), name: String(name), value: value == null ? '' : String(value) }); }
+    },
     html: { parse: (text, baseUrl) => node(call('html.parse', { text: text == null ? '' : String(text), base: baseUrl ? String(baseUrl) : '' })) },
     url: {
       resolve: (base, rel) => call('url.resolve', { base: String(base), rel: String(rel) }),
@@ -143,12 +147,23 @@ class PluginInstance(val bundle: PluginBundle, val host: PluginHost, engineFacto
         }
     }
 
+    @Volatile private var abandoned = false
+
     private fun <T> run(timeout: Double, f: () -> T): T {
         broken?.let { throw PluginException("E_INTERNAL", it) }
-        val fut = thread.submit(Callable(f))
+        val fut = thread.submit(Callable {
+            try {
+                f()
+            } finally {
+                if (abandoned) {
+                    runCatching { engine?.close() }
+                    engine = null
+                }
+            }
+        })
         return try { fut.get((timeout * 1000).toLong(), TimeUnit.MILLISECONDS) }
         catch (_: TimeoutException) {
-            // QuickJS here has no interrupt hook: abandon this context (the thread is left to finish on its own).
+            abandoned = true
             broken = "插件执行超时，已停用（重新打开 App 后恢复）"; fut.cancel(true); thread.shutdownNow()
             throw PluginException("E_TIMEOUT", "${timeout.toInt()}s")
         } catch (e: java.util.concurrent.ExecutionException) {
@@ -175,5 +190,9 @@ class PluginInstance(val bundle: PluginBundle, val host: PluginHost, engineFacto
         } finally { host.endCall() }
     }
 
-    fun close() { try { thread.submit { engine?.close(); engine = null }.get(2, TimeUnit.SECONDS) } catch (_: Exception) {}; thread.shutdownNow() }
+    fun close() {
+        abandoned = true
+        try { thread.submit { engine?.close(); engine = null }.get(2, TimeUnit.SECONDS) } catch (_: Exception) {}
+        thread.shutdownNow()
+    }
 }

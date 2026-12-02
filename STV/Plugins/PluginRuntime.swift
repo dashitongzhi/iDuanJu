@@ -54,10 +54,11 @@ final class PluginHostContext: @unchecked Sendable {
         self.dir = dir
         self.settings = settings
         self.learnedUA = learnedUA
-        let jar = PluginCookieJar(file: dir.appendingPathComponent("cookies.plist"))
+        let jar = PluginCookieJar(file: dir.appendingPathComponent("cookies.plist"), persistSessionCookies: manifest.allowsLogin)
         let policy = DomainPolicy(manifest.httpDomains + extraDomains)
+        let rules = manifest.cookieShareRules
         let pid = manifest.id
-        net = PluginNet(pluginID: pid, jar: jar, policy: { policy }, log: { PluginLog.add(pid, $0) })
+        net = PluginNet(pluginID: pid, jar: jar, policy: { policy }, shareRules: { rules }, log: { PluginLog.add(pid, $0) })
         let f = dir.appendingPathComponent("storage.json")
         kv = (try? Data(contentsOf: f)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
     }
@@ -76,13 +77,17 @@ final class PluginHostContext: @unchecked Sendable {
                 return String(decoding: d, as: UTF8.self)
             }
             switch name {
-            case "host.version": return .success(try out(["app": AppInfo.version, "spec": "idj1"]))
+            case "host.version": return .success(try out(["app": AppInfo.pluginCompatVersion, "spec": "idj1"]))
             case "host.has":
-                let caps: Set<String> = ["http", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url",
+                let caps: Set<String> = ["http", "http.direct", "http.cookies", "cookie", "cookieShare", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url",
                                          "image.stripes", "image.aes"]
                 return .success(try out(caps.contains(str("cap"))))
             case "http.request": return .success(try out(try httpRequest(a)))
             case "http.allowed": return .success(try out(URL(string: str("url")).map(net.allowed) ?? false))
+            case "cookie.get": return .success(try out(try cookieGet(a)))
+            case "cookie.set":
+                try cookieSet(a)
+                return .success(nil)
             case "html.parse": return .success(try out(try html.parse(str("text"))))
             case "html.select": return .success(try out(try html.select(a["id"] as? Int ?? 0, str("q"), first: a["first"] as? Bool ?? false)))
             case "html.text": return .success(try out(try html.text(a["id"] as? Int ?? 0)))
@@ -104,10 +109,12 @@ final class PluginHostContext: @unchecked Sendable {
                 let kenc = a["keyEncoding"] as? String
                 let key = try PluginCrypto.decode(str("key"), kenc)
                 let iv = a["iv"] as? String
+                let aadStr = a["aad"] as? String
+                let aad: Data? = try aadStr.flatMap { $0.isEmpty ? nil : try PluginCrypto.decode($0, a["aadEncoding"] as? String ?? kenc) }
                 let data = try PluginCrypto.decode(str("data"), a["in"] as? String ?? (enc ? "utf8" : "base64"))
                 let r = try PluginCrypto.aes(encrypt: enc, mode: a["mode"] as? String ?? "cbc", key: key,
                                              iv: try iv.map { try PluginCrypto.decode($0, a["ivEncoding"] as? String ?? kenc) },
-                                             data: data, padding: (a["padding"] as? String ?? "pkcs7") != "none")
+                                             data: data, padding: (a["padding"] as? String ?? "pkcs7") != "none", aad: aad)
                 return .success(try out(try PluginCrypto.encode(r, a["out"] as? String ?? (enc ? "base64" : "utf8"))))
             case "crypto.rsa":
                 let pem = str("publicKeyPem")
@@ -169,6 +176,69 @@ final class PluginHostContext: @unchecked Sendable {
         guard manifest.allowsStorage else { throw PluginError.runtime(code: "E_PERMISSION", message: "manifest 没有声明 permissions.storage") }
     }
 
+    private func needLogin() throws {
+        guard manifest.allowsLogin else { throw PluginError.runtime(code: "E_PERMISSION", message: "manifest 没有声明 permissions.login") }
+    }
+
+    private static func sanitizeCookieMap(_ raw: Any?) -> [String: String] {
+        guard let dict = raw as? [String: Any], !dict.isEmpty else { return [:] }
+        var out: [String: String] = [:]
+        for (k, v) in dict {
+            let name = k.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, name.count <= 128,
+                  !name.contains(where: { $0 == ";" || $0 == "=" || $0 == "\r" || $0 == "\n" || $0.isWhitespace }) else { continue }
+            let val = "\(v)".replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+            guard val.count <= 4096, !val.contains(";") else { continue }
+            out[name] = val
+        }
+        return out
+    }
+
+    private func cookieGet(_ a: [String: Any]) throws -> Any {
+        try needLogin()
+        guard let url = URL(string: substituteSecrets(a["url"] as? String ?? "")) else {
+            throw PluginError.runtime(code: "E_PERMISSION", message: "地址无效")
+        }
+        try net.check(url)
+        let cs = net.jar.cookies(for: url, shareRules: manifest.cookieShareRules)
+        let name = (a["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty {
+            return cs.first(where: { $0.name == name })?.value ?? NSNull()
+        }
+        var map: [String: String] = [:]
+        for c in cs where map[c.name] == nil { map[c.name] = c.value }
+        return map
+    }
+
+    private func cookieSet(_ a: [String: Any]) throws {
+        try needLogin()
+        guard let url = URL(string: substituteSecrets(a["url"] as? String ?? "")), let host = url.host?.lowercased() else {
+            throw PluginError.runtime(code: "E_PERMISSION", message: "地址无效")
+        }
+        try net.check(url)
+        let name = (a["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 128,
+              !name.contains(where: { $0 == ";" || $0 == "=" || $0 == "\r" || $0 == "\n" || $0.isWhitespace }) else {
+            throw PluginError.runtime(code: "E_PARSE", message: "Cookie 名称不合法")
+        }
+        let val = substituteSecrets(a["value"] as? String ?? "")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        guard val.count <= 4096, !val.contains(";") else {
+            throw PluginError.runtime(code: "E_PARSE", message: "Cookie 值不合法")
+        }
+        let props: [HTTPCookiePropertyKey: Any] = [
+            .name: name,
+            .value: val,
+            .domain: host,
+            .path: "/",
+            .expires: Date(timeIntervalSinceNow: 30 * 24 * 3600),
+        ]
+        if let hc = HTTPCookie(properties: props) {
+            net.jar.add([hc])
+        }
+    }
+
     /// `@@secret:key@@` → Keychain value, only ever inside a request to an allow-listed host.
     func substituteSecrets(_ s: String) -> String {
         guard s.contains("@@secret:") else { return s }
@@ -218,8 +288,10 @@ final class PluginHostContext: @unchecked Sendable {
         }
         let timeout = min(Double(a["timeout"] as? Int ?? 20_000) / 1000, 60)
         let follow = (a["redirect"] as? String ?? "follow") != "manual"
+        let direct = (a["direct"] as? Bool) ?? false
+        let extraCookies = Self.sanitizeCookieMap(a["cookies"]).mapValues { substituteSecrets($0) }
         wantJSON = (a["responseType"] as? String) == "json"
-        var r = try net.perform(req, follow: follow, timeout: timeout)
+        var r = try net.perform(req, follow: follow, timeout: timeout, direct: direct, extraCookies: extraCookies)
         var text: String? = nil
         if (a["responseType"] as? String ?? "text") != "base64" { text = Self.decodeText(r.body, contentType: r.headers["content-type"]) }
         let cfMode = a["cloudflare"] as? String ?? "auto"
@@ -231,7 +303,7 @@ final class PluginHostContext: @unchecked Sendable {
             PluginLog.add(id, "☁︎ \(url.host ?? "") 需要 Cloudflare 验证，后台验证中…")
             if PluginCF.solveBlocking(self, url: r.url) {
                 req.setValue(learnedUA ?? Self.defaultUA, forHTTPHeaderField: "User-Agent")
-                if let again = try? net.perform(req, follow: follow, timeout: timeout) {
+                if let again = try? net.perform(req, follow: follow, timeout: timeout, direct: direct, extraCookies: extraCookies) {
                     let t2 = Self.decodeText(again.body, contentType: again.headers["content-type"])
                     if !CFDetect.isChallenge(status: again.status, headers: again.headers, body: t2) {
                         PluginLog.add(id, "☁︎ 验证通过，App 请求成功")
@@ -304,7 +376,17 @@ final class PluginInstance: @unchecked Sendable {
             var err: UnsafeMutablePointer<CChar>?
             if let b, idj_load(b, PluginPrelude.source, source, manifest.entry, 5, &err) == 0 {
                 box = b
-                exported = Set(["init", "home", "category", "search", "detail", "play", "pages", "danmaku"].filter { idj_has(b, $0) != 0 })
+                exported = Set([
+                    "init", "home", "category", "search", "detail", "play", "pages", "danmaku",
+                    "filterPanel", "peopleRank", "person", "suggestions",
+                    "charts", "playlists", "playlistDetail", "daily", "fm", "lyrics", "artist", "album", "accountPlaylists",
+                    "authQrStart", "authQrPoll",
+                    "accountProfile", "accountLogout", "accountHistory", "accountReportProgress",
+                    "accountFavorites", "accountSetFavorite",
+                    // type: "novel" (SPEC_ZH §6.6)
+                    "chapters", "content", "contentBatch", "reviews", "paragraphComments", "audioPlay",
+                    "accountBookshelf", "accountSetBookshelf", "accountReportNovelProgress",
+                ].filter { idj_has(b, $0) != 0 })
             } else {
                 failure = err.map { PluginError.runtime(json: String(cString: $0)) } ?? .runtime(code: "E_INTERNAL", message: "QuickJS 初始化失败")
                 if let err { idj_str_free(err) }
@@ -314,7 +396,7 @@ final class PluginInstance: @unchecked Sendable {
             sem.signal()
         }
         sem.wait()
-        if let failure { thread.stop(); throw failure }
+        if let failure { h.net.cancel(); thread.stop(); throw failure }
     }
 
     deinit { shutdown() }
@@ -324,6 +406,7 @@ final class PluginInstance: @unchecked Sendable {
         box = nil
         let t = thread
         let h = host
+        h.net.cancel()
         t.enqueue { idj_free(b); _ = h }
         t.stop()
     }
@@ -430,16 +513,31 @@ enum PluginLog {
         return rings[id] ?? []
     }
 
-    static func clear(_ id: String) { lock.lock(); rings[id] = []; lock.unlock(); persist(id) }
+    static func clear(_ id: String) {
+        lock.lock()
+        rings[id] = []
+        pendingPersist.remove(id)
+        lock.unlock()
+        queue.async { try? "".write(to: file(id), atomically: true, encoding: .utf8) }
+    }
 
     private static func file(_ id: String) -> URL { PluginPaths.dir(id).appendingPathComponent("log.txt") }
     private static func load(_ id: String) -> [String] {
         (try? String(contentsOf: file(id), encoding: .utf8))?.split(separator: "\n").map(String.init) ?? []
     }
     private static let queue = DispatchQueue(label: "stv.plugin.log", qos: .utility)
+    nonisolated(unsafe) private static var pendingPersist: Set<String> = []
     private static func persist(_ id: String) {
-        queue.async {
-            let text = lines(id).joined(separator: "\n")
+        lock.lock()
+        let scheduled = pendingPersist.insert(id).inserted
+        lock.unlock()
+        guard scheduled else { return }
+        queue.asyncAfter(deadline: .now() + 2.0) {
+            lock.lock()
+            pendingPersist.remove(id)
+            let snapshot = rings[id] ?? []
+            lock.unlock()
+            let text = snapshot.joined(separator: "\n")
             try? text.write(to: file(id), atomically: true, encoding: .utf8)
         }
     }

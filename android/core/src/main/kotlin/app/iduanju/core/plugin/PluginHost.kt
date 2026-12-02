@@ -47,14 +47,62 @@ class PluginHost(
 ) {
     val id get() = manifest.id
     private val policy = DomainPolicy(manifest.httpDomains + extraDomains)
+    private val cookiesFile = File(dir, "cookies.json")
     private val cookies = HashMap<String, MutableList<Cookie>>()
+    private val pendingExtraCookies = ThreadLocal<Map<String, String>?>()
     private val jar = object : CookieJar {
-        override fun loadForRequest(url: HttpUrl): List<Cookie> = synchronized(cookies) { cookies.values.flatten().filter { it.matches(url) && it.expiresAt > System.currentTimeMillis() } }
-        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) = synchronized(this@PluginHost.cookies) {
-            for (c in cookies) { val l = this@PluginHost.cookies.getOrPut(c.domain) { ArrayList() }; l.removeAll { it.name == c.name && it.path == c.path }; l.add(c) }
+        override fun loadForRequest(url: HttpUrl): List<Cookie> = synchronized(cookies) {
+            val now = System.currentTimeMillis()
+            val matched = cookies.values.flatten().filter { it.matches(url) && it.expiresAt > now }.toMutableList()
+            val seen = matched.mapTo(HashSet()) { it.name }
+            if (manifest.cookieShare.isNotEmpty() && url.isHttps) {
+                val targetHost = url.host.lowercase()
+                for (rule in manifest.cookieShare) {
+                    val toHit = rule.to.any { DomainRule.parse(it)?.matches(targetHost) == true }
+                    val fromRule = DomainRule.parse(rule.from)
+                    if (!toHit || fromRule == null) continue
+                    val fromHost = rule.from.lowercase().removePrefix("*.")
+                    val names = rule.names.toSet()
+                    for (c in cookies.values.flatten()) {
+                        if (c.expiresAt <= now) continue
+                        if (c.name !in names || c.name in seen) continue
+                        val cHost = c.domain.lowercase().trimStart('.')
+                        val parentMatch = !c.hostOnly && cHost.isNotEmpty() && (fromHost == cHost || fromHost.endsWith(".$cHost"))
+                        if (fromRule.matches(cHost) || parentMatch) {
+                            matched.add(c)
+                            seen.add(c.name)
+                        }
+                    }
+                }
+            }
+            val extra = pendingExtraCookies.get()
+            if (!extra.isNullOrEmpty()) {
+                for ((k, v) in extra.entries.sortedBy { it.key }) {
+                    if (k in seen) continue
+                    runCatching {
+                        Cookie.Builder().name(k).value(v).domain(url.host).path("/").build()
+                    }.getOrNull()?.let {
+                        matched.add(it)
+                        seen.add(k)
+                    }
+                }
+            }
+            matched
+        }
+        override fun saveFromResponse(url: HttpUrl, incoming: List<Cookie>) {
+            synchronized(this@PluginHost.cookies) {
+                val now = System.currentTimeMillis()
+                for (c in incoming) {
+                    val l = this@PluginHost.cookies.getOrPut(c.domain.lowercase()) { ArrayList() }
+                    l.removeAll { it.name == c.name && it.path == c.path }
+                    if (c.expiresAt > now) l.add(c)
+                }
+                persistCookiesLocked()
+            }
         }
     }
     private val baseHttp = OkHttpClient.Builder().cookieJar(jar).followRedirects(false).followSslRedirects(false).build()
+    private val directHttp = baseHttp.newBuilder().proxy(java.net.Proxy.NO_PROXY).build()
     private var requestsThisCall = 0
     private val window = ArrayDeque<Long>()
     private val html = HashMap<Int, Element>()
@@ -66,10 +114,127 @@ class PluginHost(
     /** Test hook: request → (status, headers, body). */
     @Volatile var fixture: ((String, String) -> Triple<Int, Map<String, String>, ByteArray>?)? = null
 
-    /** Import cookies (e.g. from Android WebView CookieManager) into this plugin's jar after user verification. */
+    init {
+        loadPersistedCookies()
+    }
+
+    private fun loadPersistedCookies() {
+        val text = runCatching { cookiesFile.takeIf { it.isFile }?.readText() }.getOrNull() ?: return
+        val arr = runCatching { JSONArray(text) }.getOrNull() ?: return
+        val now = System.currentTimeMillis()
+        synchronized(cookies) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val name = o.optString("name"); if (name.isEmpty()) continue
+                val value = o.optString("value")
+                val domain = o.optString("domain"); if (domain.isEmpty()) continue
+                val path = o.optString("path", "/").ifEmpty { "/" }
+                val exp = o.optLong("expiresMs", now + 30L * 24 * 3600_000L)
+                if (exp <= now) continue
+                val b = Cookie.Builder().name(name).value(value).path(path).expiresAt(exp)
+                if (o.optBoolean("hostOnly", false)) b.hostOnlyDomain(domain.trimStart('.')) else b.domain(domain.trimStart('.'))
+                if (o.optBoolean("secure", false)) b.secure()
+                if (o.optBoolean("httpOnly", false)) b.httpOnly()
+                val built = runCatching { b.build() }.getOrNull() ?: continue
+                cookies.getOrPut(built.domain.lowercase()) { ArrayList() }.add(built)
+            }
+        }
+    }
+
+    private fun persistCookiesLocked() {
+        val now = System.currentTimeMillis()
+        val arr = JSONArray()
+        for (list in cookies.values) {
+            for (c in list) {
+                if (c.expiresAt <= now) continue
+                if (!manifest.login && !c.persistent) continue
+                val exp = if (c.persistent) c.expiresAt else (now + 30L * 24 * 3600_000L)
+                arr.put(JSONObject()
+                    .put("name", c.name)
+                    .put("value", c.value)
+                    .put("domain", c.domain)
+                    .put("path", c.path)
+                    .put("secure", c.secure)
+                    .put("httpOnly", c.httpOnly)
+                    .put("hostOnly", c.hostOnly)
+                    .put("expiresMs", exp))
+            }
+        }
+        runCatching {
+            dir.mkdirs()
+            if (arr.length() == 0) cookiesFile.delete() else cookiesFile.writeText(arr.toString())
+        }
+    }
+
+    fun clearCookies() {
+        synchronized(cookies) {
+            cookies.clear()
+            runCatching { cookiesFile.delete() }
+        }
+    }
+
+    fun cookiesForUrl(urlStr: String): List<Cookie> {
+        val url = urlStr.toHttpUrlOrNull() ?: return emptyList()
+        return jar.loadForRequest(url)
+    }
+
+    fun exportCookiesJson(): JSONArray {
+        val now = System.currentTimeMillis()
+        val arr = JSONArray()
+        synchronized(cookies) {
+            for (list in cookies.values) {
+                for (c in list) {
+                    if (c.expiresAt <= now) continue
+                    arr.put(JSONObject()
+                        .put("name", c.name)
+                        .put("value", c.value)
+                        .put("domain", c.domain)
+                        .put("path", c.path)
+                        .put("secure", c.secure)
+                        .put("expiresMs", c.expiresAt))
+                }
+            }
+        }
+        return arr
+    }
+
+    fun importCookiesJson(arr: JSONArray) {
+        val now = System.currentTimeMillis()
+        synchronized(cookies) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val name = o.optString("name"); if (name.isEmpty()) continue
+                val value = o.optString("value")
+                val domain = o.optString("domain"); if (domain.isEmpty()) continue
+                val exp = o.optLong("expiresMs", now + 30L * 24 * 3600_000L)
+                if (exp <= now) continue
+                val b = Cookie.Builder().name(name).value(value).domain(domain.trimStart('.'))
+                    .path(o.optString("path", "/").ifEmpty { "/" }).expiresAt(exp)
+                if (o.optBoolean("secure", false)) b.secure()
+                val built = runCatching { b.build() }.getOrNull() ?: continue
+                val l = cookies.getOrPut(built.domain.lowercase()) { ArrayList() }
+                l.removeAll { it.name == built.name && it.path == built.path }
+                l.add(built)
+            }
+            persistCookiesLocked()
+        }
+    }
+
+    /** Import cookies (e.g. from Android WebView CookieManager) into this plugin's jar after user verification/login. */
     fun importCookies(urlStr: String, rawCookieHeader: String) {
         val url = urlStr.toHttpUrlOrNull() ?: return
         if (rawCookieHeader.isBlank()) return
+        val hostParts = url.host.lowercase().split('.').filter { it.isNotEmpty() }
+        val targetDomain = if (hostParts.size >= 3) {
+            val last2 = "${hostParts[hostParts.size - 2]}.${hostParts[hostParts.size - 1]}"
+            if (last2 in setOf("com.cn", "net.cn", "org.cn", "co.kr", "co.jp", "co.uk") && hostParts.size >= 4) {
+                "${hostParts[hostParts.size - 3]}.$last2"
+            } else {
+                last2
+            }
+        } else {
+            url.host
+        }
         val parsed = rawCookieHeader.split(';').mapNotNull { part ->
             val trimmed = part.trim()
             val eq = trimmed.indexOf('=')
@@ -77,13 +242,15 @@ class PluginHost(
             val name = trimmed.substring(0, eq).trim()
             val value = trimmed.substring(eq + 1).trim()
             if (name.isEmpty()) return@mapNotNull null
-            Cookie.Builder()
-                .name(name)
-                .value(value)
-                .domain(url.host)
-                .path("/")
-                .expiresAt(System.currentTimeMillis() + 24 * 60 * 60_000L)
-                .build()
+            runCatching {
+                Cookie.Builder()
+                    .name(name)
+                    .value(value)
+                    .domain(targetDomain)
+                    .path("/")
+                    .expiresAt(System.currentTimeMillis() + 30L * 24 * 60 * 60_000L)
+                    .build()
+            }.getOrNull()
         }
         if (parsed.isNotEmpty()) jar.saveFromResponse(url, parsed)
     }
@@ -107,11 +274,27 @@ class PluginHost(
     fun allowed(u: String) = try { check(u); true } catch (_: Exception) { false }
 
     private fun rateLimit() {
-        val now = System.currentTimeMillis()
-        synchronized(window) {
-            while (window.isNotEmpty() && now - window.first() > 60_000) window.removeFirst()
-            if (window.size >= PER_MINUTE) throw PluginException("E_RATE_LIMIT", "每分钟最多 $PER_MINUTE 个请求")
-            window.addLast(now)
+        val deadline = System.currentTimeMillis() + if (fixture == null) 15_000L else 0L
+        while (true) {
+            var waitMs = 0L
+            synchronized(window) {
+                val now = System.currentTimeMillis()
+                while (window.isNotEmpty() && now - window.first() > 60_000) window.removeFirst()
+                if (window.size < PER_MINUTE) {
+                    window.addLast(now)
+                    return
+                }
+                waitMs = (60_000L - (now - window.first())).coerceAtLeast(50L)
+            }
+            if (System.currentTimeMillis() + minOf(waitMs, 250L) > deadline) {
+                throw PluginException("E_RATE_LIMIT", "每分钟最多 $PER_MINUTE 个请求")
+            }
+            try {
+                Thread.sleep(minOf(waitMs, 250L))
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw PluginException("E_NETWORK", "请求已取消")
+            }
         }
     }
 
@@ -133,9 +316,11 @@ class PluginHost(
         }
         return when (name) {
             "host.version" -> out(JSONObject().put("app", PluginManifest.APP_VERSION).put("spec", "idj1"))
-            "host.has" -> out(str("cap") in setOf("http", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url"))
+            "host.has" -> out(str("cap") in setOf("http", "http.direct", "http.cookies", "cookie", "cookieShare", "html", "crypto.hash", "crypto.hmac", "crypto.aes", "crypto.rsa", "codec", "m3u8", "storage", "settings", "url"))
             "http.request" -> out(httpRequest(a))
             "http.allowed" -> out(allowed(str("url")))
+            "cookie.get" -> out(cookieGet(a))
+            "cookie.set" -> { cookieSet(a); null }
             "html.parse" -> out(htmlParse(str("text"), str("base")))
             "html.select" -> out(JSONArray(htmlSelect(a.optInt("id"), str("q"), a.optBoolean("first"))))
             "html.text" -> out(node(a.optInt("id")).text())
@@ -148,8 +333,10 @@ class PluginHost(
             "crypto.aes" -> {
                 val e = str("op") == "encrypt"; val kenc = a.optString("keyEncoding", "utf8")
                 val iv = if (a.has("iv") && !a.isNull("iv")) dec(str("iv"), a.optString("ivEncoding", kenc)) else null
+                val aadRaw = if (a.has("aad") && !a.isNull("aad")) str("aad") else ""
+                val aad = if (aadRaw.isNotEmpty()) dec(aadRaw, a.optString("aadEncoding", kenc)) else null
                 val data = dec(str("data"), a.optString("in", if (e) "utf8" else "base64"))
-                out(enc(aes(e, a.optString("mode", "cbc"), dec(str("key"), kenc), iv, data, a.optString("padding", "pkcs7") != "none"), a.optString("out", if (e) "base64" else "utf8")))
+                out(enc(aes(e, a.optString("mode", "cbc"), dec(str("key"), kenc), iv, data, a.optString("padding", "pkcs7") != "none", aad), a.optString("out", if (e) "base64" else "utf8")))
             }
             "crypto.rsa" -> {
                 val pk = KeyFactory.getInstance("RSA").generatePublic(X509EncodedKeySpec(pemBytes(str("publicKeyPem"))))
@@ -191,6 +378,59 @@ class PluginHost(
     }
 
     private fun needStorage() { if (!manifest.storage) throw PluginException("E_PERMISSION", "manifest 没有声明 permissions.storage") }
+    private fun needLogin() { if (!manifest.login) throw PluginException("E_PERMISSION", "manifest 没有声明 permissions.login") }
+
+    private fun sanitizeCookieMap(obj: JSONObject?): Map<String, String> {
+        if (obj == null || obj.length() == 0) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (k in obj.keys()) {
+            val name = k.trim()
+            if (name.isEmpty() || name.length > 128 || name.any { it == ';' || it == '=' || it == '\r' || it == '\n' || it.isWhitespace() }) continue
+            val raw = if (obj.isNull(k)) "" else secretsIn(obj.get(k).toString())
+            val valStr = raw.replace("\r", "").replace("\n", "")
+            if (valStr.length > 4096 || valStr.contains(';')) continue
+            out[name] = valStr
+        }
+        return out
+    }
+
+    private fun cookieGet(a: JSONObject): Any? {
+        needLogin()
+        val url = check(secretsIn(a.optString("url")))
+        val cs = jar.loadForRequest(url)
+        val name = a.optString("name").trim()
+        if (name.isNotEmpty()) {
+            return cs.firstOrNull { it.name == name }?.value
+        }
+        val map = JSONObject()
+        for (c in cs) {
+            if (!map.has(c.name)) map.put(c.name, c.value)
+        }
+        return map
+    }
+
+    private fun cookieSet(a: JSONObject) {
+        needLogin()
+        val url = check(secretsIn(a.optString("url")))
+        val name = a.optString("name").trim()
+        if (name.isEmpty() || name.length > 128 || name.any { it == ';' || it == '=' || it == '\r' || it == '\n' || it.isWhitespace() }) {
+            throw PluginException("E_PARSE", "Cookie 名称不合法")
+        }
+        val valStr = secretsIn(a.optString("value")).replace("\r", "").replace("\n", "")
+        if (valStr.length > 4096 || valStr.contains(';')) {
+            throw PluginException("E_PARSE", "Cookie 值不合法")
+        }
+        val built = runCatching {
+            Cookie.Builder()
+                .name(name)
+                .value(valStr)
+                .domain(url.host)
+                .path("/")
+                .expiresAt(System.currentTimeMillis() + 30L * 24 * 60 * 60_000L)
+                .build()
+        }.getOrNull() ?: throw PluginException("E_PARSE", "Cookie 格式不合法")
+        jar.saveFromResponse(url, listOf(built))
+    }
 
     // ---- http ----
     private fun httpRequest(a: JSONObject): JSONObject {
@@ -218,9 +458,14 @@ class PluginHost(
         }
         val timeout = (a.optInt("timeout", 20_000) / 1000L).coerceIn(1, 60)
         val follow = a.optString("redirect", "follow") != "manual"
+        val direct = a.optBoolean("direct", false)
+        val extraCookies = sanitizeCookieMap(a.optJSONObject("cookies"))
         val respType = a.optString("responseType", "text")
-        val client = baseHttp.newBuilder().callTimeout(timeout, TimeUnit.SECONDS).build()
+        val cfMode = a.optString("cloudflare", "auto")
+        val client = (if (direct) directHttp else baseHttp).newBuilder().callTimeout(timeout, TimeUnit.SECONDS).build()
         var hops = 0; var m = method; var bd = body; var retriedCf = false
+        if (extraCookies.isNotEmpty()) pendingExtraCookies.set(extraCookies)
+        try {
         while (true) {
             rateLimit()
             val start = System.currentTimeMillis()
@@ -248,7 +493,7 @@ class PluginHost(
                 continue
             }
             val text = if (respType != "base64") decodeText(data, hdrs["content-type"]) else null
-            if (!retriedCf && isCloudflareChallenge(status, hdrs, text)) {
+            if (!retriedCf && cfMode != "off" && isCloudflareChallenge(status, hdrs, text)) {
                 val handler = onVerifyRequired
                 if (manifest.cloudflare && handler != null) {
                     log("⚠ ${url.host} 触发站点验证，等待用户完成验证")
@@ -267,6 +512,9 @@ class PluginHost(
                 else -> text
             })
             return o
+        }
+        } finally {
+            pendingExtraCookies.remove()
         }
     }
 
@@ -298,11 +546,11 @@ class PluginHost(
     companion object {
         const val DEFAULT_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
         const val MAX_REQUESTS_PER_CALL = 60
-        const val PER_MINUTE = 120
+        const val PER_MINUTE = 360
         const val MAX_BODY = 20 * 1024 * 1024
         const val STORAGE_LIMIT = 1 shl 20
         const val MAX_NODES = 300_000
-        val FORBIDDEN_HEADERS = setOf("cookie", "cookie2", "host", "authorization", "proxy-authorization", "connection",
+        val FORBIDDEN_HEADERS = setOf("cookie", "cookie2", "host", "proxy-authorization", "connection",
             "content-length", "transfer-encoding", "te", "upgrade", "proxy-connection", "keep-alive")
 
         fun fail(m: String) = PluginException("E_INTERNAL", m)
@@ -335,13 +583,19 @@ class PluginHost(
             val n = when (alg.lowercase()) { "md5" -> "HmacMD5"; "sha1" -> "HmacSHA1"; "sha256" -> "HmacSHA256"; "sha512" -> "HmacSHA512"; else -> throw fail("不支持的 HMAC $alg") }
             return Mac.getInstance(n).apply { init(SecretKeySpec(key, n)) }.doFinal(d)
         }
-        fun aes(encrypt: Boolean, mode: String, key: ByteArray, iv: ByteArray?, data: ByteArray, padding: Boolean): ByteArray {
+        fun aes(encrypt: Boolean, mode: String, key: ByteArray, iv: ByteArray?, data: ByteArray, padding: Boolean, aad: ByteArray? = null): ByteArray {
             if (key.size !in setOf(16, 24, 32)) throw fail("AES key 长度必须是 16/24/32 字节")
             val op = if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE
             val k = SecretKeySpec(key, "AES")
             return try {
                 when (mode.lowercase()) {
-                    "gcm" -> { if (iv == null) throw fail("GCM 需要 iv"); Cipher.getInstance("AES/GCM/NoPadding").apply { init(op, k, GCMParameterSpec(128, iv)) }.doFinal(data) }
+                    "gcm" -> {
+                        if (iv == null) throw fail("GCM 需要 iv")
+                        Cipher.getInstance("AES/GCM/NoPadding").apply {
+                            init(op, k, GCMParameterSpec(128, iv))
+                            if (aad != null && aad.isNotEmpty()) updateAAD(aad)
+                        }.doFinal(data)
+                    }
                     "ctr" -> { if (iv?.size != 16) throw fail("CTR 需要 16 字节 iv"); Cipher.getInstance("AES/CTR/NoPadding").apply { init(op, k, IvParameterSpec(iv)) }.doFinal(data) }
                     "cbc" -> { if (iv?.size != 16) throw fail("CBC 需要 16 字节 iv"); Cipher.getInstance("AES/CBC/" + if (padding) "PKCS5Padding" else "NoPadding").apply { init(op, k, IvParameterSpec(iv)) }.doFinal(data) }
                     "ecb" -> Cipher.getInstance("AES/ECB/" + if (padding) "PKCS5Padding" else "NoPadding").apply { init(op, k) }.doFinal(data)

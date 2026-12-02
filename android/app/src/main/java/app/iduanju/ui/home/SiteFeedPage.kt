@@ -1,5 +1,10 @@
 package app.iduanju.ui.home
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
@@ -14,12 +19,14 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.VerticalAlignTop
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.iduanju.IdjApp
@@ -49,16 +56,16 @@ private object FeedGridCache {
         var firstIndex: Int = 0,
         var firstOffset: Int = 0,
     )
-    val categories = HashMap<String, List<Pair<String, String>>>()
-    val selectedTab = HashMap<String, Int>()
-    val buckets = HashMap<String, Bucket>()
+    val categories = java.util.concurrent.ConcurrentHashMap<String, List<Pair<String, String>>>()
+    val selectedTab = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    val buckets = java.util.concurrent.ConcurrentHashMap<String, Bucket>()
 
-    fun bucket(key: String, cat: String): Bucket = buckets.getOrPut("$key|$cat") { Bucket() }
+    fun bucket(key: String, cat: String): Bucket = buckets.computeIfAbsent("$key|$cat") { Bucket() }
 }
 
 /** iOS HomeFeedPage for `.site(cms)`. */
 @Composable
-fun SiteFeedPage(site: CMSSite, onOpen: (String) -> Unit) {
+fun SiteFeedPage(site: CMSSite, onOpen: (String) -> Unit, isPrimary: Boolean = false) {
     LaunchedEffect(site.key) {
         if (site.categories.isEmpty()) {
             val categories = withContext(Dispatchers.IO) { runCatching { MacCMS.fetchCategories(site.api) }.getOrNull() }
@@ -70,35 +77,38 @@ fun SiteFeedPage(site: CMSSite, onOpen: (String) -> Unit) {
         val o = MacCMS.fetch(site.api, buildMap { put("ac", "detail"); put("pg", page.toString()); if (cat.isNotEmpty()) put("t", cat) })
         if (cat.isEmpty() && page == 1) MacCMS.parseCategories(o).takeIf { it.isNotEmpty() }?.let { IdjApp.instance.cms.cacheCategories(site.key, it) }
         MacCMS.page(o, site.key, page)
-    }, onOpen)
+    }, onOpen, isPrimary = isPrimary, showHero = !site.adult)
 }
 
 /** iOS HomeFeedPage for `.site(plugin)` (JSVideoProvider): 推荐 + the categories `home()` returned. */
 @Composable
-fun PluginFeedPage(p: app.iduanju.plugin.PluginStore.Installed, onOpen: (String) -> Unit) {
+fun PluginFeedPage(p: app.iduanju.plugin.PluginStore.Installed, onOpen: (String) -> Unit, isPrimary: Boolean = false) {
     val cacheKey = "plugin:" + p.id
     var cats by remember(p.id) { mutableStateOf(FeedGridCache.categories[cacheKey] ?: listOf("" to "推荐")) }
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
     FeedGrid(cacheKey, cats, { cat, page ->
         val v = IdjApp.instance.plugins.video(p.id)
         try {
             val r = v.list(cat, page)
             if (cat.isEmpty()) v.categories.takeIf { it.isNotEmpty() }?.let { cs ->
-                val list = listOf("" to "推荐") + cs.map { it.id to it.name }
+                val list = if (cs.any { it.isHome }) cs.map { it.id to it.name } else listOf("" to "推荐") + cs.map { it.id to it.name }
                 FeedGridCache.categories[cacheKey] = list
-                cats = list
+                // Never mutate Compose snapshot state from Dispatchers.IO.
+                mainHandler.post { if (cats != list) cats = list }
             }
             r
         } catch (e: app.iduanju.core.plugin.PluginException) { throw Exception(e.friendly) }
-    }, onOpen)
+    }, onOpen, isPrimary = isPrimary, showHero = !p.adult)
 }
 
 /** 最新/推荐 + category chips, 3-column poster grid with in-memory cache, pull-to-refresh, and paging. */
 @Composable
-fun FeedGrid(key: String, cats: List<Pair<String, String>>, load: (String, Int) -> app.iduanju.core.hongguo.HGPage, onOpen: (String) -> Unit) {
+fun FeedGrid(key: String, cats: List<Pair<String, String>>, load: (String, Int) -> app.iduanju.core.hongguo.HGPage, onOpen: (String) -> Unit, isPrimary: Boolean = false, showHero: Boolean = false) {
     val c = IdjThemeColors
     val scope = rememberCoroutineScope()
     var sel by remember(key) { mutableIntStateOf((FeedGridCache.selectedTab[key] ?: 0).coerceIn(0, (cats.size - 1).coerceAtLeast(0))) }
-    val activeCat = cats.getOrNull(sel)?.first ?: ""
+    val safeSel = sel.coerceIn(0, (cats.size - 1).coerceAtLeast(0))
+    val activeCat = cats.getOrNull(safeSel)?.first ?: ""
     val bucket = remember(key, activeCat) { FeedGridCache.bucket(key, activeCat) }
     val items = remember(key, activeCat) { mutableStateListOf<HGSeries>().apply { addAll(bucket.items) } }
     var page by remember(key, activeCat) { mutableIntStateOf(bucket.page) }
@@ -158,27 +168,33 @@ fun FeedGrid(key: String, cats: List<Pair<String, String>>, load: (String, Int) 
 
     val cols = LocalLayoutMetrics.current.posterCols
     val full: LazyGridItemSpanScope.() -> GridItemSpan = { GridItemSpan(maxLineSpan) }
-    val pageColor = c.bg
-    val gridBackdrop = rememberLayerBackdrop {
-        drawRect(pageColor)
-        drawContent()
-    }
     Box(Modifier.fillMaxSize()) {
         GlassPullToRefresh(
             isRefreshing = refreshing,
             onRefresh = { scope.launch { more(reset = true) } },
-            modifier = Modifier.fillMaxSize().layerBackdrop(gridBackdrop),
+            modifier = Modifier.fillMaxSize(),
         ) {
             LazyVerticalGrid(GridCells.Fixed(cols), state = grid, modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = rootBottomInset() + 56.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 if (cats.size > 1) item("chips", full, "chips") {
-                    CategoryChips(cats, sel, chips) { i ->
+                    CategoryChips(cats, safeSel, chips) { i ->
                         sel = i
                         FeedGridCache.selectedTab[key] = i
                     }
                 }
-                items(items, key = { it.seriesId }, contentType = { "poster" }) { HomePosterCard(it, onOpen) }
+                val heroVisible = showHero && safeSel == 0 && items.size >= 5
+                val gridItems = if (heroVisible) items.drop(5) else items
+                if (heroVisible) item("hero", full, "hero") {
+                    PosterHero(cats.getOrNull(safeSel)?.second ?: "", items.take(5), onOpen, horizontalPadding = 0.dp)
+                }
+                if (isPrimary && safeSel == 0) {
+                    val watching = IdjApp.instance.library.continueWatching.take(10)
+                    if (watching.isNotEmpty()) item("watching", full, "watching") {
+                        Box(Modifier.padding(vertical = 6.dp)) { ContinueRow(watching, onOpen) }
+                    }
+                }
+                items(gridItems, key = { it.seriesId }, contentType = { "poster" }) { HomePosterCard(it, onOpen) }
                 if (items.isEmpty()) {
                     val v = verify
                     when {
@@ -201,10 +217,30 @@ fun FeedGrid(key: String, cats: List<Pair<String, String>>, load: (String, Int) 
                 }
             }
         }
-        RefreshDisc(refreshing, !loading, gridBackdrop, Modifier.align(Alignment.BottomEnd).padding(end = 18.dp, bottom = rootBottomInset() + 12.dp)) {
-            scope.launch {
-                grid.animateScrollToItem(0)
-                more(reset = true)
+        val showBackToTop by remember(grid, cols) {
+            derivedStateOf {
+                grid.firstVisibleItemIndex >= cols * 2 || (grid.firstVisibleItemIndex > 0 && grid.firstVisibleItemScrollOffset > 280)
+            }
+        }
+        Column(
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 18.dp, bottom = rootBottomInset() + 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            AnimatedVisibility(
+                visible = showBackToTop,
+                enter = fadeIn() + scaleIn(initialScale = 0.85f),
+                exit = fadeOut() + scaleOut(targetScale = 0.85f),
+            ) {
+                BackToTopDisc(Modifier.testTag("home.dynamic.backToTop")) {
+                    scope.launch { grid.animateScrollToItem(0) }
+                }
+            }
+            RefreshDisc(refreshing, !loading, Modifier) {
+                scope.launch {
+                    grid.animateScrollToItem(0)
+                    more(reset = true)
+                }
             }
         }
     }
@@ -222,11 +258,23 @@ private fun CategoryChips(cats: List<Pair<String, String>>, selected: Int, state
     }
 }
 
-/** Floating 刷新 disc (iOS `home.dynamic.refresh`), glass over the feed. */
+/** Floating 返回顶部 disc (iOS `home.dynamic.backToTop`). */
 @Composable
-private fun RefreshDisc(refreshing: Boolean, enabled: Boolean, backdrop: Backdrop, modifier: Modifier, onClick: () -> Unit) {
+internal fun BackToTopDisc(modifier: Modifier = Modifier, onClick: () -> Unit) {
     Box(
-        modifier.size(46.dp).glassSurface(CircleShape, backdrop = backdrop, shadowRadius = 10.dp)
+        modifier.size(46.dp).ymControlSurface(CircleShape, floating = true)
+            .pressClick(0.92f, true, "返回顶部", onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(Icons.Rounded.VerticalAlignTop, null, Modifier.size(20.dp), tint = IdjThemeColors.text)
+    }
+}
+
+/** Floating 刷新 disc (iOS `home.dynamic.refresh`). */
+@Composable
+private fun RefreshDisc(refreshing: Boolean, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Box(
+        modifier.size(46.dp).ymControlSurface(CircleShape, floating = true)
             .pressClick(0.92f, enabled, "刷新列表", onClick),
         contentAlignment = Alignment.Center,
     ) {

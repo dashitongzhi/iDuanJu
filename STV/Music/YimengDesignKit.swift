@@ -144,7 +144,11 @@ struct YMAnimatedWave: View {
     var speed: Double = 2.2
     var active: Bool = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.rootTabActive) private var rootTabActive
     @State private var phase: CGFloat = 0
+
+    private var shouldAnimate: Bool { active && rootTabActive && scenePhase == .active && !reduceMotion }
 
     var body: some View {
         ZStack {
@@ -155,18 +159,23 @@ struct YMAnimatedWave: View {
                 .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
         }
         .onAppear { restartWave() }
+        .onDisappear { stopWave() }
         .compatOnChange(of: speed) { _ in restartWave() }
-        .compatOnChange(of: active) { _ in restartWave() }
-        .compatOnChange(of: reduceMotion) { _ in restartWave() }
+        .compatOnChange(of: shouldAnimate) { _ in restartWave() }
     }
 
-    private func restartWave() {
+    private func stopWave() {
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) { phase = 0 }
-        guard active && !reduceMotion else { return }
+    }
+
+    private func restartWave() {
+        stopWave()
+        guard shouldAnimate else { return }
         let period = max(0.8, (Double.pi * 2.0) / max(speed, 0.25))
         DispatchQueue.main.async {
+            guard shouldAnimate else { return }
             withAnimation(.linear(duration: period).repeatForever(autoreverses: false)) {
                 phase = .pi * 2
             }
@@ -301,6 +310,57 @@ struct YMDockSurface<S: InsettableShape>: View {
             )
         }
         .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.12), radius: 16, y: 6)
+    }
+}
+
+/// Unified Yimeng obsidian/paper control surface for search pills, nav circles, toolbar capsules and heart buttons.
+/// Replaces stock iOS 26 `.glassEffect(.regular/.clear)` muddy grey fog & glaring white lens rings with crisp
+/// deep-ink translucency + signature hand-drawn dashed sketch rim.
+struct YMControlSurface<S: InsettableShape>: View {
+    let shape: S
+    var onMedia: Bool = false
+    var floating: Bool = true
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var isDark: Bool { onMedia || scheme == .dark }
+
+    var body: some View {
+        ZStack {
+            if onMedia {
+                if !reduceTransparency {
+                    shape.fill(.ultraThinMaterial)
+                        .environment(\.colorScheme, .dark)
+                }
+                shape.fill(Color(red: 0.045, green: 0.045, blue: 0.058).opacity(reduceTransparency ? 0.86 : 0.56))
+            } else if floating {
+                if !reduceTransparency {
+                    shape.fill(.ultraThinMaterial)
+                        .environment(\.colorScheme, isDark ? .dark : .light)
+                }
+                shape.fill(
+                    isDark
+                        ? Color(red: 0.072, green: 0.072, blue: 0.088).opacity(reduceTransparency ? 0.96 : 0.84)
+                        : Color(red: 0.992, green: 0.988, blue: 0.980).opacity(reduceTransparency ? 0.98 : 0.90)
+                )
+            } else {
+                shape.fill(STVTheme.card)
+            }
+            shape.strokeBorder(
+                onMedia
+                    ? Color.white.opacity(0.22)
+                    : (isDark ? Color.white.opacity(floating ? 0.13 : 0.15) : Color.black.opacity(floating ? 0.10 : 0.11)),
+                style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [5.5, 3.8])
+            )
+        }
+        .shadow(
+            color: onMedia
+                ? Color.black.opacity(0.24)
+                : (floating ? Color.black.opacity(isDark ? 0.28 : 0.07) : STVTheme.shadowSoft),
+            radius: onMedia ? 8 : (floating ? 9 : 6),
+            y: onMedia ? 3 : (floating ? 4 : 3)
+        )
+        .allowsHitTesting(false)
     }
 }
 

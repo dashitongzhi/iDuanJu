@@ -1,6 +1,7 @@
 import XCTest
 import AVFoundation
 import AVKit
+import MediaPlayer
 @testable import STV
 
 @MainActor final class PlayerTransportTests: XCTestCase {
@@ -28,6 +29,30 @@ import AVKit
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTFail("episode \(index) never became ready")
+    }
+
+    func testAVPlayerTeardownAfterLocalPlayback() async throws {
+        guard let media = Bundle(for: PlayerTransportTests.self).url(
+            forResource: "player_landscape", withExtension: "mp4", subdirectory: "Fixtures"
+        ) else { throw XCTSkip("Local player fixture is not in the test bundle") }
+        let id = "avplayer-teardown-" + UUID().uuidString
+        let series = HGSeries(source: .telegram, seriesId: id, title: "AVPlayer teardown", cover: "")
+        let co = PlaybackCoordinator(series: series, resolve: { _ in .file(media) })
+        defer { co.teardown() }
+        co.detail = HGSeriesDetail(source: .telegram, seriesId: id, title: "AVPlayer teardown", author: nil, actors: [], onlineTime: 0, totalEps: 1,
+            episodes: [HGEpisode(ep: 1, vid: "local", duration: 60, title: "fixture")])
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        co.start()
+        co.select(0)
+        try await ready(co, 0)
+        XCTAssertNotNil(co.av.player.currentItem)
+        XCTAssertEqual(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPMediaItemPropertyTitle] as? String, "AVPlayer teardown")
+        try await Task.sleep(for: .milliseconds(250))
+
+        co.teardown()
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertNil(co.av.player.currentItem, "leaving the player must release the current AVPlayerItem")
+        XCTAssertNil(MPNowPlayingInfoCenter.default().nowPlayingInfo, "leaving the player must clear Now Playing metadata")
     }
 
     func testTeardownIsIdempotentButAllowsANewPlaybackLifecycle() async throws {
@@ -86,6 +111,62 @@ import AVKit
         XCTAssertFalse(co.paused); XCTAssertFalse(e.isPaused)
         co.didBecomeActive()
         XCTAssertFalse(e.pictureIsActive,"foreground inline playback no longer needs the handover flag")
+    }
+
+    func testRestoringPiPKeepsPlaybackRunningAcrossForegroundCallbacks() async throws {
+        let e = TestPlayerEngine()
+        let co = coordinator(e); defer { co.teardown() }
+        co.select(0); try await ready(co, 0)
+
+        // Path 1: User taps the PiP window's restore button (restoreUserInterface -> didBecomeActive -> didStop)
+        co.handlePiPWillStart()
+        co.didEnterBackground()
+        XCTAssertTrue(co.handlePiPRestoreUI())
+        // Simulate AVKit pausing the player transiently and didBecomeActive arriving before didStop.
+        e.isPaused = true
+        co.didBecomeActive()
+        co.handlePiPDidStop()
+        XCTAssertFalse(co.paused, "restoring from PiP must not pause playback")
+        XCTAssertFalse(e.isPaused, "engine must resume when returning from PiP")
+        // Even a stray late AVKit rate=0 callback right after didStop must not pause playback.
+        e.isPaused = true
+        e.onPlaybackRequested?(false)
+        XCTAssertFalse(co.paused, "late AVKit pause right after PiP restore must be ignored")
+        XCTAssertFalse(e.isPaused)
+
+        // Path 2: User returns to app via icon / app switcher (willEnterForeground -> didBecomeActive -> didStop)
+        co.handlePiPWillStart()
+        co.didEnterBackground()
+        co.willEnterForeground()
+        co.didBecomeActive()
+        e.isPaused = true
+        co.handlePiPDidStop()
+        XCTAssertFalse(co.paused, "foregrounding app from active PiP must keep playback running")
+        XCTAssertFalse(e.isPaused)
+
+        // Path 3: User paused inside PiP, then restores to app -> must stay paused.
+        co.handlePiPWillStart()
+        co.didEnterBackground()
+        e.onPlaybackRequested?(false)
+        XCTAssertTrue(co.paused)
+        XCTAssertTrue(co.handlePiPRestoreUI())
+        co.didBecomeActive()
+        co.handlePiPDidStop()
+        XCTAssertTrue(co.paused, "restoring a PiP window that the user paused must stay paused")
+        XCTAssertTrue(e.isPaused)
+
+        // Path 4: didEnterBackground arrives 1 tick before automatic PiP WillStart -> recovers playback.
+        co.togglePause()
+        XCTAssertFalse(co.paused)
+        co.didEnterBackground()
+        co.handlePiPWillStart()
+        XCTAssertFalse(co.paused, "automatic PiP starting right after backgrounding must resume playback")
+        XCTAssertFalse(e.isPaused)
+
+        // Path 5: User taps X close button on PiP while backgrounded (no restoreUserInterface / willEnterForeground)
+        co.handlePiPDidStop()
+        XCTAssertTrue(co.paused, "closing PiP with X button must pause playback")
+        XCTAssertTrue(e.isPaused)
     }
 
     func testInterruptedIconShowsPausedAndOneExplicitPlayRecovers() async throws {
@@ -328,6 +409,86 @@ import AVKit
         XCTAssertNil(dict["stv.webdav.user"])
         XCTAssertNil(dict["stv.hg.account.library.999999"])
     }
+
+    func testRapidSeeksCoalesceSeriallyWithoutOverlap() async throws {
+        let e = TestPlayerEngine()
+        e.seekDelay = .milliseconds(60)
+        let co = coordinator(e)
+        defer { co.teardown() }
+        co.select(0); try await ready(co, 0)
+        XCTAssertFalse(e.isPaused)
+
+        // Rapidly tap the scrubber 5 times while the first seek is still in flight.
+        co.seek(fraction: 0.10)
+        co.seek(fraction: 0.25)
+        co.seek(fraction: 0.40)
+        co.seek(fraction: 0.65)
+        co.seek(fraction: 0.80)
+
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(e.maxConcurrentSeeks, 1, "rapid scrubber taps must never fire overlapping core seeks")
+        XCTAssertLessThan(e.seekTargets.count, 5, "intermediate rapid taps should coalesce to the latest target")
+        XCTAssertEqual(e.seekTargets.last ?? -1, 48.0, accuracy: 0.1)
+        XCTAssertFalse(e.isPaused, "rapid seeking must leave playback running")
+        XCTAssertFalse(e.muted, "rapid seeking must not mute audio")
+    }
+
+    func testTeardownKeepsAudioSessionOwnershipWhileReplacementCoordinatorIsActive() async throws {
+        PlaybackCoordinator.activeAudioOwners.removeAll()
+        let e1 = TestPlayerEngine(); let co1 = coordinator(e1)
+        co1.select(0); try await ready(co1, 0)
+        XCTAssertEqual(PlaybackCoordinator.activeAudioOwners.count, 1)
+
+        // Replacement player starts before the outgoing player's onDisappear calls teardown().
+        let e2 = TestPlayerEngine(); let co2 = coordinator(e2)
+        co2.select(0); try await ready(co2, 0)
+        XCTAssertEqual(PlaybackCoordinator.activeAudioOwners.count, 2)
+
+        co1.teardown()
+        XCTAssertEqual(PlaybackCoordinator.activeAudioOwners.count, 1, "outgoing teardown must preserve the active player's audio session ownership")
+        XCTAssertTrue(PlaybackCoordinator.activeAudioOwners.contains(ObjectIdentifier(co2)))
+
+        co2.teardown()
+        XCTAssertTrue(PlaybackCoordinator.activeAudioOwners.isEmpty)
+    }
+
+    func testFeedDriftStaysCenteredWhenSettledEvenWithStaleOffset() {
+        // Stale feed.y = 0 when starting at episode 2 or 10 must never push videoLayer off-screen while settled.
+        XCTAssertEqual(FeedDriftMath.offset(feedY: 0, index: 1, page: 852, active: false), 0)
+        XCTAssertEqual(FeedDriftMath.offset(feedY: 0, index: 10, page: 852, active: false), 0)
+        // Active vertical swipe still follows the finger clamped to ±1 page.
+        XCTAssertEqual(FeedDriftMath.offset(feedY: 1052, index: 1, page: 852, active: true), -200)
+        XCTAssertEqual(FeedDriftMath.offset(feedY: 0, index: 5, page: 852, active: true), 852)
+    }
+
+    func testHasFirstFrameStaysFalseUntilRenderedEvenAfterDurationAndDimensionsArrive() async throws {
+        let e = TestPlayerEngine()
+        e.duration = 3600
+        e.presentationSize = CGSize(width: 1280, height: 720)
+        e.isWaiting = true
+        e.renderedFrame = false
+        let co = coordinator(e)
+        defer { co.teardown() }
+
+        co.select(0)
+        try await ready(co, 0)
+        try await Task.sleep(for: .milliseconds(400))
+        // Playlist duration & dimensions already arrived, but engine is still waiting before frame 0 renders.
+        XCTAssertEqual(co.duration, 3600, accuracy: 0.1)
+        XCTAssertFalse(co.hasFirstFrame, "must not dismiss loading state just because duration/dimensions arrived")
+        XCTAssertTrue(co.waitingForMedia)
+
+        // Even if engine transiently reports not waiting before any frame renders or clock advances, stay loading.
+        e.isWaiting = false
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertFalse(co.hasFirstFrame)
+
+        // Once the first frame actually renders / playback starts, hasFirstFrame flips true.
+        e.renderedFrame = true
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertTrue(co.hasFirstFrame)
+        XCTAssertFalse(co.waitingForMedia)
+    }
 }
 
 @MainActor private final class TestPlayerEngine: PlayerEngine {
@@ -340,6 +501,8 @@ import AVKit
     var duration: Double = 60
     var bufferedUntil: Double = 60
     var presentationSize: CGSize = .init(width:640,height:360)
+    var renderedFrame = true
+    var hasRenderedFrame: Bool { renderedFrame && !isWaiting && !isPaused && presentationSize.width > 0 }
     var isWaiting = false
     var isPaused = true
     var muted = false
@@ -368,6 +531,10 @@ import AVKit
     var lastStart: Double?
     /// Accept seeks without moving the clock (a core still fetching).
     var holdSeeks = false
+    var seekDelay: Duration = .zero
+    var activeSeeks = 0
+    var maxConcurrentSeeks = 0
+    var seekTargets: [Double] = []
     func supports(_ src: PlaybackCoordinator.Source) -> Bool { true }
     func load(_ src: PlaybackCoordinator.Source, stream: HGStream?, start: Double?, title: String) async throws {
         try await Task.sleep(for:loadDelay); isPaused = true
@@ -380,7 +547,14 @@ import AVKit
     func play(rate: Double) { isPaused = false }
     func pause() { isPaused = true; if notifyInternalPause { onPlaybackRequested?(false) } }
     func setRate(_ rate: Double) {}
-    func seek(to seconds: Double) async { if !holdSeeks { currentTime = seconds } }
+    func seek(to seconds: Double) async {
+        activeSeeks += 1
+        maxConcurrentSeeks = max(maxConcurrentSeeks, activeSeeks)
+        seekTargets.append(seconds)
+        if seekDelay > .zero { try? await Task.sleep(for: seekDelay) }
+        if !holdSeeks { currentTime = seconds }
+        activeSeeks -= 1
+    }
     func stop() { stopCount += 1; isPaused = true }
     func selectAudio(_ id: Int) {}
     func selectSubtitle(_ id: Int?) {}

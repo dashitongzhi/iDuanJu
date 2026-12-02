@@ -233,6 +233,7 @@ final class Prefetcher: @unchecked Sendable {
     private var inFlight: [Int: Task<Data, Error>] = [:]
     private var start = 0
     private var stopped = false
+    private var paused = false
     /// Units that failed twice are skipped (no hot retry loop on a dead CDN node).
     private var failures: [Int: Int] = [:]
     private(set) var lowStorage = false
@@ -267,6 +268,22 @@ final class Prefetcher: @unchecked Sendable {
                 t.cancel(); inFlight[i] = nil
                 if units.indices.contains(i) { feeds[units[i].key]?.cancelIfUnread() }
             }
+        }
+        lock.unlock()
+        pump()
+    }
+
+    func setPaused(_ value: Bool) {
+        lock.lock()
+        guard paused != value else { lock.unlock(); return }
+        paused = value
+        if value {
+            for (i, t) in inFlight {
+                t.cancel(); inFlight[i] = nil
+                if units.indices.contains(i) { feeds[units[i].key]?.cancelIfUnread() }
+            }
+            lock.unlock()
+            return
         }
         lock.unlock()
         pump()
@@ -343,10 +360,9 @@ final class Prefetcher: @unchecked Sendable {
         return d
     }
 
-    /// Starts (or joins) the download of one unit. Callers hold the lock.
     private func enqueueLocked(index i: Int, unit u: PrefetchUnit) -> Task<Data, Error> {
         let token = self.token, store = self.store, fetch = self.fetch, headers = self.headers
-        let task = Task<Data, Error> { [weak self] in
+        let task = Task { [weak self] in
             var ok = false
             defer { self?.finish(i, ok: ok) }
             if let d = store.get(token, u.key) { self?.record(i, d.count); ok = true; return d }
@@ -369,7 +385,7 @@ final class Prefetcher: @unchecked Sendable {
 
     private func pump() {
         lock.lock()
-        guard !stopped, budget > 0, !units.isEmpty else { lock.unlock(); return }
+        guard !stopped, !paused, budget > 0, !units.isEmpty else { lock.unlock(); return }
         if PrefetchStore.recentFreeSpace() < BufferSettings.lowStorage {
             lowStorage = true; lock.unlock()
             store.trimLater(to: 0); return

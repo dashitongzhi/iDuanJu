@@ -20,10 +20,12 @@ struct InstalledPlugin: Codable, Hashable, Identifiable {
     var failures = 0
     var disabledReason: String?
     var cachedCategories: [PluginCategory] = []
+    /// Exported functions discovered at install/load time (e.g. `danmaku`, even if omitted from `manifest.capabilities`).
+    var exported: [String]? = nil
     var id: String { manifest.id }
 }
 
-struct PluginCategory: Codable, Hashable { var id: String; var name: String; var isRank: Bool = false }
+struct PluginCategory: Codable, Hashable { var id: String; var name: String; var isRank: Bool = false; var group: String? = nil; var isHome: Bool? = nil }
 
 /// `.idjplugin` file = JSON bundle (no zip): `{ "manifest": {...}, "files": { "main.js": "..." } }`.
 struct PluginBundle: Codable { var manifest: PluginManifest; var files: [String: String] }
@@ -85,7 +87,10 @@ final class PluginStore: ObservableObject {
     nonisolated static func snapshot(_ id: String) -> InstalledPlugin? { snapLock.lock(); defer { snapLock.unlock() }; return snap[id] }
     nonisolated static func allSnapshot() -> [InstalledPlugin] {
         snapLock.lock(); defer { snapLock.unlock() }
-        return snap.values.sorted { $0.installedAt < $1.installedAt }
+        return snap.values.sorted {
+            if $0.manifest.adult != $1.manifest.adult { return !$0.manifest.adult }
+            return $0.installedAt < $1.installedAt
+        }
     }
     static let nativeShadowedIDs: Set<String> = Set(DramaSource.bundledToNativeMap.keys.map { String($0.dropFirst(2)) })
 
@@ -94,8 +99,30 @@ final class PluginStore: ObservableObject {
             $0.enabled && !nativeShadowedIDs.contains($0.id) && [.video, .shortdrama].contains($0.manifest.type)
         }.map { DramaSource.plugin($0.id) }
     }
+    nonisolated static func videoPlugins(capability: String? = nil) -> [InstalledPlugin] {
+        allSnapshot().filter { rec in
+            guard rec.enabled, [.video, .shortdrama].contains(rec.manifest.type) else { return false }
+            guard let cap = capability else { return true }
+            return PluginRuntime.supportsCapability(rec.id, cap)
+        }
+    }
     nonisolated static func comicSources() -> [MangaSourceID] {
         allSnapshot().filter { $0.enabled && $0.manifest.type == .comic }.map { MangaSourceID.plugin($0.id) }
+    }
+    /// Enabled `type: "novel"` plugins (`capability` filters e.g. `accountBookshelf`).
+    nonisolated static func novelPlugins(capability: String? = nil) -> [InstalledPlugin] {
+        allSnapshot().filter { rec in
+            guard rec.enabled, rec.manifest.type == .novel else { return false }
+            guard let cap = capability else { return true }
+            return PluginRuntime.supportsCapability(rec.id, cap)
+        }
+    }
+    nonisolated static func musicPlugins(capability: String? = nil) -> [InstalledPlugin] {
+        allSnapshot().filter { rec in
+            guard rec.enabled, rec.manifest.type == .music else { return false }
+            guard let cap = capability else { return true }
+            return PluginRuntime.supportsCapability(rec.id, cap)
+        }
     }
 
     private var indexURL: URL { PluginPaths.root.appendingPathComponent("index.json") }
@@ -112,18 +139,6 @@ final class PluginStore: ObservableObject {
         #if DEBUG
         DebugPlugins.seedIfRequested(self)
         #endif
-    }
-
-    func reloadFromDisk() {
-        PluginRuntime.unloadAll()
-        if let data = try? Data(contentsOf: indexURL),
-           let list = try? JSONDecoder().decode([InstalledPlugin].self, from: data) {
-            plugins = list
-        } else {
-            plugins = []
-        }
-        subscriptions = d.data(forKey: Self.subsKey).flatMap { try? JSONDecoder().decode([PluginSubscription].self, from: $0) } ?? []
-        publish()
     }
 
     private func seedBundledIfNeeded() {
@@ -215,11 +230,30 @@ final class PluginStore: ObservableObject {
         publish()
     }
 
+    func reloadFromDisk() {
+        PluginRuntime.unloadAll()
+        if let data = try? Data(contentsOf: indexURL),
+           let list = try? JSONDecoder().decode([InstalledPlugin].self, from: data) {
+            plugins = list
+        } else {
+            plugins = []
+        }
+        subscriptions = d.data(forKey: Self.subsKey).flatMap { try? JSONDecoder().decode([PluginSubscription].self, from: $0) } ?? []
+        publish()
+        ActorRankStore.shared.invalidate()
+    }
+
     func plugin(_ id: String) -> InstalledPlugin? { plugins.first { $0.id == id } }
 
-    /// Installed plugins the current gate lets the user see (adult ones only after unlocking).
+    /// Installed plugins the current gate lets the user see (adult comics follow `showAdultManga`; other adult plugins follow `unlocked`).
+    /// Non-adult plugins always sort before adult plugins while preserving install order within each tier.
     var visiblePlugins: [InstalledPlugin] {
-        plugins.filter { !$0.manifest.adult || ($0.manifest.type == .comic ? SourceGate.shared.showAdultManga : SourceGate.shared.unlocked) }
+        plugins
+            .filter { !$0.manifest.adult || ($0.manifest.type == .comic ? SourceGate.shared.showAdultManga : SourceGate.shared.unlocked) }
+            .sorted {
+                if $0.manifest.adult != $1.manifest.adult { return !$0.manifest.adult }
+                return $0.installedAt < $1.installedAt
+            }
     }
 
     // MARK: Install / update
@@ -236,6 +270,8 @@ final class PluginStore: ObservableObject {
         rec.updatedAt = Date()
         rec.failures = 0
         rec.disabledReason = nil
+        rec.cachedCategories = []
+        if !p.exported.isEmpty { rec.exported = p.exported }
         if p.existing == nil { rec.enabled = true }
         // Settings removed from the manifest are dropped.
         let keys = Set((p.manifest.settings ?? []).map(\.key))
@@ -244,6 +280,8 @@ final class PluginStore: ObservableObject {
         plugins.append(rec)
         save()
         PluginRuntime.unload(rec.id)
+        BoardCache.shared.invalidate(pluginID: rec.id)
+        ActorRankStore.shared.invalidate()
         PluginLog.add(rec.id, p.existing == nil ? "安装 \(p.manifest.version)（来源 \(p.origin)）" : "更新到 \(p.manifest.version)")
     }
 
@@ -255,11 +293,49 @@ final class PluginStore: ObservableObject {
         Task { await PluginCF.removeStore(id) }
         plugins.removeAll { $0.id == id }
         save()
+        BoardCache.shared.invalidate(pluginID: id)
+        ActorRankStore.shared.invalidate()
+        PluginAccountManager.shared.onPluginRemoved(id)
     }
 
     func setEnabled(_ id: String, _ on: Bool) {
         mutate(id) { $0.enabled = on; if on { $0.failures = 0; $0.disabledReason = nil } }
         PluginRuntime.unload(id)
+        ActorRankStore.shared.invalidate()
+    }
+
+    func setEnabledBatch(_ ids: Set<String>, _ on: Bool) {
+        guard !ids.isEmpty else { return }
+        var changed = false
+        for i in plugins.indices where ids.contains(plugins[i].id) {
+            if plugins[i].enabled != on || (on && (plugins[i].failures != 0 || plugins[i].disabledReason != nil)) {
+                plugins[i].enabled = on
+                if on { plugins[i].failures = 0; plugins[i].disabledReason = nil }
+                PluginRuntime.unload(plugins[i].id)
+                BoardCache.shared.invalidate(pluginID: plugins[i].id)
+                changed = true
+            }
+        }
+        guard changed else { return }
+        save()
+        ActorRankStore.shared.invalidate()
+    }
+
+    func uninstallBatch(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        let targets = plugins.filter { ids.contains($0.id) }
+        guard !targets.isEmpty else { return }
+        for rec in targets {
+            PluginRuntime.unload(rec.id)
+            PluginSecrets.removeAll(rec.id, keys: (rec.manifest.settings ?? []).map(\.key))
+            try? FileManager.default.removeItem(at: PluginPaths.dir(rec.id))
+            Task { await PluginCF.removeStore(rec.id) }
+            BoardCache.shared.invalidate(pluginID: rec.id)
+            PluginAccountManager.shared.onPluginRemoved(rec.id)
+        }
+        plugins.removeAll { ids.contains($0.id) }
+        save()
+        ActorRankStore.shared.invalidate()
     }
 
     func setSetting(_ id: String, _ key: String, _ value: String) {
@@ -292,7 +368,10 @@ final class PluginStore: ObservableObject {
         let dir = PluginPaths.dir(id)
         for f in ["cookies.plist", "storage.json"] { try? FileManager.default.removeItem(at: dir.appendingPathComponent(f)) }
         mutate(id) { $0.learnedUA = nil; $0.cachedCategories = [] }
+        BoardCache.shared.invalidate(pluginID: id)
+        ActorRankStore.shared.invalidate()
         Task { await PluginCF.removeStore(id) }
+        PluginAccountManager.shared.onPluginDataCleared(id)
         PluginLog.add(id, "已清除 cookie / 存储 / 浏览器数据")
     }
 
@@ -301,6 +380,11 @@ final class PluginStore: ObservableObject {
     func cacheCategories(_ id: String, _ cats: [PluginCategory]) {
         guard plugin(id)?.cachedCategories != cats else { return }
         mutate(id) { $0.cachedCategories = cats }
+    }
+
+    func recordExports(_ id: String, _ exp: [String]) {
+        guard plugin(id)?.exported != exp else { return }
+        mutate(id) { $0.exported = exp }
     }
 
     /// Watchdog: 3 consecutive timeouts / memory blow-ups → disable.
@@ -321,8 +405,14 @@ final class PluginStore: ObservableObject {
     func importWebCookies(_ id: String) async {
         guard let rec = plugin(id) else { return }
         let policy = DomainPolicy(rec.manifest.httpDomains + rec.extraDomains)
+        let allowedHosts = (rec.manifest.httpDomains + rec.extraDomains).map { $0.lowercased().replacingOccurrences(of: "*.", with: "") }
         let store = PluginCF.configuration(id).websiteDataStore
-        let cookies = await store.httpCookieStore.allCookies().filter { policy.allows($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))) }
+        let cookies = await store.httpCookieStore.allCookies().filter { c in
+            let d = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !d.isEmpty else { return false }
+            if policy.allows(d) { return true }
+            return allowedHosts.contains { $0 == d || $0.hasSuffix(".\(d)") }
+        }
         PluginRuntime.jar(id).add(cookies)
         revision += 1
         PluginLog.add(id, "从验证页同步 \(cookies.count) 个 cookie")
@@ -374,12 +464,52 @@ final class PluginStore: ObservableObject {
     }
 
     func refreshSubscriptions() async {
+        let current = subscriptions
+        guard !current.isEmpty else { return }
+        var results: [String: PluginSubscription] = [:]
+        await withTaskGroup(of: PluginSubscription.self) { tg in
+            var iter = current.makeIterator()
+            func enqueueNext() -> Bool {
+                guard var s = iter.next() else { return false }
+                tg.addTask {
+                    do {
+                        let data = try await PluginInstaller.download(s.url, limit: 1 << 20)
+                        try PluginInstaller.applySubscription(data, to: &s)
+                    } catch {
+                        s.error = error.localizedDescription
+                    }
+                    return s
+                }
+                return true
+            }
+            for _ in 0..<6 { if !enqueueNext() { break } }
+            for await updated in tg {
+                results[updated.url] = updated
+                _ = enqueueNext()
+            }
+        }
         for i in subscriptions.indices {
-            var s = subscriptions[i]
-            do { try await refresh(&s) } catch { s.error = error.localizedDescription }
-            subscriptions[i] = s
+            if let u = results[subscriptions[i].url] { subscriptions[i] = u }
         }
         saveSubs()
+    }
+
+    func refreshSubscription(_ url: String) async {
+        guard let idx = subscriptions.firstIndex(where: { $0.url == url }) else { return }
+        var s = subscriptions[idx]
+        do { try await refresh(&s) } catch { s.error = error.localizedDescription }
+        if let currentIdx = subscriptions.firstIndex(where: { $0.url == url }) {
+            subscriptions[currentIdx] = s
+            saveSubs()
+        }
+    }
+
+    func removeFailedSubscriptions() -> Int {
+        let before = subscriptions.count
+        subscriptions.removeAll { $0.error != nil }
+        let removed = before - subscriptions.count
+        if removed > 0 { saveSubs() }
+        return removed
     }
 
     func removeSubscription(_ url: String) { subscriptions.removeAll { $0.url == url }; saveSubs() }
@@ -663,9 +793,15 @@ enum PluginRuntime {
         lock.lock(); defer { lock.unlock() }
         if let i = instances[id] { return i.host.net.jar }
         if let j = jars[id] { return j }
-        let j = PluginCookieJar(file: PluginPaths.dir(id).appendingPathComponent("cookies.plist"))
+        let persist = PluginStore.snapshot(id)?.manifest.allowsLogin ?? false
+        let j = PluginCookieJar(file: PluginPaths.dir(id).appendingPathComponent("cookies.plist"), persistSessionCookies: persist)
         jars[id] = j
         return j
+    }
+
+    static func clearCookies(_ id: String) {
+        jar(id).clear()
+        try? FileManager.default.removeItem(at: PluginPaths.dir(id).appendingPathComponent("cookies.plist"))
     }
 
     private static func cached(_ id: String) -> PluginInstance? { lock.withLock { instances[id] } }
@@ -697,20 +833,36 @@ enum PluginRuntime {
                                extraDomains: rec.extraDomains, learnedUA: rec.learnedUA)
         }.value
         if let existing = store(id, inst) { inst.shutdown(); return existing }
+        let exp = inst.exported.sorted()
+        if rec.exported != exp {
+            await MainActor.run { PluginStore.shared.recordExports(id, exp) }
+        }
         if inst.exported.contains("init") { _ = try? await inst.call("init", [:]) }
         return inst
     }
 
-    /// Calls a plugin function with the watchdog bookkeeping.
-    static func call(_ id: String, _ fn: String, _ arg: [String: Any]) async throws -> Any {
+    nonisolated static func supportsCapability(_ id: String, _ cap: String) -> Bool {
+        if let rec = PluginStore.snapshot(id) {
+            if rec.manifest.capabilities.contains(cap) { return true }
+            if rec.exported?.contains(cap) == true { return true }
+        }
+        return cached(id)?.exported.contains(cap) == true
+    }
+
+    nonisolated static func supportsDanmaku(_ id: String) -> Bool {
+        supportsCapability(id, "danmaku")
+    }
+
+    /// Calls a plugin function with optional watchdog bookkeeping and custom script timeout.
+    static func call(_ id: String, _ fn: String, _ arg: [String: Any], timeout: Double = 10, countWatchdog: Bool = true) async throws -> Any {
         let inst = try await instance(id)
         do {
-            let r = try await inst.call(fn, arg)
-            await MainActor.run { PluginStore.shared.recordOutcome(id, error: nil) }
+            let r = try await inst.call(fn, arg, timeout: timeout)
+            if countWatchdog { await MainActor.run { PluginStore.shared.recordOutcome(id, error: nil) } }
             return r
         } catch let e as PluginError {
             PluginLog.add(id, "✕ \(fn)() \(e.code) \(e.errorDescription ?? "")")
-            await MainActor.run { PluginStore.shared.recordOutcome(id, error: e) }
+            if countWatchdog { await MainActor.run { PluginStore.shared.recordOutcome(id, error: e) } }
             throw e
         }
     }
