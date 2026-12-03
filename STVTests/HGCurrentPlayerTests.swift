@@ -195,4 +195,24 @@ final class HGCurrentPlayerTests: XCTestCase {
         let firstURL = try XCTUnwrap(URL(string: resolved.streams[0].url))
         XCTAssertEqual(firstURL.scheme, "https")
     }
+
+    func testLiveEpisode271AndResetDevice() async throws {
+        let fbId = HGProtocol.shared.current.fallbackIdentity?.deviceId ?? HGPlayerIdentity.fallbackVerified.deviceId
+        XCTAssertFalse(HongguoClient.shouldBanIdentityAfterEmpty(fbId, fallbackId: fbId))
+        XCTAssertFalse(HongguoClient.shouldBanIdentityAfterEmpty("", fallbackId: fbId))
+        XCTAssertTrue(HongguoClient.shouldBanIdentityAfterEmpty("999999999999999999", fallbackId: fbId))
+
+        await HongguoClient.shared.resetDevice()
+        let cachedAfterReset = await HongguoClient.shared.cachedResolve("7704261357574556696")
+        XCTAssertNil(cachedAfterReset)
+
+        let detail = try await HongguoClient.shared.detail(seriesId: "7704261228037671998", web: false)
+        let ep271 = try XCTUnwrap(detail.episodes.first { $0.ep == 271 })
+        let resolved = try await HongguoClient.shared.resolveFresh(vid: ep271.vid)
+        XCTAssertNil(resolved.err)
+        XCTAssertFalse(resolved.streams.isEmpty)
+        XCTAssertTrue(resolved.streams.allSatisfy { $0.codec != "bytevc2" })
+        let firstURL = try XCTUnwrap(URL(string: resolved.streams[0].url))
+        XCTAssertEqual(firstURL.scheme, "https")
+    }
 }

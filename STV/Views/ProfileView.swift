@@ -98,6 +98,10 @@ struct ProfileView: View {
             ) { Task { await importBackup() } }
         }
         DSSection("维护", separatorInset: 58) {
+            maintenance("重置红果设备注册", "iphone.radiowaves.left.and.right") {
+                await HongguoClient.shared.resetDevice()
+                message = "已重置红果设备"
+            }
             maintenance("重启插件运行时", "arrow.counterclockwise") {
                 PluginRuntime.unloadAll()
                 message = "已重载所有插件运行时"

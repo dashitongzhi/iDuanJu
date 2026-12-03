@@ -15,7 +15,8 @@ final class HGProtocolConfigTests: XCTestCase {
     func testRepoJsonEqualsBuiltinDefault() throws {
         let parsed = try XCTUnwrap(HGProtocolConfig.parse(try repoData()))
         XCTAssertEqual(parsed, HGProtocolConfig.builtin)
-        XCTAssertEqual(parsed.field21, 312)
+        XCTAssertEqual(parsed.configVersion, 3)
+        XCTAssertNil(parsed.field21)
     }
 
     func testRejectsMalformedOrUnsafeConfigs() throws {

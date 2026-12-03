@@ -30,7 +30,7 @@ struct HGProtocolConfig: Equatable {
     ]
 
     static let builtin = HGProtocolConfig(
-        configVersion: 2, field21: 312,
+        configVersion: 3, field21: nil,
         appQuery: [
             ("aid", "8662"), ("app_name", "novelread"), ("version_code", "74532"), ("version_name", "7.4.5.32"),
             ("update_version_code", "74532"), ("manifest_version_code", "74532"), ("os", "android"), ("ssmix", "a"),

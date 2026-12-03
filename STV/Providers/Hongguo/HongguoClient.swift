@@ -123,9 +123,13 @@ actor HongguoClient {
         playerIdentity = nil
         playerRejected.removeAll()
         playerBlockedUntil = nil
+        preferredPreloadHost = nil
+        playerClockAfter = .distantPast
+        playerTimeOffset = 0
         HGPlayerIdentity.reset()
         resolveCache.removeAll()
         webVidCache.removeAll()
+        HGProtocol.shared.refreshAsync(session: session, force: true)
     }
 
     /// Last automatic re-registration (soft-reject recovery). Throttle so a blocked network can't hammer device_register.
@@ -781,6 +785,11 @@ actor HongguoClient {
         HGProtocol.shared.current.fallbackIdentity ?? HGPlayerIdentity.fallbackVerified
     }
 
+    /// Never permanently ban the verified fallback identity on a transient empty burst (aligned with Android).
+    static func shouldBanIdentityAfterEmpty(_ identityId: String, fallbackId: String = fallbackIdentity().deviceId) -> Bool {
+        !identityId.isEmpty && identityId != fallbackId
+    }
+
     private var preferredPreloadHost: String?
 
     private func orderedPreloadHosts() -> [String] {
@@ -813,10 +822,34 @@ actor HongguoClient {
 
         func tryIdentity(_ identity: HGPlayerIdentity) async throws -> HGResolvedVideo? {
             var r: HGResolvedVideo
+            var omitField21 = false
             do {
                 r = try await resolvePreloadV5(vid, identity: identity)
             } catch is PlayerEmptyBody {
-                if identity.registeredAt > 0, Date().timeIntervalSince1970 - identity.registeredAt < 8 {
+                if HGProtocol.shared.current.field21 != nil {
+                    do {
+                        r = try await resolvePreloadV5(vid, identity: identity, omitField21: true)
+                        omitField21 = true
+                    } catch is PlayerEmptyBody {
+                        if identity.registeredAt > 0, Date().timeIntervalSince1970 - identity.registeredAt < 8 {
+                            try await Task.sleep(for: .milliseconds(1500))
+                            do {
+                                r = try await resolvePreloadV5(vid, identity: identity, omitField21: true)
+                                omitField21 = true
+                            } catch is PlayerEmptyBody {
+                                r = try await resolveVideoTabV5(vid, identity: identity, omitField21: true)
+                            }
+                        } else {
+                            do {
+                                r = try await resolveVideoTabV5(vid, identity: identity, omitField21: true)
+                            } catch is PlayerEmptyBody where identity.registeredAt == 0 {
+                                try await Task.sleep(for: .milliseconds(800))
+                                r = try await resolvePreloadV5(vid, identity: identity, omitField21: true)
+                                omitField21 = true
+                            }
+                        }
+                    }
+                } else if identity.registeredAt > 0, Date().timeIntervalSince1970 - identity.registeredAt < 8 {
                     try await Task.sleep(for: .milliseconds(1500))
                     do {
                         r = try await resolvePreloadV5(vid, identity: identity)
@@ -824,7 +857,12 @@ actor HongguoClient {
                         r = try await resolveVideoTabV5(vid, identity: identity)
                     }
                 } else {
-                    r = try await resolveVideoTabV5(vid, identity: identity)
+                    do {
+                        r = try await resolveVideoTabV5(vid, identity: identity)
+                    } catch is PlayerEmptyBody where identity.registeredAt == 0 {
+                        try await Task.sleep(for: .milliseconds(800))
+                        r = try await resolvePreloadV5(vid, identity: identity)
+                    }
                 }
             } catch is CancellationError {
                 throw CancellationError()
@@ -844,7 +882,7 @@ actor HongguoClient {
                 let preloadFallbacks: [(Int?, Bool)] = cfgLevel != 4 ? [(4, false), (4, true)] : [(nil, true)]
                 for (level, osPlayer) in preloadFallbacks {
                     try Task.checkCancellation()
-                    if let cand = try? await resolvePreloadV5(vid, identity: identity, deviceLevel: level, useOSPlayer: osPlayer) {
+                    if let cand = try? await resolvePreloadV5(vid, identity: identity, deviceLevel: level, useOSPlayer: osPlayer, omitField21: omitField21) {
                         if cand.err == nil, !cand.streams.isEmpty {
                             NSLog("[HG] byteVC2Only fallback preload ok vid=%@ level=%d os=%d streams=%d", vid, level ?? cfgLevel, osPlayer ? 1 : 0, cand.streams.count)
                             return cand
@@ -854,7 +892,7 @@ actor HongguoClient {
                 }
                 if r.err == Self.byteVC2Only || r.streams.isEmpty {
                     try Task.checkCancellation()
-                    if let cand = try? await resolveVideoTabV5(vid, identity: identity, deviceLevel: 4, useOSPlayer: true) {
+                    if let cand = try? await resolveVideoTabV5(vid, identity: identity, deviceLevel: 4, useOSPlayer: true, omitField21: omitField21) {
                         if cand.err == nil, !cand.streams.isEmpty {
                             NSLog("[HG] byteVC2Only fallback video_tab ok vid=%@ streams=%d", vid, cand.streams.count)
                             return cand
@@ -877,7 +915,7 @@ actor HongguoClient {
                 throw CancellationError()
             } catch is PlayerEmptyBody {
                 lastErr = PlayerEmptyBody()
-                if Self.purePlayerOverride == nil {
+                if Self.purePlayerOverride == nil, Self.shouldBanIdentityAfterEmpty(primary.deviceId) {
                     playerRejected.insert(primary.deviceId)
                     if playerIdentity?.deviceId == primary.deviceId {
                         playerIdentity = nil
@@ -919,7 +957,7 @@ actor HongguoClient {
         throw lastErr
     }
 
-    private func resolvePreloadV5(_ vid: String, identity: HGPlayerIdentity, deviceLevel: Int? = nil, useOSPlayer: Bool = false) async throws -> HGResolvedVideo {
+    private func resolvePreloadV5(_ vid: String, identity: HGPlayerIdentity, deviceLevel: Int? = nil, useOSPlayer: Bool = false, omitField21: Bool = false) async throws -> HGResolvedVideo {
         let cfg = HGProtocol.shared.current
         let rawBody = J.encodeSorted([
             "biz_param": [
@@ -940,7 +978,7 @@ actor HongguoClient {
         for host in orderedPreloadHosts() {
             try Task.checkCancellation()
             let now = try await signingMillis()
-            let signed = try HGCurrentPlayer.signPlaybackV5(pairs: pairs, nowMillis: now, body: gzBytes, includeBodyHeaders: true)
+            let signed = try HGCurrentPlayer.signPlaybackV5(pairs: pairs, nowMillis: now, body: gzBytes, includeBodyHeaders: true, field21: omitField21 ? nil : cfg.field21)
             guard let url = URL(string: "https://\(host)\(cfg.preloadPath)?\(signed.query)") else { continue }
             var req = URLRequest(url: url, timeoutInterval: 15)
             req.httpMethod = "POST"
@@ -953,11 +991,13 @@ actor HongguoClient {
                 let (bytes, resp) = try await playerSession.data(for: req)
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 if status == 429 || status >= 500 {
+                    if preferredPreloadHost == host { preferredPreloadHost = nil }
                     lastErr = ProviderError.upstream("preload/v1 HTTP \(status)")
                     continue
                 }
                 guard status == 200 else { throw ProviderError.upstream("preload/v1 HTTP \(status)") }
                 if bytes.isEmpty {
+                    if preferredPreloadHost == host { preferredPreloadHost = nil }
                     sawEmpty = true
                     NSLog("[HG] preload/v1 HTTP 200 empty host=%@", host)
                     continue
@@ -985,7 +1025,7 @@ actor HongguoClient {
         throw lastErr
     }
 
-    private func resolveVideoTabV5(_ vid: String, identity: HGPlayerIdentity, deviceLevel: Int? = nil, useOSPlayer: Bool = false) async throws -> HGResolvedVideo {
+    private func resolveVideoTabV5(_ vid: String, identity: HGPlayerIdentity, deviceLevel: Int? = nil, useOSPlayer: Bool = false, omitField21: Bool = false) async throws -> HGResolvedVideo {
         let cfg = HGProtocol.shared.current
         let pairs = Self.v5BasePairs(identity) + [
             ("video_id", vid), ("video_id_type", "0"), ("device_level", String(deviceLevel ?? cfg.tabDeviceLevel)),
@@ -998,7 +1038,7 @@ actor HongguoClient {
         for host in cfg.tabHosts {
             try Task.checkCancellation()
             let now = try await signingMillis()
-            let signed = try HGCurrentPlayer.signPlaybackV5(pairs: pairs, nowMillis: now, body: [], includeBodyHeaders: false)
+            let signed = try HGCurrentPlayer.signPlaybackV5(pairs: pairs, nowMillis: now, body: [], includeBodyHeaders: false, field21: omitField21 ? nil : cfg.field21)
             guard let url = URL(string: "https://\(host)\(cfg.tabPath)?\(signed.query)") else { continue }
             var req = URLRequest(url: url, timeoutInterval: 15)
             req.httpMethod = "GET"
@@ -1132,7 +1172,10 @@ actor HongguoClient {
     }
 
     private func ensurePlayerIdentity(replacing failedID: String = "") async throws -> HGPlayerIdentity {
-        if !failedID.isEmpty { playerRejected.insert(failedID); if playerIdentity?.deviceId == failedID { playerIdentity = nil } }
+        if Self.shouldBanIdentityAfterEmpty(failedID) {
+            playerRejected.insert(failedID)
+            if playerIdentity?.deviceId == failedID { playerIdentity = nil }
+        }
         if let id = playerIdentity, id.isUsable, !playerRejected.contains(id.deviceId), id.deviceId != failedID { return id }
         if let saved = HGPlayerIdentity.load(), saved.isUsable, !playerRejected.contains(saved.deviceId), saved.deviceId != failedID {
             playerIdentity = saved
