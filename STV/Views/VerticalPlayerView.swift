@@ -1898,7 +1898,7 @@ struct PlayerTouchCatcher: UIViewRepresentable {
             if gestureRecognizer === adjustPan, let pan = gestureRecognizer as? UIPanGestureRecognizer {
                 guard !speedMode, Coordinator.side(pan, in: view, landscape: landscape) != nil else { return false }
                 let v = pan.velocity(in: view)
-                return abs(v.y) > abs(v.x) * 1.2
+                return PlayerAdjuster.shouldBeginAdjust(velocity: v, landscape: landscape)
             }
             return true
         }

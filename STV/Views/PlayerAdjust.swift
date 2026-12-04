@@ -19,7 +19,7 @@ final class PlayerAdjuster: ObservableObject {
     weak var volumeView: MPVolumeView?
     weak var volumeSlider: UISlider?
 
-    /// Outer 28% strips in portrait (preserving middle 44% for episode swiping), full halves in landscape.
+    /// Outer 16% strips in portrait (preserving middle 68% for episode swiping), wider halves in landscape.
     static func zone(x: CGFloat, width: CGFloat, landscape: Bool, edge: CGFloat) -> AdjustSide? {
         guard width > 0, x >= edge, x <= width - 8 else { return nil }
         if landscape {
@@ -27,9 +27,16 @@ final class PlayerAdjuster: ObservableObject {
             if x > width * 0.55 { return .volume }
             return nil
         }
-        if x < width * 0.28 { return .brightness }
-        if x > width * 0.72 { return .volume }
+        if x < width * 0.16 { return .brightness }
+        if x > width * 0.84 { return .volume }
         return nil
+    }
+
+    /// Reject horizontal drags and fast portrait flicks (episode paging) before claiming the touch.
+    static func shouldBeginAdjust(velocity: CGPoint, landscape: Bool) -> Bool {
+        guard abs(velocity.y) > abs(velocity.x) * 1.2 else { return false }
+        if !landscape, abs(velocity.y) > 850 { return false }
+        return true
     }
 
     nonisolated static func findSlider(in root: UIView) -> UISlider? {
