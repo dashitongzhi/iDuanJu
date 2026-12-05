@@ -1381,6 +1381,18 @@ actor MusicProviderHub {
             }
         }
 
+        let mfCandidates = MusicFreePluginStore.enabledPluginsSync(capability: "search")
+            .filter { $0.supports("mediaSource") && $0.pluginID != track.pluginId }
+            .prefix(6)
+        for mf in mfCandidates {
+            let hits = await MusicFreeRuntime.search(cfg: mf, query: q, page: 1, limit: 6)
+            if let best = Self.bestMatch(in: hits, target: track),
+               let resolved = await MusicFreeRuntime.resolveAudio(cfg: mf, track: best, preferredQuality: preferredQuality),
+               resolved.entitlement == .full || primary == nil {
+                return resolved
+            }
+        }
+
         return primary
     }
 
@@ -1421,6 +1433,24 @@ actor MusicProviderHub {
                 ))
             }
         }
+        // Installed MusicFree plugins
+        for mf in MusicFreePluginStore.enabledPluginsSync(capability: "search") where mf.supports("mediaSource") {
+            let s0 = Date()
+            let cand: MusicTrack? = (track.pluginId == mf.pluginID) ? track : Self.bestMatch(in: await MusicFreeRuntime.search(cfg: mf, query: q, page: 1, limit: 6), target: track)
+            if let cand {
+                let res = await MusicFreeRuntime.resolveAudio(cfg: mf, track: cand, preferredQuality: .lossless)
+                let ms = Int(Date().timeIntervalSince(s0) * 1000)
+                out.append(MusicAlternative(
+                    id: cand.id,
+                    track: cand,
+                    latencyMs: max(15, ms),
+                    qualityLabel: res?.qualityLabel ?? "暂无可用直链",
+                    entitlement: res?.entitlement ?? .unavailable,
+                    resolvedURL: res?.url.absoluteString,
+                    headers: res?.headers
+                ))
+            }
+        }
         return out
     }
 
@@ -1443,6 +1473,12 @@ actor MusicProviderHub {
             let prov = JSMusicProvider(pluginID: rec.id)
             let cand: MusicTrack? = (track.pluginId == rec.id) ? track : Self.bestMatch(in: await prov.search(q, limit: 5), target: track)
             if let cand, let res = await prov.play(track: cand, quality: .exhigh), res.url != excludingURL {
+                return res
+            }
+        }
+        for mf in MusicFreePluginStore.enabledPluginsSync(capability: "search") where mf.supports("mediaSource") {
+            let cand: MusicTrack? = (track.pluginId == mf.pluginID) ? track : Self.bestMatch(in: await MusicFreeRuntime.search(cfg: mf, query: q, page: 1, limit: 5), target: track)
+            if let cand, let res = await MusicFreeRuntime.resolveAudio(cfg: mf, track: cand, preferredQuality: .exhigh), res.url != excludingURL {
                 return res
             }
         }

@@ -367,6 +367,34 @@ enum MusicFreeRuntime {
         return nil
     }
 
+    static func inferLXPlatform(item: [String: Any], pluginName: String) -> String? {
+        for key in ["platform", "source"] {
+            if let s = item[key] as? String, !s.isEmpty, let inferred = inferLXPlatform(from: s) {
+                return inferred
+            }
+        }
+        func hasNonEmpty(_ key: String) -> Bool {
+            guard let v = item[key] else { return false }
+            let s = "\(v)".trimmingCharacters(in: .whitespacesAndNewlines)
+            return !s.isEmpty && s != "<null>"
+        }
+        if hasNonEmpty("copyrightId") { return "mg" }
+        if hasNonEmpty("songmid") || hasNonEmpty("strMediaMid") { return "tx" }
+        if let h = (item["hash"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           h.count == 32, h.allSatisfy(\.isHexDigit) {
+            return "kg"
+        }
+        if hasNonEmpty("rid") || hasNonEmpty("musicrid") { return "kw" }
+        if let inferred = inferLXPlatform(from: pluginName) { return inferred }
+        let aliases: [(String, String)] = [
+            ("小秋", "tx"), ("小蜗", "kw"), ("小芸", "wy"), ("小枸", "kg"), ("小蜜", "mg"),
+        ]
+        for (alias, code) in aliases where pluginName.contains(alias) {
+            return code
+        }
+        return nil
+    }
+
     static func qualityCandidates(for quality: MusicAudioQuality) -> [String] {
         switch quality {
         case .hires: return ["super", "high", "standard", "low"]
@@ -574,7 +602,9 @@ enum MusicFreeRuntime {
         let rawDur = (item["duration"] as? NSNumber)?.doubleValue ?? 210
         let durSec = rawDur > 36000 ? rawDur / 1000.0 : rawDur
         let rawJSON = encodeJSON(item)
-        let extraHash = (item["hash"] as? String) ?? (item["songmid"] as? String)
+        let extraHash = [item["hash"], item["songmid"], item["strMediaMid"], item["copyrightId"]]
+            .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
         let directURL = (item["url"] as? String).flatMap { ($0.hasPrefix("http://") || $0.hasPrefix("https://")) ? $0 : nil }
         return MusicTrack(
             id: "mf:\(cfg.id):\(sid)",
@@ -590,7 +620,7 @@ enum MusicFreeRuntime {
             streamURL: directURL,
             pluginId: cfg.pluginID,
             extraHash: extraHash,
-            lxPlatform: inferLXPlatform(from: cfg.name),
+            lxPlatform: inferLXPlatform(item: item, pluginName: cfg.name),
             mfRawItemJSON: rawJSON
         )
     }

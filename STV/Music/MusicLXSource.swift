@@ -407,9 +407,12 @@ enum LXMusicRuntime {
 
     private static func buildPayload(lxKey: String, action: String, track: MusicTrack, quality: String) -> [String: Any] {
         let hash = (track.extraHash?.isEmpty == false) ? track.extraHash! : track.sourceId
+        let normalizedSongMid = (lxKey == "kw" && track.sourceId.hasPrefix("MUSIC_"))
+            ? String(track.sourceId.dropFirst(6))
+            : track.sourceId
         var musicInfo: [String: Any] = [
             "id": track.sourceId,
-            "songmid": track.sourceId,
+            "songmid": normalizedSongMid,
             "name": track.title,
             "singer": track.artist,
             "albumName": track.album,
@@ -432,6 +435,9 @@ enum LXMusicRuntime {
                 musicInfo["albumId"] = aid
                 metaObj["albumId"] = aid
             }
+        } else if lxKey == "mg" {
+            musicInfo["copyrightId"] = hash
+            metaObj["copyrightId"] = hash
         }
         musicInfo["meta"] = metaObj
         return [

@@ -74,3 +74,8 @@
 - `main`：集成主线，跟随上游合并，保留本仓库的定制项。
 - `plugin`：插件发布分支（`plugin-packages/` + `subscription.json` + `README-plugins.md`），见第 2 节第 4 条。
 - 其余分支按 `kral/<feat|fix|refactor|docs|chore>/<short-english-kebab-case>` 命名，用完即合；合并后删除本地分支。
+
+### 上游巡检与定时检查
+
+- `scripts/upstream-watch.sh`：只读巡检 `upstream/main` 新提交与重点模块变更（对比 `$(git rev-parse --git-common-dir)/upstream-watch/last-reviewed`，未标记时默认使用 `git merge-base HEAD upstream/main`），发现更新时在 `.git/upstream-watch/report-YYYYMMDD-HHMM.md` 生成报告并标注受保护定制项碰撞情况；审阅结束后执行 `bash scripts/upstream-watch.sh --mark` 推进已审阅基线。该脚本绝不修改工作区、不合并、不推送。
+- 每天 `09:30` 由 Antigravity 定时巡检 `upstream/main`，仅产出分析与可借鉴建议，**不自动合并、不自动改码、不主动推送**。

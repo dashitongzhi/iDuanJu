@@ -1265,4 +1265,14 @@ final class MusicModuleTests: XCTestCase {
             }
         }
     }
+
+    func testInferLXPlatformFromMusicFreeItem() {
+        XCTAssertEqual(MusicFreeRuntime.inferLXPlatform(item: ["copyrightId": "60054701923"], pluginName: "未知源"), "mg")
+        XCTAssertEqual(MusicFreeRuntime.inferLXPlatform(item: ["songmid": "0039MnYb0qxYhV"], pluginName: "未知源"), "tx")
+        XCTAssertEqual(MusicFreeRuntime.inferLXPlatform(item: ["hash": "0123456789abcdef0123456789abcdef"], pluginName: "未知源"), "kg")
+        XCTAssertEqual(MusicFreeRuntime.inferLXPlatform(item: ["rid": 228908], pluginName: "未知源"), "kw")
+        XCTAssertEqual(MusicFreeRuntime.inferLXPlatform(item: ["platform": "QQ音乐"], pluginName: "未知源"), "tx")
+        XCTAssertEqual(MusicFreeRuntime.inferLXPlatform(item: ["id": "12345"], pluginName: "小芸音乐"), "wy")
+        XCTAssertNil(MusicFreeRuntime.inferLXPlatform(item: ["id": "12345"], pluginName: "自建源"))
+    }
 }
