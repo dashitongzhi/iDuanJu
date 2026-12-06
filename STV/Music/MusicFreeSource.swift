@@ -443,7 +443,7 @@ enum MusicFreeRuntime {
     static func search(cfg: MusicFreePluginConfig, query: String, page: Int = 1, limit: Int = 18) async -> [MusicTrack] {
         guard cfg.supports("search") else { return [] }
         guard let qJSON = encodeJSON(query) else { return [] }
-        guard let raw = try? await runJS(script: cfg.script, invokeExpr: "globalThis.__mfSearch(\(qJSON), \(page))", timeout: 15),
+        guard let raw = try? await runJS(script: cfg.script, invokeExpr: "globalThis.__mfSearch(\(qJSON), \(page))", timeout: 8),
               let dict = raw as? [String: Any],
               let list = dict["data"] as? [[String: Any]] else { return [] }
         return list.prefix(limit).compactMap { toTrack($0, cfg: cfg) }

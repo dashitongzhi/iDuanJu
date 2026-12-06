@@ -47,6 +47,8 @@ struct MusicHomeView: View {
     @State private var searchText = ""
     @State private var searchResults: [MusicTrack] = []
     @State private var searching = false
+    @State private var lastSearchedQuery = ""
+    @State private var searchDisplayLimit = 40
     @State private var presentedYueqian: YueqianPayload?
     @State private var yueqianHook: String = "谁都只得那双手 靠拥抱亦难任你拥有"
     @State private var toastText: String?
@@ -365,6 +367,8 @@ struct MusicHomeView: View {
                         Button {
                             searchText = ""
                             searchResults = []
+                            lastSearchedQuery = ""
+                            searchDisplayLimit = 40
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(YMTheme.secondary(scheme))
@@ -399,16 +403,51 @@ struct MusicHomeView: View {
                             Text("聚合搜索结果（\(searchResults.count)）")
                                 .font(.system(size: 16, weight: .bold))
                             Spacer()
-                            Button("清空") { searchResults = []; searchText = "" }
+                            Button("清空") {
+                                searchResults = []
+                                searchText = ""
+                                lastSearchedQuery = ""
+                                searchDisplayLimit = 40
+                            }
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(YMTheme.secondary(scheme))
                         }
-                        ForEach(searchResults.prefix(20)) { t in
+                        ForEach(searchResults.prefix(searchDisplayLimit)) { t in
                             MusicTrackRow(track: t, isCurrent: player.currentTrack?.id == t.id) {
                                 player.play(track: t, in: searchResults, openFull: false)
                             }
                         }
+                        if searchResults.count > searchDisplayLimit {
+                            Button {
+                                searchDisplayLimit += 40
+                            } label: {
+                                Text("查看更多（还有 \(searchResults.count - searchDisplayLimit) 首）")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(YMTheme.fg(scheme))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 38)
+                                    .background(Capsule().fill(YMTheme.fill(scheme)))
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
+                } else if !searching && !lastSearchedQuery.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 26, weight: .medium))
+                            .foregroundStyle(YMTheme.secondary(scheme))
+                        Text("未找到「\(lastSearchedQuery)」相关歌曲")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(YMTheme.fg(scheme))
+                        Text("可尝试更换关键词，或检查并更新已启用的音乐 / MusicFree 插件。")
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(YMTheme.secondary(scheme))
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 28)
+                    .padding(.horizontal, 16)
+                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(YMTheme.fill(scheme)))
                 } else if catalogSources.isEmpty {
                     let activeLX = lxStore.sources.filter(\.enabled)
                     VStack(spacing: 16) {
@@ -1912,8 +1951,15 @@ struct MusicHomeView: View {
 
     private func runSearch() async {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { searchResults = []; return }
+        guard !q.isEmpty else {
+            searchResults = []
+            lastSearchedQuery = ""
+            searchDisplayLimit = 40
+            return
+        }
         searching = true
+        lastSearchedQuery = q
+        searchDisplayLimit = 40
         defer { searching = false }
         searchResults = await MusicProviderHub.shared.search(
             query: q,

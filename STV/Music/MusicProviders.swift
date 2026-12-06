@@ -1060,7 +1060,7 @@ actor MusicProviderHub {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return [] }
         let musicPlugins = PluginStore.musicPlugins(capability: "search")
-        let mfPlugins = MusicFreePluginStore.enabledPluginsSync(capability: "search")
+        let mfPlugins = MusicFreePluginStore.enabledPluginsSync(capability: "search").filter { $0.supports("mediaSource") }
 
         return await withTaskGroup(of: [MusicTrack].self) { group in
             for rec in musicPlugins {
@@ -1077,17 +1077,57 @@ actor MusicProviderHub {
             for await arr in group {
                 if !arr.isEmpty { buckets.append(arr) }
             }
-            var merged: [MusicTrack] = []
-            var seen = Set<String>()
-            let maxLen = buckets.map(\.count).max() ?? 0
-            for i in 0..<maxLen {
-                for b in buckets where i < b.count {
-                    let t = b[i]
-                    if seen.insert(t.id).inserted { merged.append(t) }
+            return Self.rankSearchResults(buckets, query: q)
+        }
+    }
+
+    static func rankSearchResults(_ buckets: [[MusicTrack]], query: String) -> [MusicTrack] {
+        var interleaved: [MusicTrack] = []
+        var seen = Set<String>()
+        let maxLen = buckets.map(\.count).max() ?? 0
+        for i in 0..<maxLen {
+            for b in buckets where i < b.count {
+                let t = b[i]
+                if seen.insert(t.id).inserted { interleaved.append(t) }
+            }
+        }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return interleaved }
+        let tokens = q.split(whereSeparator: \.isWhitespace).map(String.init).filter { !$0.isEmpty }
+
+        func score(_ t: MusicTrack) -> Int {
+            let title = t.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let artist = t.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let combined = title + " " + artist
+            var s = 0
+            if title == q {
+                s += 100
+            } else if title.hasPrefix(q) {
+                s += 75
+            } else if title.contains(q) {
+                s += 55
+            }
+            if !artist.isEmpty && (artist == q || artist.contains(q)) {
+                s += 45
+            }
+            if !tokens.isEmpty {
+                if tokens.allSatisfy({ combined.contains($0) }) {
+                    s += 40
+                } else if tokens.contains(where: { combined.contains($0) }) {
+                    s += 15
                 }
             }
-            return merged
+            if t.lxPlatform != nil || t.source != .plugin {
+                s += 12
+            }
+            return s
         }
+
+        return interleaved.enumerated().sorted { lhs, rhs in
+            let ls = score(lhs.element), rs = score(rhs.element)
+            if ls != rs { return ls > rs }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
     }
 
     func searchNetEase(query: String, limit: Int = 15) async -> [MusicTrack] {

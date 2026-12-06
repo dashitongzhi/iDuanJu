@@ -1275,4 +1275,42 @@ final class MusicModuleTests: XCTestCase {
         XCTAssertEqual(MusicFreeRuntime.inferLXPlatform(item: ["id": "12345"], pluginName: "小芸音乐"), "wy")
         XCTAssertNil(MusicFreeRuntime.inferLXPlatform(item: ["id": "12345"], pluginName: "自建源"))
     }
+
+    func testMusicSearchRankingPrioritizesExactMatchAndMainstreamSources() {
+        func makeTrack(id: String, title: String, artist: String, source: MusicSourceKind = .plugin, lx: String? = nil) -> MusicTrack {
+            MusicTrack(
+                id: id,
+                source: source,
+                sourceId: id,
+                title: title,
+                artist: artist,
+                album: "",
+                coverURL: "",
+                durationSec: 200,
+                qualityLabel: "标准",
+                entitlement: .full,
+                pluginId: "mf:test",
+                lxPlatform: lx
+            )
+        }
+        let unrelated = makeTrack(id: "u1", title: "Random Podcast", artist: "Other", lx: nil)
+        let nicheExact = makeTrack(id: "n1", title: "晴天", artist: "某主播", lx: nil)
+        let prefixMain = makeTrack(id: "p1", title: "晴天 Live", artist: "周杰伦", lx: "tx")
+        let exactMain = makeTrack(id: "m1", title: "晴天", artist: "周杰伦", lx: "tx")
+        let duplicate = makeTrack(id: "m1", title: "晴天", artist: "周杰伦", lx: "kg")
+
+        let ranked = MusicProviderHub.rankSearchResults([[unrelated, nicheExact], [prefixMain, exactMain, duplicate]], query: "晴天")
+        XCTAssertEqual(ranked.map(\.id), ["m1", "n1", "p1", "u1"])
+    }
+
+    func testSearchResultGrouperRanksByQueryRelevance() {
+        let unrelated = HGSeries(seriesId: "1", title: "无关剧集", cover: "")
+        let tokenMatch = HGSeries(seriesId: "2", title: "逆袭后的重生", cover: "")
+        let substringMatch = HGSeries(seriesId: "3", title: "我的重生逆袭", cover: "")
+        let prefixMatch = HGSeries(seriesId: "4", title: "重生逆袭传", cover: "")
+        let exactMatch = HGSeries(seriesId: "5", title: "重生逆袭", cover: "")
+
+        let grouped = SearchResultGrouper.group([unrelated, tokenMatch, substringMatch, prefixMatch, exactMatch], query: "重生 逆袭")
+        XCTAssertEqual(grouped.map(\.key), ["重生逆袭", "重生逆袭传", "我的重生逆袭", "逆袭后的重生", "无关剧集"].map { SearchResultGrouper.normalizeTitle($0) })
+    }
 }

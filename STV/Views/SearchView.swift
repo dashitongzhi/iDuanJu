@@ -100,7 +100,16 @@ enum SearchResultGrouper {
         return raw.first.flatMap { digits[$0] }
     }
 
-    static func group(_ items: [HGSeries], pinnedSourceRawValues: Set<String> = []) -> [SearchResultGroup] {
+    static func relevanceScore(normalizedTitle: String, normalizedQuery: String, normalizedTokens: [String] = []) -> Int {
+        guard !normalizedQuery.isEmpty else { return 0 }
+        if normalizedTitle == normalizedQuery { return 4 }
+        if normalizedTitle.hasPrefix(normalizedQuery) { return 3 }
+        if normalizedTitle.contains(normalizedQuery) { return 2 }
+        if normalizedTokens.count > 1 && normalizedTokens.allSatisfy({ normalizedTitle.contains($0) }) { return 1 }
+        return 0
+    }
+
+    static func group(_ items: [HGSeries], pinnedSourceRawValues: Set<String> = [], query: String = "") -> [SearchResultGroup] {
         var order: [String] = []
         var buckets: [String: [HGSeries]] = [:]
         var seenItemKeys: [String: Set<String>] = [:]
@@ -118,7 +127,7 @@ enum SearchResultGrouper {
             }
         }
 
-        return order.compactMap { key in
+        let groups: [SearchResultGroup] = order.compactMap { key in
             guard let list = buckets[key], !list.isEmpty else { return nil }
             let ranked = list.enumerated().sorted { lhs, rhs in
                 let a = lhs.element, b = rhs.element
@@ -132,6 +141,20 @@ enum SearchResultGrouper {
             }.map(\.element)
             return SearchResultGroup(key: key, items: ranked)
         }
+
+        let normQ = normalizeTitle(query)
+        guard !normQ.isEmpty else { return groups }
+        let normTokens = query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isWhitespace)
+            .map { normalizeTitle(String($0)) }
+            .filter { !$0.isEmpty }
+        return groups.enumerated().sorted { lhs, rhs in
+            let ls = relevanceScore(normalizedTitle: lhs.element.key, normalizedQuery: normQ, normalizedTokens: normTokens)
+            let rs = relevanceScore(normalizedTitle: rhs.element.key, normalizedQuery: normQ, normalizedTokens: normTokens)
+            if ls != rs { return ls > rs }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
     }
 }
 
@@ -438,7 +461,7 @@ struct SearchView: View {
             else if !pager.isLoading && pager.items.isEmpty {
                 DSEmptyState("无搜索结果", systemImage: "magnifyingglass", message: "没有找到与“\(submitted)”相关的内容")
             } else if isMultiSourceScope && !pager.items.isEmpty {
-                let groups = SearchResultGrouper.group(pager.items, pinnedSourceRawValues: Set(gate.pinnedSearchSources))
+                let groups = SearchResultGrouper.group(pager.items, pinnedSourceRawValues: Set(gate.pinnedSearchSources), query: submitted)
                 HStack(spacing: 8) {
                     Text(groupSameTitle
                          ? "已聚合 \(groups.count) 部（共 \(pager.items.count) 条）"
@@ -689,7 +712,7 @@ struct SearchView: View {
                 if pa != pb { return pa }
                 return false
             }
-            let targets = Array(ordered.prefix(8))
+            let targets = Array(ordered.prefix(16))
             pager.reset { _, seen in
                 let p = seen.isEmpty ? 1 : pageBox.next
                 pageBox.next = p + 1
@@ -698,11 +721,28 @@ struct SearchView: View {
         }
     }
 
+    private func searchOneSourceWithTimeout(_ src: DramaSource, keyword: String, page: Int, timeoutSeconds: Double = 10) async -> HGPage? {
+        await withTaskGroup(of: HGPage?.self) { group in
+            group.addTask {
+                try? await self.searchOneSource(src, keyword: keyword, page: page, cursor: nil)
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                return nil
+            }
+            for await value in group {
+                group.cancelAll()
+                return value
+            }
+            return nil
+        }
+    }
+
     private func searchConcurrent(sources: [DramaSource], keyword: String, page: Int) async -> HGPage {
         await withTaskGroup(of: (Int, HGPage?).self) { group in
             for (idx, src) in sources.enumerated() {
                 group.addTask {
-                    let res = try? await self.searchOneSource(src, keyword: keyword, page: page, cursor: nil)
+                    let res = await self.searchOneSourceWithTimeout(src, keyword: keyword, page: page, timeoutSeconds: 10)
                     return (idx, res)
                 }
             }
