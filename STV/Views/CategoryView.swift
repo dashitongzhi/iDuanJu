@@ -28,6 +28,23 @@ struct CategoryView: View {
     @State private var scrolled = false
     @State private var warmingHome = false
 
+    private enum CategorySource: Hashable, Identifiable {
+        case nativeHongguo
+        case plugin(id: String, name: String)
+        var id: String {
+            switch self {
+            case .nativeHongguo: "native:hongguo"
+            case .plugin(let id, _): id
+            }
+        }
+        var name: String {
+            switch self {
+            case .nativeHongguo: "红果短剧"
+            case .plugin(_, let name): name
+            }
+        }
+    }
+
     private var videoPlugins: [InstalledPlugin] {
         pluginStore.visiblePlugins.filter { $0.enabled && [.video, .shortdrama].contains($0.manifest.type) }
     }
@@ -47,16 +64,31 @@ struct CategoryView: View {
         videoPlugins.filter { PluginRuntime.supportsCapability($0.id, "filterPanel") }
             .sorted { (!$0.manifest.adult && $1.manifest.adult) }
     }
-    private var activeRankPlugin: InstalledPlugin? {
-        rankPlugins.first { $0.id == selectedRankPluginID } ?? rankPlugins.first
+    private var rankSources: [CategorySource] {
+        [.nativeHongguo] + rankPlugins.map { .plugin(id: $0.id, name: $0.manifest.name) }
     }
-    private var activeFilterPlugin: InstalledPlugin? {
-        filterPlugins.first { $0.id == selectedFilterPluginID } ?? filterPlugins.first
+    private var filterSources: [CategorySource] {
+        [.nativeHongguo] + filterPlugins.map { .plugin(id: $0.id, name: $0.manifest.name) }
+    }
+    private var activeRankSource: CategorySource {
+        rankSources.first { $0.id == selectedRankPluginID } ?? .nativeHongguo
+    }
+    private var activeFilterSource: CategorySource {
+        filterSources.first { $0.id == selectedFilterPluginID } ?? .nativeHongguo
     }
     private var activeRankCategories: [PluginCategory] {
-        guard let p = activeRankPlugin else { return [] }
-        let ranked = p.cachedCategories.filter(\.isRank)
-        return ranked.isEmpty ? p.cachedCategories : ranked
+        switch activeRankSource {
+        case .nativeHongguo:
+            return HGRankGenre.allCases.flatMap { g in
+                g.subs.map { s in
+                    PluginCategory(id: "\(g.rawValue):\(s.rawValue)", name: "\(g.label)·\(s.label)", isRank: true, group: g.label)
+                }
+            }
+        case .plugin(let pid, _):
+            guard let p = pluginStore.plugin(pid) else { return [] }
+            let ranked = p.cachedCategories.filter(\.isRank)
+            return ranked.isEmpty ? p.cachedCategories : ranked
+        }
     }
     /// Groups derived from explicit `category.group` or `"<组>·<榜>"` names (e.g. "全部·热播", "真人剧·热播").
     private var rankGroups: [String] {
@@ -104,24 +136,24 @@ struct CategoryView: View {
                     HStack(alignment: .center, spacing: 10) {
                         UnderlineTabs(items: Mode.allCases, selection: $mode, label: \.rawValue, idPrefix: "category.mode")
                         Spacer(minLength: 0)
-                        let switcherPlugins = mode == .rank ? rankPlugins : filterPlugins
-                        let currentPlugin = mode == .rank ? activeRankPlugin : activeFilterPlugin
-                        if switcherPlugins.count > 1, let currentPlugin {
+                        let switcherSources = mode == .rank ? rankSources : filterSources
+                        let currentSource = mode == .rank ? activeRankSource : activeFilterSource
+                        if switcherSources.count > 1 {
                             Menu {
-                                ForEach(switcherPlugins) { p in
+                                ForEach(switcherSources) { src in
                                     Button {
-                                        if mode == .rank { selectedRankPluginID = p.id } else { selectedFilterPluginID = p.id }
+                                        if mode == .rank { selectedRankPluginID = src.id } else { selectedFilterPluginID = src.id }
                                     } label: {
-                                        if p.id == currentPlugin.id {
-                                            Label(p.manifest.name, systemImage: "checkmark")
+                                        if src.id == currentSource.id {
+                                            Label(src.name, systemImage: "checkmark")
                                         } else {
-                                            Text(p.manifest.name)
+                                            Text(src.name)
                                         }
                                     }
                                 }
                             } label: {
                                 HStack(spacing: 4) {
-                                    Text(currentPlugin.manifest.name).dsFont(12, .semibold, relativeTo: .caption).lineLimit(1)
+                                    Text(currentSource.name).dsFont(12, .semibold, relativeTo: .caption).lineLimit(1)
                                     Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold))
                                 }
                                 .foregroundStyle(STVTheme.secondary)
@@ -196,7 +228,7 @@ struct CategoryView: View {
 
     @ViewBuilder private var rankContent: some View {
         let gutter = layout.pagePadding
-        if rankPlugins.isEmpty {
+        if rankSources.isEmpty {
             pluginInstallEmpty(
                 title: "暂未安装片源插件",
                 message: "App 不再内置第三方片源。请前往「我的 → 插件」安装视频或短剧插件后查看榜单。"
@@ -267,7 +299,7 @@ struct CategoryView: View {
     // MARK: 筛选找片
 
     @ViewBuilder private var filterContent: some View {
-        if filterPlugins.isEmpty {
+        if filterSources.isEmpty {
             pluginInstallEmpty(
                 title: "暂无支持多维筛选的插件",
                 message: "安装支持「筛选找片（filterPanel）」能力的插件后即可在此按题材、年份等维度找剧。"
@@ -473,22 +505,26 @@ struct CategoryView: View {
 
     private func ensureInitialized() async {
         if mode == .filter {
-            if let fp = activeFilterPlugin, selectedFilterPluginID != fp.id { selectedFilterPluginID = fp.id }
+            if selectedFilterPluginID != activeFilterSource.id { selectedFilterPluginID = activeFilterSource.id }
             if panel == nil { await loadPanel() }
             if pager.items.isEmpty { reload() }
         } else {
-            if let rp = activeRankPlugin, selectedRankPluginID != rp.id { selectedRankPluginID = rp.id }
+            if selectedRankPluginID != activeRankSource.id { selectedRankPluginID = activeRankSource.id }
             await warmCategoriesAndReload()
         }
     }
 
     private func warmCategoriesAndReload() async {
-        guard let p = activeRankPlugin else { return }
-        if p.cachedCategories.isEmpty {
-            warmingHome = true
-            let prov = JSVideoProvider(source: .plugin(p.id))
-            _ = try? await prov.list(SiteCategory(id: JSVideoProvider.homeID, title: "推荐", path: JSVideoProvider.homeID), page: 1)
-            warmingHome = false
+        switch activeRankSource {
+        case .nativeHongguo:
+            break
+        case .plugin(let pid, _):
+            if let p = pluginStore.plugin(pid), p.cachedCategories.isEmpty {
+                warmingHome = true
+                let prov = JSVideoProvider(source: .plugin(pid))
+                _ = try? await prov.list(SiteCategory(id: JSVideoProvider.homeID, title: "推荐", path: JSVideoProvider.homeID), page: 1)
+                warmingHome = false
+            }
         }
         let groups = rankGroups
         if !groups.isEmpty && !groups.contains(selectedGroup) {
@@ -501,12 +537,17 @@ struct CategoryView: View {
     }
 
     private func loadPanel() async {
-        guard let p = activeFilterPlugin else { panel = nil; return }
         panelGeneration += 1
         let generation = panelGeneration, selectedGenre = selected["genre"] ?? ""
         panelError = nil
         do {
-            let fresh = try await JSVideoProvider(source: .plugin(p.id)).filterPanel(genre: selectedGenre)
+            let fresh: HGPanel
+            switch activeFilterSource {
+            case .nativeHongguo:
+                fresh = try await HongguoClient.shared.panel(genre: selectedGenre)
+            case .plugin(let pid, _):
+                fresh = try await JSVideoProvider(source: .plugin(pid)).filterPanel(genre: selectedGenre)
+            }
             guard generation == panelGeneration, selectedGenre == (selected["genre"] ?? "") else { return }
             withAnimation(DS.panel) { panel = fresh }
         } catch { if generation == panelGeneration { panelError = error } }
@@ -514,21 +555,37 @@ struct CategoryView: View {
 
     private func reload() {
         if mode == .rank {
-            guard let p = activeRankPlugin else { return }
-            let prov = JSVideoProvider(source: .plugin(p.id))
-            if let cat = activeRankCategory {
-                let sc = SiteCategory(id: cat.id, title: cat.name, path: cat.id, isRank: cat.isRank, group: cat.group)
-                pager.reset { prev, seen in try await prov.listBoard(sc, prev: prev, seenIds: seen.map(\.seriesId)) }
-            } else {
-                let homeCat = SiteCategory(id: JSVideoProvider.homeID, title: "推荐", path: JSVideoProvider.homeID)
-                pager.reset { prev, _ in try await prov.list(homeCat, page: max(1, prev.nextOffset ?? 1)) }
+            switch activeRankSource {
+            case .nativeHongguo:
+                let parts = (activeRankCategory?.id ?? "").split(separator: ":", maxSplits: 1).map(String.init)
+                let genre = parts.first.flatMap(HGRankGenre.init(rawValue:)) ?? .all
+                let sub = (parts.count > 1 ? HGRankSub(rawValue: parts[1]) : nil) ?? .hot
+                pager.reset { prev, seen in
+                    try await HongguoClient.shared.rank(sub: sub, genre: genre, offset: prev.nextOffset ?? 0, seenIds: seen.map(\.seriesId))
+                }
+            case .plugin(let pid, _):
+                let prov = JSVideoProvider(source: .plugin(pid))
+                if let cat = activeRankCategory {
+                    let sc = SiteCategory(id: cat.id, title: cat.name, path: cat.id, isRank: cat.isRank, group: cat.group)
+                    pager.reset { prev, seen in try await prov.listBoard(sc, prev: prev, seenIds: seen.map(\.seriesId)) }
+                } else {
+                    let homeCat = SiteCategory(id: JSVideoProvider.homeID, title: "推荐", path: JSVideoProvider.homeID)
+                    pager.reset { prev, _ in try await prov.list(homeCat, page: max(1, prev.nextOffset ?? 1)) }
+                }
             }
         } else {
-            guard let p = activeFilterPlugin, panel != nil else { return }
+            guard panel != nil else { return }
             let ids = selected.values.filter { !$0.isEmpty }.sorted()
-            let prov = JSVideoProvider(source: .plugin(p.id))
-            pager.reset { prev, seen in
-                try await prov.filteredList(filterIds: ids, offset: prev.nextOffset ?? 0, sessionId: prev.sessionId, seenIds: seen.map(\.seriesId))
+            switch activeFilterSource {
+            case .nativeHongguo:
+                pager.reset { prev, seen in
+                    try await HongguoClient.shared.category(filterIds: ids, offset: prev.nextOffset ?? 0, sessionId: prev.sessionId, seenIds: seen.map(\.seriesId))
+                }
+            case .plugin(let pid, _):
+                let prov = JSVideoProvider(source: .plugin(pid))
+                pager.reset { prev, seen in
+                    try await prov.filteredList(filterIds: ids, offset: prev.nextOffset ?? 0, sessionId: prev.sessionId, seenIds: seen.map(\.seriesId))
+                }
             }
         }
     }

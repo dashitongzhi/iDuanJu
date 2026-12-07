@@ -771,7 +771,20 @@ struct SearchView: View {
             ?? candidates.first(where: { !$0.manifest.adult })
             ?? candidates.first
         guard let firstPlugin = chosen else {
-            hot = []; hotError = nil; return
+            do {
+                let p1 = try await HongguoClient.shared.rank(sub: .hotSearch, genre: .all, offset: 0)
+                var all = p1.items
+                if all.count < 23 && p1.hasMore {
+                    if let p2 = try? await HongguoClient.shared.rank(sub: .hotSearch, genre: .all, offset: p1.nextOffset ?? all.count, seenIds: all.map(\.seriesId)) {
+                        var seen = Set(all.map(\.id))
+                        all += p2.items.filter { seen.insert($0.id).inserted }
+                    }
+                }
+                hot = Array(all.prefix(23)); hotError = nil
+            } catch {
+                hot = []; hotError = error
+            }
+            return
         }
         let prov = JSVideoProvider(source: .plugin(firstPlugin.id))
         do {
