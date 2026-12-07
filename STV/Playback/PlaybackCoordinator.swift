@@ -48,11 +48,33 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         return !stream.url.hasPrefix("tdfile://") && !stream.url.hasPrefix("file://") && LocalHLSProxy.token(of: stream.url) == nil
     }
 
+    /// True when the source points to a local loopback server (`127.0.0.1` / `localhost`).
+    static func isLoopback(_ src: Source) -> Bool {
+        let host: String? = {
+            switch src {
+            case .direct(let u), .remote(let u, _): return u.host?.lowercased()
+            case .stream(_, let s): return URL(string: s)?.host?.lowercased()
+            case .file: return nil
+            }
+        }()
+        return host == "127.0.0.1" || host == "localhost"
+    }
+
     /// User-facing failure text with the AVFoundation code (so a device report pins the cause).
     static func failureText(_ e: Error?) -> String {
-        guard let ns = e as NSError? else { return "播放失败，请重试" }
+        guard let e else { return "播放失败，请重试" }
+        if let mpvErr = e as? MPVPlayerEngine.Failure {
+            return mpvErr.localizedDescription
+        }
+        let ns = e as NSError
         let under = (ns.userInfo[NSUnderlyingErrorKey] as? NSError).map { " / \($0.code)" } ?? ""
-        return "\(plainText(ns) ?? ns.localizedDescription)（\(ns.code)\(under)）"
+        if let plain = plainText(ns) {
+            return "\(plain)（\(ns.code)\(under)）"
+        }
+        if ns.code == 0 && under.isEmpty {
+            return ns.localizedDescription
+        }
+        return "\(ns.localizedDescription)（\(ns.code)\(under)）"
     }
 
     /// The system's wording follows the device language and is often just "The operation couldn't be completed".
@@ -222,6 +244,11 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private var wanted: [Int: String] = [:]
     /// Seconds played without a stall since the item opened.
     private var steady = 0.0
+    /// Consecutive seconds where audio/clock kept advancing while the inline video surface reported unhealthy (black screen).
+    private var blackScreenSeconds = 0.0
+    private var surfaceRecoveryAttempted = false
+    private var openedSource: Source?
+    private var openedContainer: MediaContainer?
     /// Where a file stopped long before its end.
     private var earlyEnd: (index: Int, at: Double)?
     private var nextPrepared = false
@@ -698,6 +725,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     /// Fires before the foreground frame is composited so the inline player never flashes the PiP placeholder pill.
     func willEnterForeground() {
+        LocalHLSProxy.shared.ensureListeningAsync()
+        if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
         if pip?.isPictureInPictureActive == true || pipActive {
             continuePiP = false
             restoringPiP = true
@@ -708,6 +737,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     func didBecomeActive() {
         clockAnchor = nil
+        LocalHLSProxy.shared.ensureListeningAsync()
+        if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
         let resumeFromBackground = pausedByBackground
         pausedByBackground = false
         guard backgrounded else { return }
@@ -720,6 +751,11 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             restoringPiP = true
             pipActive = false
             pip?.stopPictureInPicture()
+        }
+        blackScreenSeconds = 0
+        surfaceRecoveryAttempted = false
+        if !pipActive, !restoringPiP, readyIndex != nil, !engine.isVideoSurfaceHealthy {
+            engine.recoverVideoSurface()
         }
         if resumeFromBackground && !interrupted { setPaused(false) } else { resumeIfRequested() }
         // Engine foreground restoration may itself be asynchronous. Reconcile once afterwards,
@@ -863,6 +899,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         hasFirstFrame = false
         waitingForMedia = wantsPlayback
         steady = 0
+        blackScreenSeconds = 0
+        surfaceRecoveryAttempted = false
+        openedSource = nil
+        openedContainer = nil
         nextPrepared = false
         if (attempts[i]?.failures ?? 0) == 0 { openedAt = Date() }
         seekHold = nil
@@ -912,6 +952,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 if series.source.isDynamic { armWatchdog(i, src: src, token: token) }
                 let container = await self.container(of: src, stream: chosen[i])
                 guard activation == token else { return }
+                openedSource = src
+                openedContainer = container
                 // Activate the playback audio session BEFORE initializing MPV (`ao=audiounit`) or loading/seeking
                 // an AVPlayerItem at `start > 0` (e.g. resuming from Favorites/History) so audio routing is live.
                 activateAudioSession()
@@ -1245,15 +1287,52 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         NSLog("%@", "[STV] playback failed engine=\(kind.short) stalled=\(stalled) \(error?.localizedDescription ?? "-")")
         #endif
         guard a.failures <= Self.maxFailures else { return fail(i, error: error, stalled: stalled) }
-        if !stalled, !Self.sourceIsDead(error), canTryOtherEngine(i, src, container) {
+        let loopback = Self.isLoopback(src)
+        // Loopback `-1004` / `-1005` or a torn-down local listener means our local proxy lost its socket (e.g. after
+        // backgrounding), NOT that the upstream CDN is dead. Heal the listener and rebuild the proxy route first.
+        if loopback {
+            let ns = error as NSError?
+            let under = ns?.userInfo[NSUnderlyingErrorKey] as? NSError
+            let code = (ns?.domain == NSURLErrorDomain ? ns?.code : under?.code) ?? 0
+            let connError = code == NSURLErrorCannotConnectToHost || code == NSURLErrorNetworkConnectionLost
+            let staleLocalHLS: Bool = {
+                if case .direct(let u) = src { return !LocalHLSProxy.shared.isLiveProxyURL(u) }
+                return false
+            }()
+            if connError || staleLocalHLS {
+                if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
+                if case .direct(let u) = src, LocalHLSProxy.token(of: u.absoluteString) != nil {
+                    _ = LocalHLSProxy.shared.ensureListening()
+                    if let tok = prefetchTokens.removeValue(forKey: i) { LocalHLSProxy.shared.release(tok) }
+                    prepared[i] = nil
+                    attempts[i]?.engines = []
+                    let pos = max(0, seekHold?.target ?? engine.currentTime)
+                    if !isLive, pos > 0.05 { carryPosition = (i, pos) }
+                    activate(i)
+                    return
+                }
+            }
+        }
+        let sourceDead = !loopback && Self.sourceIsDead(error)
+        if !stalled, !sourceDead, canTryOtherEngine(i, src, container) {
+            let pos = max(0, seekHold?.target ?? engine.currentTime)
+            if !isLive, pos > 0.05 { carryPosition = (i, pos) }
             activate(i)
             return
         }
         if !stalled, refreshAddress(i) { return }
         // a dynamic source that is silent or gone is so without the proxy as well
-        let hopeless = series.source.isDynamic && (stalled || Self.sourceIsDead(error) && hasAlternative(i, src: src))
+        let hopeless = series.source.isDynamic && (stalled || sourceDead && hasAlternative(i, src: src))
         if !hopeless, Self.canBypassProxy(src, stream: chosen[i]), !bypassProxy.contains(i) {
             bypassProxy.insert(i)
+            // If a spider/source tagged an extensionless URL as HLS but the HLS proxy failed (e.g. upstream
+            // actually returned MP4/FLV), drop the stale HLS format hint so direct playback sniffs the real media.
+            if var cur = chosen[i], MediaContainer.from(mime: cur.format) == .hls,
+               let rawURL = URL(string: cur.url) ?? TVBoxUrl.url(cur.url),
+               MediaContainer.from(url: rawURL) != .hls {
+                cur.format = nil
+                chosen[i] = cur
+            }
             dropAddress(i)
             attempts[i]?.engines = []
             activate(i)
@@ -1335,6 +1414,9 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         if let source = prepared[i] {
             if case .file(let url) = source, !FileManager.default.fileExists(atPath: url.path) {
                 prepared[i] = nil
+            } else if case .direct(let url) = source, !LocalHLSProxy.shared.isLiveProxyURL(url) {
+                prepared[i] = nil
+                prefetchTokens[i] = nil
             } else { return source }
         }
         if let t = tasks[i] { return try await t.value }
@@ -1410,7 +1492,18 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                     // Route HLS (clear & AES-128) through the loopback HTTP proxy so AVPlayer plays a standard
                     // http://127.0.0.1 playlist (avoiding iOS 16 AVAssetResourceLoaderDelegate + custom-scheme crashes)
                     // and MPVKit can also play encrypted HLS with custom headers.
-                    if LocalHLSProxy.token(of: s.url) != nil, let u = URL(string: s.url) { return .direct(u) }
+                    if LocalHLSProxy.token(of: s.url) != nil, let u = URL(string: s.url) {
+                        if LocalHLSProxy.shared.isLiveProxyURL(u) { return .direct(u) }
+                        if let rawUpstream = LocalHLSProxy.upstreamURL(of: s.url),
+                           let rebound = LocalHLSProxy.shared.playlistURL(rawUpstream, headers: s.headers, strip: true, budget: 0, hlsKey: s.key.isEmpty ? nil : Bytes.fromHex(s.key).map { Data($0) }, inlineManifest: s.hlsManifest),
+                           let ru = URL(string: rebound) {
+                            if let tok = LocalHLSProxy.token(of: rebound) {
+                                if let old = self?.prefetchTokens[i], old != tok { LocalHLSProxy.shared.release(old) }
+                                self?.prefetchTokens[i] = tok
+                            }
+                            return .direct(ru)
+                        }
+                    }
                     let keyData = s.key.isEmpty ? nil : Bytes.fromHex(s.key).map { Data($0) }
                     if let p = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: 0, hlsKey: keyData, inlineManifest: s.hlsManifest),
                        let u = URL(string: p) {
@@ -1718,6 +1811,38 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             hasFirstFrame = true
             watchdog?.cancel()
             if let i = readyIndex { attempts[i]?.engines = [] }
+        }
+        // Mid-playback black-screen watchdog (#87): if audio/clock keeps advancing while the inline video surface
+        // lost its compositor or video track, rebuild the surface in-place first, then failover at the same timestamp.
+        if hasFirstFrame, !stopped, !waiting, !pipActive, !backgrounded, !restoringPiP, openedContainer != .audio, t > 0.5,
+           !engine.isVideoSurfaceHealthy {
+            blackScreenSeconds += 0.25
+            if !surfaceRecoveryAttempted, blackScreenSeconds >= 1.5 {
+                surfaceRecoveryAttempted = true
+                engine.recoverVideoSurface()
+            } else if blackScreenSeconds >= 3.5, let i = readyIndex, let src = openedSource, let container = openedContainer {
+                blackScreenSeconds = 0
+                surfaceRecoveryAttempted = false
+                if !isLive { carryPosition = (i, t) }
+                if canTryOtherEngine(i, src, container) {
+                    playbackFailed(i, src: src, container: container, engine: engine.kind, error: AVError(.decoderNotFound), stalled: false)
+                } else {
+                    var a = attempts[i] ?? Attempts()
+                    a.failures += 1
+                    attempts[i] = a
+                    if a.failures <= Self.maxFailures {
+                        save(force: true)
+                        engine.stop()
+                        activate(i)
+                    } else {
+                        playbackFailed(i, src: src, container: container, engine: engine.kind, error: AVError(.decoderNotFound), stalled: false)
+                    }
+                }
+                return
+            }
+        } else if blackScreenSeconds > 0 || surfaceRecoveryAttempted {
+            blackScreenSeconds = 0
+            surfaceRecoveryAttempted = false
         }
         // a minute without trouble earns a fresh failure budget
         if hasFirstFrame, !stopped, !waiting { steady += 0.25 }

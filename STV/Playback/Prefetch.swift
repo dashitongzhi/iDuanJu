@@ -299,6 +299,13 @@ final class Prefetcher: @unchecked Sendable {
         running.forEach { $0.cancel() }
     }
 
+    /// Evicts a failed in-flight feed immediately so a retry opens a fresh upstream request instead of re-joining it.
+    func dropFeed(for key: String, _ feed: SegmentFeed) {
+        lock.lock()
+        if feeds[key] === feed { feeds[key] = nil }
+        lock.unlock()
+    }
+
     /// Joins (or starts) the download of a whole segment so its bytes can be relayed as they arrive.
     func follow(_ unit: PrefetchUnit) -> SegmentFeed? {
         guard let open, unit.range == nil else { return nil }

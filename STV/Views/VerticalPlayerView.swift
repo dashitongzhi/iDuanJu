@@ -604,7 +604,9 @@ struct PlayerScreen: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
                         .allowsHitTesting(false)
-                } else if (i == co.heldFrame?.index || i == co.current) && co.errors[i] == nil {
+                } else if (i == co.heldFrame?.index || i == co.current || feedSettled) && co.errors[i] == nil {
+                    // When settled, never paint an opaque black sheet over the live video surface even if
+                    // iOS ScrollPosition briefly lags behind an auto-next episode index.
                     Color.clear
                 } else if !series.source.isLongVideo {
                     Color.black.allowsHitTesting(false)
@@ -1587,8 +1589,14 @@ struct PlayerLayerView: UIViewRepresentable {
     private func mount(in container: PlayerRenderHost) {
         coordinator.fill = fill
         let surface = coordinator.engine.surface
+        surface.isHidden = false
+        surface.alpha = 1
         container.renderSurface = surface
-        guard surface.superview !== container else { container.setNeedsLayout(); return }
+        guard surface.superview !== container else {
+            if surface.frame != container.bounds { surface.frame = container.bounds }
+            container.setNeedsLayout()
+            return
+        }
         container.subviews.forEach { $0.removeFromSuperview() }
         surface.frame = container.bounds
         surface.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -2006,15 +2014,21 @@ private struct EpisodeFeed18<Stage: View>: View {
             }
         }
         .onScrollPhaseChange { _, phase in
-            let settled = phase == .idle
+            let activelyDragging = phase == .interacting || phase == .decelerating
+            // Only mark unsettled during genuine user drag/deceleration so a cancelled programmatic `scrollTo`
+            // animation can never strand `feedSettled = false` and push `videoLayer` off-screen into black.
+            let settled = !activelyDragging
             feedSettled = settled
-            if settled {
+            if phase == .idle {
                 if alignedOnce, Date() >= programmaticScrollUntil, pageH > 1, count > 0 {
                     let landed = max(0, min(count - 1, Int((lastOffsetY / pageH).rounded())))
                     if landed != current { onSelect(landed) }
                 }
                 onSettledCheck()
             }
+        }
+        .onChange(of: isScrollDisabled) { _, disabled in
+            if disabled { feedSettled = true }
         }
         .onChange(of: position.viewID(type: Int.self)) { _, newID in
             guard alignedOnce, Date() >= programmaticScrollUntil, !feedSettled, let newID, newID != current else { return }
@@ -2041,6 +2055,7 @@ private struct EpisodeFeed18<Stage: View>: View {
             if !Task.isCancelled {
                 feed.y = expectedY
                 alignedOnce = true
+                feedSettled = true
             }
         }
         .accessibilityIdentifier("player.feed")
