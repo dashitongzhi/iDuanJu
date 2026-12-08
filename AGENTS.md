@@ -78,4 +78,4 @@
 ### 上游巡检与定时检查
 
 - `scripts/upstream-watch.sh`：只读巡检 `upstream/main` 新提交与重点模块变更（对比 `$(git rev-parse --git-common-dir)/upstream-watch/last-reviewed`，未标记时默认使用 `git merge-base HEAD upstream/main`），发现更新时在 `.git/upstream-watch/report-YYYYMMDD-HHMM.md` 生成报告并标注受保护定制项碰撞情况；审阅结束后执行 `bash scripts/upstream-watch.sh --mark` 推进已审阅基线。该脚本绝不修改工作区、不合并、不推送。
-- 每天 `09:30` 由 Antigravity 定时巡检 `upstream/main`，仅产出分析与可借鉴建议，**不自动合并、不自动改码、不主动推送**。
+- 每两天 `09:30`（`30 9 */2 * *`）由 Antigravity 定时巡检 `upstream/main`，仅产出分析与可借鉴建议，**不自动合并、不自动改码、不主动推送**。
