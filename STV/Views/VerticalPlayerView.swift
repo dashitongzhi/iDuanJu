@@ -50,6 +50,7 @@ struct PlayerScreen: View {
     @State private var previewRate: Double = 1.0
     @State private var pendingLock = false
     @State private var pendingCancel = false
+    @State private var statusBarOwner = UUID()
     @State private var speedBaseIndex = 0
     @State private var lastStepOffset = 0
     @State private var padDrawerOpen = true
@@ -302,20 +303,36 @@ struct PlayerScreen: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             co.didBecomeActive()
             flashChrome()
+            StatusBarGate.shared.update(
+                owner: statusBarOwner,
+                hidden: landscape || !controlsVisible || panel == .danmaku,
+                style: .lightContent,
+                animated: false
+            )
         }
         .dsDialog("画中画暂不可用", isPresented: Binding(get: { co.pipError != nil }, set: { if !$0 { co.pipError = nil } }), message: co.pipError) {
             [.primary("好") { co.pipError = nil }]
         }
         .onAppear {
             MusicPlayerEngine.shared.enterImmersive("video")
-            StatusBarGate.shared.setHidden(landscape || !controlsVisible || panel == .danmaku, animated: false)
+            StatusBarGate.shared.acquire(
+                owner: statusBarOwner,
+                hidden: landscape || !controlsVisible || panel == .danmaku,
+                style: .lightContent,
+                animated: false
+            )
         }
         .compatOnChange(of: landscape || !controlsVisible || panel == .danmaku) { hideBar in
-            StatusBarGate.shared.setHidden(hideBar)
+            StatusBarGate.shared.update(
+                owner: statusBarOwner,
+                hidden: hideBar,
+                style: .lightContent,
+                animated: true
+            )
         }
         .onDisappear {
             MusicPlayerEngine.shared.leaveImmersive("video")
-            StatusBarGate.shared.setHidden(false)
+            StatusBarGate.shared.release(owner: statusBarOwner, animated: true)
             co.teardown()
             adjuster.restoreBrightness()
             OrientationGate.lockPortrait()
@@ -671,7 +688,7 @@ struct PlayerScreen: View {
     }
 
     private func exitPlayer() {
-        StatusBarGate.shared.setHidden(false)
+        StatusBarGate.shared.release(owner: statusBarOwner, animated: true)
         co.teardown()
         adjuster.restoreBrightness()
         OrientationGate.lockPortrait()

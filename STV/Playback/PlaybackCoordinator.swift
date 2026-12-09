@@ -253,7 +253,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private var earlyEnd: (index: Int, at: Double)?
     private var nextPrepared = false
     /// A seek in flight: ticks keep showing the target until the core gets there, so the knob never jumps back.
-    private var seekHold: (target: Double, until: CFTimeInterval)?
+    private var seekHold: (target: Double, until: CFTimeInterval, hardUntil: CFTimeInterval)?
     /// Serialized seek loop so rapid scrubber taps coalesce cleanly instead of firing overlapping core seeks.
     private var seekTask: Task<Void, Never>?
     private var pendingSeekTarget: Double?
@@ -1664,7 +1664,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// ±10 s buttons / double tap.
     func seek(by seconds: Double) {
         guard duration > 0 else { return }
-        let t = max(0, min(duration - 0.5, engine.currentTime + seconds))
+        let base = seekHold?.target ?? engine.currentTime
+        let t = max(0, min(duration - 0.5, base + seconds))
         seek(fraction: t / duration)
     }
 
@@ -1696,11 +1697,12 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         guard duration > 0, !isLive else { return }
         startTimer()
         let f = min(1, max(0, fraction))
+        let now = CACurrentMediaTime()
         let target = max(0, min(duration, duration * f))
         clock.scrubPreview = nil
         clock.update { $0.time = target }
-        clockAnchor = (target, CACurrentMediaTime(), target)
-        seekHold = (target, CACurrentMediaTime() + 2.5)
+        clockAnchor = (target, now, target)
+        seekHold = (target, now + 3.0, now + 10.0)
         enqueueSeek(to: target)
         updatePrefetch(at: target, force: true)
     }
@@ -1788,16 +1790,23 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         guard t.isFinite else { return }
         let d = engine.duration
         let buffered = engine.bufferedUntil
+        let waiting = engine.isWaiting
+        let inFlightSeek = seekTask != nil || pendingSeekTarget != nil || engine.isSeeking
         var shown = t
         if let hold = seekHold {
-            if abs(t - hold.target) < 1.2 || CACurrentMediaTime() > hold.until { seekHold = nil } else { shown = hold.target }
+            let now = CACurrentMediaTime()
+            let settled = !inFlightSeek && !waiting && (abs(t - hold.target) < 1.5 || now > hold.until)
+            if settled || now > hold.hardUntil {
+                seekHold = nil
+            } else {
+                shown = hold.target
+            }
         }
         clock.update { s in
             s.time = shown
             s.loadedUntil = buffered
             if d.isFinite, d > 0, !isLive, abs(d - s.duration) > 0.01 { s.duration = d }
         }
-        let waiting = engine.isWaiting
         let stopped = engine.isPaused && !waiting
         if stopped != transportPaused { transportPaused = stopped }
         if waiting != waitingForMedia { waitingForMedia = waiting }

@@ -3,7 +3,6 @@ import SwiftUI
 @main
 struct STVApp: App {
     @UIApplicationDelegateAdaptor(OrientationGate.self) private var orientation
-    @ObservedObject private var statusBar = StatusBarGate.shared
     init() {
         CFSolver.install()
         SiteNetworkMonitor.shared.start()
@@ -28,27 +27,28 @@ struct STVApp: App {
     private var actorShot: String { ProcessInfo.processInfo.environment["STV_ACTOR"] ?? "" }
     var body: some Scene {
         WindowGroup {
-            Group {
-                if let r = DebugRoute.current {
-                    DebugRouteHost(route: r)
-                } else if !playSeries.isEmpty {
-                    NavigationStack { VerticalPlayerView(series: HGSeries(seriesId: playSeries, title: "", cover: ""), startIndex: 0).routes() }
-                } else if !actorShot.isEmpty {
-                    NavigationStack { ActorView(actor: HGCelebrity(id: actorShot, name: "", role: ProcessInfo.processInfo.environment["STV_ACTOR_ROLE"] ?? "")).routes() }
-                } else if probeResolve {
-                    ResolveProbeHost()
-                } else if probeRelated {
-                    RelatedProbeHost()
-                } else if detailShot {
-                    DetailRelatedShotHost()
-                } else if shotMode {
-                    PlayerChromeShotHost()
-                } else {
-                    RootTabView()
+            StatusBarContainer {
+                Group {
+                    if let r = DebugRoute.current {
+                        DebugRouteHost(route: r)
+                    } else if !playSeries.isEmpty {
+                        NavigationStack { VerticalPlayerView(series: HGSeries(seriesId: playSeries, title: "", cover: ""), startIndex: 0).routes() }
+                    } else if !actorShot.isEmpty {
+                        NavigationStack { ActorView(actor: HGCelebrity(id: actorShot, name: "", role: ProcessInfo.processInfo.environment["STV_ACTOR_ROLE"] ?? "")).routes() }
+                    } else if probeResolve {
+                        ResolveProbeHost()
+                    } else if probeRelated {
+                        RelatedProbeHost()
+                    } else if detailShot {
+                        DetailRelatedShotHost()
+                    } else if shotMode {
+                        PlayerChromeShotHost()
+                    } else {
+                        RootTabView()
+                    }
                 }
+                .tint(STVTheme.accent)
             }
-            .tint(STVTheme.accent)
-            .statusBarHidden(statusBar.hidden)
             .task {
                 await CFCookies.restoreFromWebKit()
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
