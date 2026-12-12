@@ -56,6 +56,7 @@ struct MusicHomeView: View {
     @State private var archiveDrag: CGFloat = 0
     @State private var archiveLastIdx: Int = 0
     @State private var librarySegment = 0
+    @State private var playlistQuery = ""
     @State private var showAddNASSheet = false
     @State private var showImportMF = false
     @State private var showNewPlaylistAlert = false
@@ -1589,10 +1590,41 @@ struct MusicHomeView: View {
                         }
                     }
                 } else if librarySegment == 1 {
+                    let q = playlistQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let filteredCloud = q.isEmpty
+                        ? store.cloudPlaylists
+                        : store.cloudPlaylists.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.subtitle.localizedCaseInsensitiveContains(q) }
+                    let filteredLocal = q.isEmpty
+                        ? store.playlists
+                        : store.playlists.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.tracks.contains { $0.title.localizedCaseInsensitiveContains(q) || $0.artist.localizedCaseInsensitiveContains(q) } }
+
+                    // Playlist Search Bar (#117)
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(YMTheme.secondary(scheme))
+                        TextField("搜索歌单名称或包含歌曲…", text: $playlistQuery)
+                            .font(.system(size: 14))
+                            .foregroundStyle(YMTheme.fg(scheme))
+                            .textInputAutocapitalization(.never)
+                            .disableAutocorrection(true)
+                        if !playlistQuery.isEmpty {
+                            Button { playlistQuery = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(YMTheme.secondary(scheme))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .ymCard(radius: 12)
+
                     // 1) Synced Account Cloud Playlists
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("账号云端歌单（\(store.cloudPlaylists.count)）")
+                            Text("账号云端歌单（\(filteredCloud.count)）")
                                 .font(.system(size: 14.5, weight: .bold))
                                 .foregroundStyle(YMTheme.fg(scheme))
                             Spacer()
@@ -1615,15 +1647,17 @@ struct MusicHomeView: View {
                                     .buttonStyle(.plain)
                             }
                         }
-                        if store.cloudPlaylists.isEmpty {
-                            Text(store.hasAnyLoggedInSource
-                                ? (store.syncingCloudPlaylists ? "正在直连同步你的云端歌单…" : "点右上角「立即同步」拉取已登录账号的云端歌单")
-                                : "在已安装的音乐插件中登录账号后自动同步云端歌单")
+                        if filteredCloud.isEmpty {
+                            Text(!q.isEmpty
+                                ? "未找到匹配「\(q)」的云端歌单"
+                                : (store.hasAnyLoggedInSource
+                                    ? (store.syncingCloudPlaylists ? "正在直连同步你的云端歌单…" : "点右上角「立即同步」拉取已登录账号的云端歌单")
+                                    : "在已安装的音乐插件中登录账号后自动同步云端歌单"))
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(YMTheme.secondary(scheme))
                                 .padding(.vertical, 8)
                         } else {
-                            ForEach(store.cloudPlaylists) { pl in
+                            ForEach(filteredCloud) { pl in
                                 Button { Router.push(.musicPlaylist(pl)) } label: {
                                     HStack(spacing: 12) {
                                         YMCoverImage(url: pl.displayCoverURL, corner: 12)
@@ -1666,16 +1700,16 @@ struct MusicHomeView: View {
 
                     // 2) Local Playlists
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("本机歌单（\(store.playlists.count)）")
+                        Text("本机歌单（\(filteredLocal.count)）")
                             .font(.system(size: 14.5, weight: .bold))
                             .foregroundStyle(YMTheme.fg(scheme))
-                        if store.playlists.isEmpty {
-                            Text("暂无本机歌单，点右上角 + 新建，或在歌单/榜单页一键「克隆歌单」")
+                        if filteredLocal.isEmpty {
+                            Text(!q.isEmpty ? "未找到匹配「\(q)」の本机歌单" : "暂无本机歌单，点右上角 + 新建，或在歌单/榜单页一键「克隆歌单」")
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(YMTheme.secondary(scheme))
                                 .padding(.vertical, 8)
                         } else {
-                            ForEach(store.playlists) { pl in
+                            ForEach(filteredLocal) { pl in
                                 Button { Router.push(.musicPlaylist(pl)) } label: {
                                     HStack(spacing: 12) {
                                         YMCoverImage(url: pl.displayCoverURL, corner: 12)

@@ -565,3 +565,33 @@ import MediaPlayer
     }
     func setPiPActive(_ active: Bool) { pictureIsActive = active }
 }
+
+@MainActor
+final class StatusBarGateTests: XCTestCase {
+    func testStatusBarGateStackPreservesStyleAndHomeIndicatorAutoHiddenUntilLastOwnerReleases() {
+        StatusBarGate.shared.resetForTests()
+        defer { StatusBarGate.shared.resetForTests() }
+
+        let playerA = UUID()
+        let playerB = UUID()
+        StatusBarGate.shared.acquire(owner: playerA, hidden: true, style: .lightContent, homeIndicatorAutoHidden: true, animated: false)
+        XCTAssertTrue(StatusBarGate.shared.hidden)
+        XCTAssertTrue(StatusBarGate.shared.homeIndicatorAutoHidden)
+        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
+
+        StatusBarGate.shared.acquire(owner: playerB, hidden: false, style: .lightContent, homeIndicatorAutoHidden: true, animated: false)
+        XCTAssertFalse(StatusBarGate.shared.hidden)
+        XCTAssertTrue(StatusBarGate.shared.homeIndicatorAutoHidden)
+        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
+
+        StatusBarGate.shared.release(owner: playerA, animated: false)
+        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
+        XCTAssertFalse(StatusBarGate.shared.hidden)
+        XCTAssertTrue(StatusBarGate.shared.homeIndicatorAutoHidden)
+
+        StatusBarGate.shared.release(owner: playerB, animated: false)
+        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .default)
+        XCTAssertFalse(StatusBarGate.shared.hidden)
+        XCTAssertFalse(StatusBarGate.shared.homeIndicatorAutoHidden)
+    }
+}

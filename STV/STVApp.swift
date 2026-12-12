@@ -3,6 +3,7 @@ import SwiftUI
 @main
 struct STVApp: App {
     @UIApplicationDelegateAdaptor(OrientationGate.self) private var orientation
+    @ObservedObject private var statusBar = StatusBarGate.shared
     init() {
         CFSolver.install()
         SiteNetworkMonitor.shared.start()
@@ -49,6 +50,7 @@ struct STVApp: App {
                 }
                 .tint(STVTheme.accent)
             }
+            .persistentSystemOverlays(statusBar.homeIndicatorAutoHidden ? .hidden : .automatic)
             .task {
                 await CFCookies.restoreFromWebKit()
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -71,6 +73,7 @@ struct STVApp: App {
                 #endif
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                SourceGate.shared.relock()
                 Task {
                     await AppBackup.writeAutoBackupIfNeeded()
                     await WebDAVSync.shared.autoSyncIfNeeded()

@@ -542,7 +542,7 @@ struct HomeView: View {
                     insertNearKey: creatingFolderSeedKey
                 )
                 refreshSources()
-                if let firstKey = f.sourceKeys.first, let target = sources.first(where: { $0.key == firstKey }) {
+                if !f.locked, let firstKey = f.sourceKeys.first, let target = sources.first(where: { $0.key == firstKey }) {
                     source = target
                 }
             }
@@ -859,11 +859,19 @@ struct HomeView: View {
         }
 
         Button {
-            var copy = folder
-            copy.locked.toggle()
-            gate.updateFolder(copy)
-            refreshSources()
-            homeToast = copy.locked ? "已为「\(folder.name)」开启隐私锁" : "已关闭「\(folder.name)」隐私锁"
+            Task {
+                if folder.locked && !gate.isFolderUnlocked(folder) {
+                    guard await gate.unlockFolder(folder.id) else {
+                        homeToast = "身份验证未通过，无法关闭隐私锁"
+                        return
+                    }
+                }
+                var copy = folder
+                copy.locked.toggle()
+                gate.updateFolder(copy)
+                refreshSources()
+                homeToast = copy.locked ? "已为「\(folder.name)」开启隐私锁" : "已关闭「\(folder.name)」隐私锁"
+            }
         } label: {
             Label(folder.locked ? "关闭隐私锁" : "开启 Face ID 隐私锁", systemImage: folder.locked ? "lock.open" : "lock")
         }
@@ -1119,7 +1127,6 @@ struct HomeView: View {
         }
 
         let filteredAll = allItems.filter(matches)
-        let filteredVisible = visibleItems.filter(matches)
         let grouped = Dictionary(grouping: filteredAll, by: channelBucket(for:))
         let activeBuckets = HomeChannelBucket.allCases.filter { !(grouped[$0] ?? []).isEmpty }
         let autoExpand = !q.isEmpty || channelFilter != "全部"
@@ -1433,11 +1440,8 @@ struct HomeView: View {
                                                     Button {
                                                         DS.tick()
                                                         withAnimation(DS.select) {
-                                                            var copy = visibleItems
-                                                            copy.removeAll { $0.key == item.key }
-                                                            copy.insert(item, at: 0)
-                                                            sources = copy
-                                                            gate.setHomeOrder(copy.map(\.key))
+                                                            gate.pinTopBarToken(item.key, allVisibleTokens: topEntries.map(\.token))
+                                                            refreshSources()
                                                         }
                                                     } label: {
                                                         Image(systemName: "arrow.up.to.line")
@@ -1600,37 +1604,44 @@ struct HomeView: View {
                             }
                         }
 
-                        if !filteredVisible.isEmpty {
+                        let filteredTopEntries: [HomeTopEntry] = topEntries.filter { entry in
+                            guard !q.isEmpty else { return true }
+                            switch entry {
+                            case .source(let s):
+                                return s.label.localizedCaseInsensitiveContains(q)
+                            case .folder(let f, let members):
+                                return f.name.localizedCaseInsensitiveContains(q)
+                                    || members.contains { $0.label.localizedCaseInsensitiveContains(q) }
+                            }
+                        }
+                        if !filteredTopEntries.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
-                                    Text("首页顶栏顺序（\(filteredVisible.count)）")
+                                    Text("首页顶栏顺序（\(filteredTopEntries.count)）")
                                         .dsFont(13, .semibold, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
                                     Spacer()
-                                    Text("按住右侧 ≡ 拖动排序")
+                                    Text("点击置顶或按住右侧 ≡ 拖动排序")
                                         .dsFont(11.5, relativeTo: .caption).foregroundStyle(STVTheme.tertiary)
                                 }
-                                HomeSourceOrderRows(
-                                    sources: filteredVisible,
+                                HomeTopEntryOrderRows(
+                                    entries: filteredTopEntries,
+                                    isUnlocked: { gate.isFolderUnlocked($0) },
                                     onChange: { updatedSubset in
-                                        if q.isEmpty && (channelFilter == "全部" || channelFilter == "首页显示") {
-                                            sources = updatedSubset
-                                            gate.setHomeOrder(updatedSubset.map(\.key))
+                                        if q.isEmpty {
+                                            gate.setHomeOrder(updatedSubset.map(\.token))
                                         } else {
-                                            let subsetKeys = Set(updatedSubset.map(\.key))
+                                            let subsetTokens = Set(updatedSubset.map(\.token))
                                             var iter = updatedSubset.makeIterator()
-                                            let merged = visibleItems.map { subsetKeys.contains($0.key) ? (iter.next() ?? $0) : $0 }
-                                            sources = merged
-                                            gate.setHomeOrder(merged.map(\.key))
+                                            let merged = topEntries.map { subsetTokens.contains($0.token) ? (iter.next() ?? $0) : $0 }
+                                            gate.setHomeOrder(merged.map(\.token))
                                         }
+                                        refreshSources()
                                     },
-                                    onPinToTop: { item in
-                                        var copy = visibleItems
-                                        copy.removeAll { $0.key == item.key }
-                                        copy.insert(item, at: 0)
-                                        sources = copy
-                                        gate.setHomeOrder(copy.map(\.key))
+                                    onPinToTop: { entry in
+                                        gate.pinTopBarToken(entry.token, allVisibleTokens: topEntries.map(\.token))
+                                        refreshSources()
                                     },
-                                    onHideFromHome: { item in
+                                    onHideSource: { item in
                                         DS.tick()
                                         withAnimation(DS.select) {
                                             gate.setHomeHidden(item.key, hidden: true)
@@ -1974,6 +1985,195 @@ struct HomeSourceOrderRows: View {
     }
 }
 
+/// Top-bar reorder list supporting both standalone sources and source folders.
+struct HomeTopEntryOrderRows: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let entries: [HomeTopEntry]
+    let isUnlocked: (HomeFolder) -> Bool
+    let onChange: ([HomeTopEntry]) -> Void
+    var onPinToTop: ((HomeTopEntry) -> Void)? = nil
+    var onHideSource: ((HomeSource) -> Void)? = nil
+    var onDraggingChange: ((Bool) -> Void)? = nil
+
+    @State private var draggingToken: String? = nil
+    @State private var dragAnchorY: CGFloat = 0
+    @State private var dragAnchorSet = false
+    @State private var dragOffsetY: CGFloat = 0
+    private let rowHeight: CGFloat = 52
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(entries, id: \.token) { entry in
+                let idx = entries.firstIndex(where: { $0.token == entry.token }) ?? 0
+                let isDragging = draggingToken == entry.token
+                HStack(spacing: 8) {
+                    Text("\(idx + 1)")
+                        .dsFont(12, .bold, relativeTo: .caption)
+                        .foregroundStyle(isDragging || idx == 0 ? STVTheme.accent : STVTheme.tertiary)
+                        .frame(width: 24, alignment: .center)
+
+                    switch entry {
+                    case .folder(let f, let members):
+                        let lockedNow = f.locked && !isUnlocked(f)
+                        Image(systemName: HomeTopEntry.sfSymbol(for: f.icon, locked: lockedNow))
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(STVTheme.accent)
+                        Text(f.name)
+                            .dsFont(15, isDragging ? .bold : .semibold, relativeTo: .body)
+                            .foregroundStyle(isDragging ? STVTheme.accent : STVTheme.text)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                        DSTag(text: lockedNow ? "隐私锁 · \(members.count)" : "文件夹 · \(members.count)")
+                    case .source(let item):
+                        Text(item.label)
+                            .dsFont(15, isDragging ? .bold : .medium, relativeTo: .body)
+                            .foregroundStyle(isDragging ? STVTheme.accent : STVTheme.text)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                        if case .site(let s) = item {
+                            DSTag(text: s.pluginID != nil ? "插件" : (s.cmsKey != nil ? "采集站" : "内置"))
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if idx > 0 {
+                        Button { moveTop(entry) } label: {
+                            Image(systemName: "arrow.up.to.line")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(STVTheme.secondary)
+                                .frame(width: 30, height: 38).contentShape(Rectangle())
+                        }
+                        .buttonStyle(PressScale())
+                        .accessibilityLabel("置顶 \(entryLabel(entry))")
+                    }
+
+                    if case .source(let item) = entry, let onHide = onHideSource, item.canHideFromHome {
+                        Button { onHide(item) } label: {
+                            Image(systemName: "eye.slash")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(STVTheme.secondary)
+                                .frame(width: 32, height: 38).contentShape(Rectangle())
+                        }
+                        .buttonStyle(PressScale())
+                        .accessibilityLabel("从首页收起 \(item.label)")
+                    }
+
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(isDragging ? STVTheme.accent : STVTheme.tertiary)
+                        .frame(width: 40, height: rowHeight)
+                        .contentShape(Rectangle())
+                        .highPriorityGesture(
+                            DragGesture(minimumDistance: 4, coordinateSpace: .named("homeTopOrderList"))
+                                .onChanged { v in handleDragChanged(entry: entry, locationY: v.location.y) }
+                                .onEnded { _ in finishDrag() }
+                        )
+                        .accessibilityLabel("拖动排序 \(entryLabel(entry))")
+                }
+                .padding(.leading, 12).padding(.trailing, 6)
+                .frame(height: rowHeight)
+                .background(
+                    RoundedRectangle(cornerRadius: isDragging ? 14 : 0, style: .continuous)
+                        .fill(isDragging ? STVTheme.card : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(isDragging ? STVTheme.accent.opacity(0.85) : Color.clear, lineWidth: 1.5)
+                )
+                .overlay(alignment: .bottom) {
+                    if !isDragging && idx < entries.count - 1 { Hairline().padding(.leading, 40) }
+                }
+                .shadow(color: isDragging ? Color.black.opacity(0.24) : .clear, radius: 10, y: 4)
+                .scaleEffect(isDragging ? 1.02 : 1.0)
+                .offset(y: isDragging ? dragOffsetY : 0)
+                .zIndex(isDragging ? 10 : 0)
+                .accessibilityAction(named: "置顶") { moveTop(entry) }
+                .accessibilityAction(named: "上移") { move(entry, by: -1) }
+                .accessibilityAction(named: "下移") { move(entry, by: 1) }
+            }
+        }
+        .coordinateSpace(name: "homeTopOrderList")
+        .background(STVTheme.glass, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onDisappear { finishDrag() }
+        .compatOnChange(of: entries.count) { _ in finishDrag() }
+    }
+
+    private func entryLabel(_ entry: HomeTopEntry) -> String {
+        switch entry {
+        case .folder(let f, _): return f.name
+        case .source(let s): return s.label
+        }
+    }
+
+    private func handleDragChanged(entry: HomeTopEntry, locationY: CGFloat) {
+        if draggingToken != entry.token || !dragAnchorSet {
+            draggingToken = entry.token
+            dragAnchorY = locationY
+            dragAnchorSet = true
+            dragOffsetY = 0
+            onDraggingChange?(true)
+            DS.tick()
+            return
+        }
+        var dy = locationY - dragAnchorY
+        guard let curIdx = entries.firstIndex(where: { $0.token == entry.token }) else { return }
+        if dy > rowHeight * 0.52, curIdx + 1 < entries.count {
+            var copy = entries
+            copy.swapAt(curIdx, curIdx + 1)
+            dragAnchorY += rowHeight
+            dy -= rowHeight
+            dragOffsetY = dy
+            DS.tick()
+            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { onChange(copy) }
+        } else if dy < -rowHeight * 0.52, curIdx - 1 >= 0 {
+            var copy = entries
+            copy.swapAt(curIdx, curIdx - 1)
+            dragAnchorY -= rowHeight
+            dy += rowHeight
+            dragOffsetY = dy
+            DS.tick()
+            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { onChange(copy) }
+        } else {
+            dragOffsetY = dy
+        }
+    }
+
+    private func finishDrag() {
+        onDraggingChange?(false)
+        guard draggingToken != nil || dragAnchorSet || dragOffsetY != 0 else { return }
+        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
+            draggingToken = nil
+            dragAnchorSet = false
+            dragOffsetY = 0
+        }
+    }
+
+    private func moveTop(_ entry: HomeTopEntry) {
+        if let onPin = onPinToTop {
+            DS.tick()
+            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { onPin(entry) }
+            return
+        }
+        guard let idx = entries.firstIndex(where: { $0.token == entry.token }), idx > 0 else { return }
+        DS.tick()
+        var copy = entries
+        let picked = copy.remove(at: idx)
+        copy.insert(picked, at: 0)
+        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { onChange(copy) }
+    }
+
+    private func move(_ entry: HomeTopEntry, by delta: Int) {
+        guard let idx = entries.firstIndex(where: { $0.token == entry.token }) else { return }
+        let target = idx + delta
+        guard entries.indices.contains(target) else { return }
+        DS.tick()
+        var copy = entries
+        copy.swapAt(idx, target)
+        withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { onChange(copy) }
+    }
+}
+
 /// Stable-identity wrapper so lazy mounting never alters the pager cell's outer view type.
 private struct HomePageSlot: View {
     let source: HomeSource
@@ -2189,6 +2389,7 @@ private struct HomeContinueSection: View {
     @ObservedObject private var library = LibraryStore.shared
     @ObservedObject private var gate = SourceGate.shared
     var body: some View {
+        let _ = gate.revision
         let items = Array(library.continueWatching.prefix(10))
         if !items.isEmpty { HomeContinueRow(items: items).padding(.top, 24) }
     }

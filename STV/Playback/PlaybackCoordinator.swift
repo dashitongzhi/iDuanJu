@@ -714,9 +714,18 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         backgrounded = true
         save(force: true)
         LibraryStore.shared.flush()
+        let allowBackgroundAudio = UserDefaults.standard.bool(forKey: "stv.player.backgroundPlay")
         if !pipActive && !continuePiP && pip?.isPictureInPictureActive != true && !paused {
-            pausedByBackground = true
-            setPaused(true, fromBackground: true)
+            if allowBackgroundAudio {
+                pausedByBackground = false
+                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+                try? AVAudioSession.sharedInstance().setActive(true)
+                engine.setBackgroundAudioOnly(true)
+                setPrefetchPaused(true)
+            } else {
+                pausedByBackground = true
+                setPaused(true, fromBackground: true)
+            }
         } else {
             pausedByBackground = false
             if !pipActive && !continuePiP { setPrefetchPaused(true) }
@@ -727,6 +736,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     func willEnterForeground() {
         LocalHLSProxy.shared.ensureListeningAsync()
         if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
+        engine.setBackgroundAudioOnly(false)
         if pip?.isPictureInPictureActive == true || pipActive {
             continuePiP = false
             restoringPiP = true
@@ -745,7 +755,10 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         backgrounded = false
         audioSessionActive = false
         continuePiP = false
-        if !pipActive { engine.setPiPActive(false) }
+        if !pipActive {
+            engine.setPiPActive(false)
+            engine.setBackgroundAudioOnly(false)
+        }
         if readyIndex != nil { startTimer() }
         if pip?.isPictureInPictureActive == true {
             restoringPiP = true
@@ -958,6 +971,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 // an AVPlayerItem at `start > 0` (e.g. resuming from Favorites/History) so audio routing is live.
                 activateAudioSession()
                 let next = chooseEngine(i, src, container)
+                if let av = next as? AVPlayerEngine { av.prefersLowLatency = isLive }
                 switchEngine(to: next)
                 audioOptions = []; subtitleOptions = []; audioSelected = nil; subtitleSelected = nil
                 externalSubtitles.attach(chosen[i]?.subtitles ?? [], lan: chosen[i]?.lan)
