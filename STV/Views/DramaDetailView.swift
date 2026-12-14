@@ -557,13 +557,23 @@ struct DramaDetailView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(d.tags, id: \.self) { t in
-                                Text(t)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(STVTheme.secondary)
+                                NavigationLink(value: Route.searchFor(t, source: series.source)) {
+                                    HStack(spacing: 3) {
+                                        Text("#")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(STVTheme.tertiary)
+                                        Text(t)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(STVTheme.secondary)
+                                            .lineLimit(1)
+                                    }
                                     .padding(.horizontal, 9)
                                     .frame(height: 24)
                                     .background(STVTheme.glass, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                     .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(STVTheme.hairline, lineWidth: 0.6))
+                                    .contentShape(Rectangle().inset(by: -6))
+                                }
+                                .buttonStyle(PressScale())
                             }
                             ForEach(actorNames, id: \.self) { name in
                                 NavigationLink(value: Route.searchFor(name, source: series.source)) {

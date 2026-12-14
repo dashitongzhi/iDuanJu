@@ -255,6 +255,11 @@ final class PluginTests: XCTestCase {
             return try PluginManifest.decode(try JSONSerialization.data(withJSONObject: o))
         }
         XCTAssertEqual(try m([:]).problems(appVersion: "1.5"), [])
+        XCTAssertFalse(try m([:]).prefersDirect)
+        XCTAssertTrue(try m(["permissions": ["http": ["example.com"], "proxy": "direct"]]).prefersDirect)
+        XCTAssertEqual(try m(["permissions": ["http": ["example.com"], "proxy": "direct"]]).problems(appVersion: "1.5"), [])
+        XCTAssertEqual(try m(["permissions": ["http": ["example.com"], "proxy": "system"]]).problems(appVersion: "1.5"), [])
+        XCTAssertFalse(try m(["permissions": ["http": ["example.com"], "proxy": "socks5"]]).problems(appVersion: "1.5").isEmpty)
         XCTAssertThrowsError(try m(["compat": "catvod"]), "CatVod compat mode is not supported")
         XCTAssertFalse(try m(["id": "Bad Id"]).problems(appVersion: "1.5").isEmpty)
         XCTAssertFalse(try m(["permissions": ["http": ["*"]]]).problems(appVersion: "1.5").isEmpty)
@@ -262,16 +267,16 @@ final class PluginTests: XCTestCase {
         XCTAssertFalse(try m(["capabilities": ["detail"]]).problems(appVersion: "1.5").isEmpty)
         XCTAssertFalse(try m(["minAppVersion": "9.0"]).problems(appVersion: "1.5").isEmpty)
         XCTAssertFalse(try m(["entry": "../x.js"]).problems(appVersion: "1.5").isEmpty)
-        // Integrity mismatch (object form)
+        // Integrity fields are accepted without blocking install/load (v1.0.31 removed SHA/signature blocking).
         let bad = try m(["integrity": ["files": ["main.js": "sha256-AAAA"]]])
-        XCTAssertThrowsError(try PluginInstaller.validate(manifest: bad, source: Data(Self.stub.utf8), origin: "test"))
+        XCTAssertNoThrow(try PluginInstaller.validate(manifest: bad, source: Data(Self.stub.utf8), origin: "test"))
         // Shorthand flat-string integrity form (e.g. moytv plugin packs)
         let goodHash = PluginManifest.fileHash(Data(Self.stub.utf8))
         let strGood = try m(["integrity": goodHash])
         XCTAssertEqual(strGood.integrity?.hash, goodHash)
         XCTAssertNoThrow(try PluginInstaller.validate(manifest: strGood, source: Data(Self.stub.utf8), origin: "test"))
         let strBad = try m(["integrity": "sha256-AAAA"])
-        XCTAssertThrowsError(try PluginInstaller.validate(manifest: strBad, source: Data(Self.stub.utf8), origin: "test"))
+        XCTAssertNoThrow(try PluginInstaller.validate(manifest: strBad, source: Data(Self.stub.utf8), origin: "test"))
         // Subscription relative manifest URL resolution
         var sub = PluginSubscription(url: "https://raw.githubusercontent.com/hoyittvggfh45/moytv/plugins/index.json")
         let subData = Data(#"{"name":"moytv","plugins":[{"id":"com.idj.ext.porntube","name":"PT","manifest":"porntube/porntube.idjplugin","adult":true}]}"#.utf8)
@@ -1428,5 +1433,33 @@ final class PluginTests: XCTestCase {
 
         let listDet = try await prov.detail(HGSeries(source: .plugin("com.test.blocks"), seriesId: "col1", title: "专题合集", cover: ""))
         XCTAssertEqual(listDet.nestedItems.map(\.seriesId), ["p1", "p2"])
+    }
+
+    func testPlaybackStreamURLAllowsPublicIPBlocksPrivate() {
+        let old = NetGuard.resolverOverride
+        NetGuard.resolverOverride = { h in h == "lan.example.com" ? ["192.168.1.5"] : ["93.184.216.34"] }
+        defer { NetGuard.resolverOverride = old }
+
+        // Public HTTPS-443 CDN nodes (both domain and public unicast IPv4 with valid IP TLS cert) are allowed.
+        XCTAssertTrue(JSVideoProvider.isAllowedPlaybackStreamURL("https://110.42.52.12/doapi/m3u8/demo.m3u8"))
+        XCTAssertTrue(JSVideoProvider.isAllowedPlaybackStreamURL("https://lf1.wikjdd.cn/runtime/abc/index.m3u8"))
+
+        // Private / loopback / link-local / CGNAT / ULA / non-HTTPS / non-443 / credential URLs remain blocked.
+        for bad in [
+            "http://110.42.52.12/doapi/m3u8/demo.m3u8",
+            "https://110.42.52.12:8443/doapi/m3u8/demo.m3u8",
+            "https://u:p@110.42.52.12/doapi/m3u8/demo.m3u8",
+            "https://127.0.0.1/stream.m3u8",
+            "https://10.0.0.5/stream.m3u8",
+            "https://172.16.0.1/stream.m3u8",
+            "https://192.168.1.10/stream.m3u8",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/stream.m3u8",
+            "https://[::1]/stream.m3u8",
+            "https://[fc00::1]/stream.m3u8",
+            "https://lan.example.com/stream.m3u8"
+        ] {
+            XCTAssertFalse(JSVideoProvider.isAllowedPlaybackStreamURL(bad), "expected blocked: \(bad)")
+        }
     }
 }
