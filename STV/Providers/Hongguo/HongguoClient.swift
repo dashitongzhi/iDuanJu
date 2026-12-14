@@ -103,13 +103,7 @@ actor HongguoClient {
         if let d = HGDevice.load() { device = d; return d }
         if let t = registering { return try await t.value }
         let s = session
-        // device_register occasionally answers device_id 0 (seen right after a burst); one short retry.
-        let t = Task {
-            do { return try await HGDevice.register(session: s) } catch {
-                try await Task.sleep(nanoseconds: 2_000_000_000)
-                return try await HGDevice.register(session: s)
-            }
-        }
+        let t = Task { try await HGDevice.register(session: s) }
         registering = t
         defer { registering = nil }
         let d = try await t.value
@@ -193,16 +187,61 @@ actor HongguoClient {
         req.setValue("\(Self.nowMs())-\(Int.random(in: 100_000_000..<1_000_000_000))", forHTTPHeaderField: "x-reading-request")
     }
 
-    private func send(_ req: URLRequest, retries: Int = 2) async throws -> [String: Any] {
+    private static let apiFallbackHosts = [
+        "api5-normal-sinfonlinec.fqnovel.com",
+        "api5-normal-sinfonlinea.fqnovel.com",
+        "api5-normal-sinfonlineb.fqnovel.com",
+        "api5-normal-lq.fqnovel.com",
+    ]
+
+    private static func isHostFailure(_ error: Error) -> Bool {
+        let ns = error as NSError
+        guard ns.domain == NSURLErrorDomain else { return false }
+        return ns.code == NSURLErrorCannotFindHost
+            || ns.code == NSURLErrorDNSLookupFailed
+            || ns.code == NSURLErrorCannotConnectToHost
+    }
+
+    private static func fallbackHost(for host: String, attempt: Int) -> String? {
+        guard let idx = apiFallbackHosts.firstIndex(of: host) else { return nil }
+        return apiFallbackHosts[(idx + attempt) % apiFallbackHosts.count]
+    }
+
+    private static func replacingHost(in req: URLRequest, with host: String) -> URLRequest? {
+        guard let url = req.url, var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        comps.host = host
+        guard let nextURL = comps.url else { return nil }
+        var copy = req
+        copy.url = nextURL
+        return copy
+    }
+
+    private func send(_ req: URLRequest, retries: Int = 2, resignWith deviceForSign: HGDevice? = nil) async throws -> [String: Any] {
         var last: Error = ProviderError.upstream("请求失败")
+        var current = req
+        let originalHost = req.url?.host
         for i in 0...retries {
             if i > 0 { try await Task.sleep(nanoseconds: UInt64(i) * 800_000_000) }
             do {
-                let (data, resp) = try await session.data(for: req)
+                let (data, resp) = try await session.data(for: current)
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 if data.isEmpty { last = ProviderError.upstream("HTTP \(status) 空响应（上游软拒绝）"); continue }
                 return try J.parse(data)
-            } catch let e as ProviderError { last = e } catch { last = error }
+            } catch let e as ProviderError {
+                last = e
+            } catch {
+                last = error
+                if Self.isHostFailure(error),
+                   let host = originalHost,
+                   let alt = Self.fallbackHost(for: host, attempt: i + 1),
+                   var rotated = Self.replacingHost(in: req, with: alt) {
+                    if let d = deviceForSign, let raw = rotated.url?.absoluteString,
+                       let hdrs = try? HGSign.fullHeaders(rawURL: raw, device: d) {
+                        for (k, v) in hdrs { rotated.setValue(v, forHTTPHeaderField: k) }
+                    }
+                    current = rotated
+                }
+            }
         }
         throw last
     }
@@ -217,7 +256,7 @@ actor HongguoClient {
         if signed, let d = device {
             for (k, v) in try HGSign.fullHeaders(rawURL: url, device: d) { req.setValue(v, forHTTPHeaderField: k) }
         }
-        return try await send(req)
+        return try await send(req, resignWith: signed ? device : nil)
     }
 
     /// gzip JSON POST with x-ss-stub (fetch.go postJSON). For detail/list — **not** player batch.

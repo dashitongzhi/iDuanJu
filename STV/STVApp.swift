@@ -49,37 +49,38 @@ struct STVApp: App {
                     }
                 }
                 .tint(STVTheme.accent)
-            }
-            .persistentSystemOverlays(statusBar.homeIndicatorAutoHidden ? .hidden : .automatic)
-            .task {
-                await CFCookies.restoreFromWebKit()
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                await WebDAVSync.shared.autoSyncIfNeeded()
-                #if DEBUG
-                // `STV_CF_SELFTEST=<url>`: run the silent solver against a public CF JS-challenge page and
-                // re-request it with URLSession (synced cookie + learned UA); results go to 站点诊断日志.
-                if let u = ProcessInfo.processInfo.environment["STV_CF_SELFTEST"], !u.isEmpty {
-                    SiteUA.clear(.hanime1)
-                    let before = try? await SiteHTTP.shared.raw(u, referer: nil, headers: ["User-Agent": DramaSource.hanime1.userAgent])
-                    SiteLog.add("自测 前：HTTP \(before?.1 ?? -1) challenge=\(before.map { CFDetect.isChallenge(status: $0.1, headers: $0.2, body: $0.0) } ?? true)")
-                    let ok = await CFSolver.shared.solve(.hanime1, u)
-                    let after = try? await SiteHTTP.shared.raw(u, referer: nil, headers: ["User-Agent": DramaSource.hanime1.userAgent])
-                    SiteLog.add("自测 后：solver=\(ok) HTTP \(after?.1 ?? -1) challenge=\(after.map { CFDetect.isChallenge(status: $0.1, headers: $0.2, body: $0.0) } ?? true) title=\(after.map { CFDetect.title($0.0) } ?? "-") cookies=\(CFCookies.names(for: u).joined(separator: ","))")
-                    if !(after.map { !CFDetect.isChallenge(status: $0.1, headers: $0.2, body: $0.0) } ?? false) {
-                        let viaWeb = await CFSolver.shared.fetch(.hanime1, u)
-                        SiteLog.add("自测 WebView fetch：\(viaWeb.map { "len \($0.count) title=\(CFDetect.title($0)) challenge=\(CFDetect.isChallenge(status: 200, headers: [:], body: $0))" } ?? "nil")")
+                .task {
+                    await CFCookies.restoreFromWebKit()
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    await WebDAVSync.shared.autoSyncIfNeeded()
+                    #if DEBUG
+                    // `STV_CF_SELFTEST=<url>`: run the silent solver against a public CF JS-challenge page and
+                    // re-request it with URLSession (synced cookie + learned UA); results go to 站点诊断日志.
+                    if let u = ProcessInfo.processInfo.environment["STV_CF_SELFTEST"], !u.isEmpty {
+                        SiteUA.clear(.hanime1)
+                        let before = try? await SiteHTTP.shared.raw(u, referer: nil, headers: ["User-Agent": DramaSource.hanime1.userAgent])
+                        SiteLog.add("自测 前：HTTP \(before?.1 ?? -1) challenge=\(before.map { CFDetect.isChallenge(status: $0.1, headers: $0.2, body: $0.0) } ?? true)")
+                        let ok = await CFSolver.shared.solve(.hanime1, u)
+                        let after = try? await SiteHTTP.shared.raw(u, referer: nil, headers: ["User-Agent": DramaSource.hanime1.userAgent])
+                        SiteLog.add("自测 后：solver=\(ok) HTTP \(after?.1 ?? -1) challenge=\(after.map { CFDetect.isChallenge(status: $0.1, headers: $0.2, body: $0.0) } ?? true) title=\(after.map { CFDetect.title($0.0) } ?? "-") cookies=\(CFCookies.names(for: u).joined(separator: ","))")
+                        if !(after.map { !CFDetect.isChallenge(status: $0.1, headers: $0.2, body: $0.0) } ?? false) {
+                            let viaWeb = await CFSolver.shared.fetch(.hanime1, u)
+                            SiteLog.add("自测 WebView fetch：\(viaWeb.map { "len \($0.count) title=\(CFDetect.title($0)) challenge=\(CFDetect.isChallenge(status: 200, headers: [:], body: $0))" } ?? "nil")")
+                        }
+                    }
+                    #endif
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                    SourceGate.shared.relock()
+                    Task {
+                        await AppBackup.writeAutoBackupIfNeeded()
+                        await WebDAVSync.shared.autoSyncIfNeeded()
                     }
                 }
-                #endif
+                .background(STVTheme.bg)
             }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-                SourceGate.shared.relock()
-                Task {
-                    await AppBackup.writeAutoBackupIfNeeded()
-                    await WebDAVSync.shared.autoSyncIfNeeded()
-                }
-            }
-            .background(STVTheme.bg)
+            .ignoresSafeArea()
+            .persistentSystemOverlays(statusBar.homeIndicatorAutoHidden ? .hidden : .automatic)
         }
     }
 }

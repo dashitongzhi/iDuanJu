@@ -215,4 +215,34 @@ final class HGCurrentPlayerTests: XCTestCase {
         let firstURL = try XCTUnwrap(URL(string: resolved.streams[0].url))
         XCTAssertEqual(firstURL.scheme, "https")
     }
+
+    func testDeviceRegisterFallsBackWhenHostBlocked() async throws {
+        final class BlockedHostProtocol: URLProtocol {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                client?.urlProtocol(
+                    self,
+                    didFailWithError: NSError(
+                        domain: NSURLErrorDomain,
+                        code: NSURLErrorCannotFindHost,
+                        userInfo: [NSLocalizedDescriptionKey: "A server with the specified hostname could not be found."]
+                    )
+                )
+            }
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [BlockedHostProtocol.self]
+        let blockedSession = URLSession(configuration: cfg)
+
+        let dev = try await HGDevice.register(session: blockedSession, persist: false)
+        let expected = HGProtocol.shared.current.fallbackIdentity ?? HGPlayerIdentity.fallbackVerified
+        XCTAssertEqual(dev.deviceId, expected.deviceId)
+        XCTAssertEqual(dev.iid, expected.iid)
+        XCTAssertEqual(dev.cdid, expected.cdid)
+        XCTAssertEqual(dev.openudid, expected.openudid)
+        XCTAssertEqual(dev.entropy.count, 20)
+    }
 }

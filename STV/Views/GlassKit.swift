@@ -215,11 +215,44 @@ struct LiquidEdgeFade: View {
     var overhang: CGFloat = 22
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    /// Dense under the whole bar (labels sit on it), gone within the overhang.
-    private func ramp(_ a: Double, _ b: Double) -> LinearGradient {
-        LinearGradient(stops: [.init(color: STVTheme.bg.opacity(a), location: 0), .init(color: STVTheme.bg.opacity(b), location: 0.74),
-                               .init(color: STVTheme.bg.opacity(b * 0.6), location: 0.87), .init(color: STVTheme.bg.opacity(0), location: 1)],
-                       startPoint: edge == .top ? .top : .bottom, endPoint: edge == .top ? .bottom : .top)
+    /// Dense under the whole bar (labels sit on it), fading strictly within the overhang past the bar.
+    private var overhangMask: LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: .black, location: 0),
+                .init(color: .black.opacity(0.6), location: 0.45),
+                .init(color: .clear, location: 1),
+            ],
+            startPoint: edge == .top ? .top : .bottom,
+            endPoint: edge == .top ? .bottom : .top
+        )
+    }
+
+    private var overhangTint: LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: STVTheme.bg.opacity(0.96), location: 0),
+                .init(color: STVTheme.bg.opacity(0.58), location: 0.45),
+                .init(color: STVTheme.bg.opacity(0), location: 1),
+            ],
+            startPoint: edge == .top ? .top : .bottom,
+            endPoint: edge == .top ? .bottom : .top
+        )
+    }
+
+    private var barBacking: some View {
+        ZStack {
+            Rectangle().fill(.ultraThinMaterial)
+            STVTheme.bg.opacity(0.96)
+        }
+    }
+
+    private var overhangTail: some View {
+        ZStack {
+            Rectangle().fill(.ultraThinMaterial).mask(overhangMask)
+            overhangTint
+        }
+        .frame(height: overhang)
     }
 
     var body: some View {
@@ -227,9 +260,14 @@ struct LiquidEdgeFade: View {
             if reduceTransparency {
                 STVTheme.bg
             } else {
-                ZStack {
-                    Rectangle().fill(.ultraThinMaterial).mask(ramp(1, 0.96))
-                    ramp(0.88, 0.74)
+                VStack(spacing: 0) {
+                    if edge == .top {
+                        barBacking
+                        overhangTail
+                    } else {
+                        overhangTail
+                        barBacking
+                    }
                 }
                 .padding(edge == .top ? .bottom : .top, -overhang)
             }
