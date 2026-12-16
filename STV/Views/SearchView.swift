@@ -1036,7 +1036,6 @@ private struct SearchSourcePickerSheet: View {
         if let pid = s.pluginID, let p = pluginStore.plugin(pid) {
             return p.manifest.type == .shortdrama ? "短剧" : "长视频"
         }
-        if s.cmsKey != nil { return "采集站" }
         return "内置"
     }
 
@@ -1057,7 +1056,7 @@ private struct SearchSourcePickerSheet: View {
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(["全部", "短剧", "长视频", "采集站"], id: \.self) { cat in
+                            ForEach(["全部", "短剧", "长视频", "内置"], id: \.self) { cat in
                                 let on = categoryFilter == cat
                                 Button {
                                     DS.tick()

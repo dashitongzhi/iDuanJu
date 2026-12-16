@@ -478,17 +478,19 @@ struct PlayerProgressBar: View {
     var onInteract: () -> Void
     /// Non-interactive hairline shown when the chrome is hidden.
     var mini: Bool
+    var episodeIndex: Int?
     @State private var drag: Double?
     @State private var dragStart: Double = 0
     @State private var scrubSpeed: Double = 1.0
     @State private var thumb: UIImage?
 
-    init(co: PlaybackCoordinator, scrubbing: Binding<Bool>, onInteract: @escaping () -> Void = {}, mini: Bool = false) {
+    init(co: PlaybackCoordinator, scrubbing: Binding<Bool>, onInteract: @escaping () -> Void = {}, mini: Bool = false, episodeIndex: Int? = nil) {
         self.co = co
         _clock = ObservedObject(wrappedValue: co.clock)
         _scrubbing = scrubbing
         self.onInteract = onInteract
         self.mini = mini
+        self.episodeIndex = episodeIndex
     }
 
     private static let miniH: CGFloat = 2
@@ -549,6 +551,13 @@ struct PlayerProgressBar: View {
             }
         }
         .frame(height: mini ? Self.miniH : 34)
+        .onChange(of: episodeIndex) { _, _ in
+            drag = nil
+            scrubSpeed = 1.0
+            clock.scrubPreview = nil
+            scrubbing = false
+            thumb = nil
+        }
         .task(id: drag.map {
             let bucket = PlayerThumbnailer.bucket(for: max(1, clock.sample.duration))
             return "\(bucket)|\(Int($0 * max(1, clock.sample.duration) / bucket))"
@@ -637,7 +646,7 @@ struct PlayerTimelineV3: View {
             Text(Fmt.clock(Int(t)))
                 .foregroundStyle(PlayerPalette.ivory)
                 .accessibilityIdentifier("player.time")
-            PlayerProgressBar(co: co, scrubbing: $scrubbing, onInteract: onInteract)
+            PlayerProgressBar(co: co, scrubbing: $scrubbing, onInteract: onInteract, episodeIndex: co.current)
             Text(Fmt.clock(Int(max(0, clock.sample.duration))))
                 .foregroundStyle(.white.opacity(0.62))
                 .accessibilityIdentifier("player.remaining")

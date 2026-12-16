@@ -8,7 +8,7 @@ extension EnvironmentValues {
     }
 }
 
-/// Five independent navigation stacks hosted by the system tab bar.
+/// Independent navigation stacks hosted by the system tab bar.
 /// Pushed pages hide the tab bar; returning to a root restores it.
 ///
 /// The system tab bar is deliberate: it carries the platform's own tab semantics (iPad sidebar,
@@ -19,10 +19,11 @@ struct RootTabView: View {
     @ObservedObject private var gate = SourceGate.shared
     @State private var tab: Int = {
         let env = ProcessInfo.processInfo.environment
-        if env["STV_HOME_TAB"] == "music" || env["STV_HOME_SRC"] == "music" { return 4 }
-        return min(max(Int(env["STV_TAB"] ?? "") ?? 0, 0), 4)
+        if env["STV_HOME_TAB"] == "music" || env["STV_HOME_SRC"] == "music" { return 2 }
+        return min(max(Int(env["STV_TAB"] ?? "") ?? 0, 0), 3)
     }()
-    @State private var paths = [NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath()]
+    @State private var paths = [NavigationPath(), NavigationPath(), NavigationPath(), NavigationPath()]
+    @State private var stableViewportSize: CGSize = .zero
 
     private var tabBarVisible: Bool {
         paths.indices.contains(tab) ? paths[tab].isEmpty : true
@@ -30,7 +31,8 @@ struct RootTabView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let metrics = LayoutMetrics(width: geo.size.width, height: geo.size.height)
+            let viewport = LayoutMetrics.resolveViewportSize(stable: stableViewportSize, fallback: geo.size)
+            let metrics = LayoutMetrics(width: viewport.width, height: viewport.height)
             TabView(selection: $tab) {
                 Tab(value: 0) {
                     Stack(path: $paths[0]) { HomeView() }
@@ -39,23 +41,17 @@ struct RootTabView: View {
                     Label("首页", systemImage: "play.house.fill").accessibilityIdentifier("tab.0")
                 }
                 Tab(value: 1) {
-                    Stack(path: $paths[1]) { TVBoxHubView() }
+                    Stack(path: $paths[1]) { CategoryView() }
                         .environment(\.rootTabActive, tab == 1)
                 } label: {
-                    Label("TVBox", systemImage: "tv.fill").accessibilityIdentifier("tab.1")
-                }
-                Tab(value: 2) {
-                    Stack(path: $paths[2]) { CategoryView() }
-                        .environment(\.rootTabActive, tab == 2)
-                } label: {
-                    Label("找剧", systemImage: "square.grid.2x2.fill").accessibilityIdentifier("tab.2")
+                    Label("找剧", systemImage: "square.grid.2x2.fill").accessibilityIdentifier("tab.1")
                 }
                 if gate.showMusicTab {
-                    Tab(value: 4) {
-                        Stack(path: $paths[4]) { MusicHomeView(isRootTab: true) }
-                            .environment(\.rootTabActive, tab == 4)
+                    Tab(value: 2) {
+                        Stack(path: $paths[2]) { MusicHomeView(isRootTab: true) }
+                            .environment(\.rootTabActive, tab == 2)
                     } label: {
-                        Label("音乐", systemImage: "music.note").accessibilityIdentifier("tab.4")
+                        Label("音乐", systemImage: "music.note").accessibilityIdentifier("tab.2")
                     }
                 }
                 Tab(value: 3) {
@@ -78,6 +74,18 @@ struct RootTabView: View {
             }
             .animation(DS.select, value: musicPlayer.shouldShowGlobalMiniBar)
         }
+        .background {
+            GeometryReader { stableGeo in
+                Color.clear
+                    .onAppear { stableViewportSize = stableGeo.size }
+                    .onChange(of: stableGeo.size) { _, next in
+                        if next.width > 1, next.height > 1 {
+                            stableViewportSize = next
+                        }
+                    }
+            }
+            .ignoresSafeArea(.keyboard)
+        }
         .fullScreenCover(isPresented: $musicPlayer.showFullPlayer) {
             MusicNowPlayingView()
         }
@@ -88,7 +96,7 @@ struct RootTabView: View {
             #endif
         }
         .onChange(of: gate.showMusicTab) { _, on in
-            if !on && tab == 4 { tab = 0 }
+            if !on && tab == 2 { tab = 0 }
         }
         // Cold start: restore a saved TDLib login (no network login, nothing is sent).
         .task { await TDLibService.shared.bootstrap() }

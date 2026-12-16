@@ -19,9 +19,9 @@
 每次合并 `upstream/main` 时，必须逐项检查并完整保留以下定制：
 
 1. **系统原生 Tab 栏（`STV/Views/RootTabView.swift`）**
-   - 保留系统原生 `TabView`（4 个 Tab：`首页` / `TVBox` / `找剧` / `我的`，搜索从「首页 / 找剧」右上角放大镜按钮进入），不引入上游的悬浮 `GlassTabBar` 与 `GlassNavigationRail`。
+   - 保留系统原生 `TabView`（`首页` / `找剧` / 可选 `音乐` / `我的`，已随上游 v1.0.34 移除 TVBox 与苹果 CMS / 采集站及内嵌 Python 运行时；搜索从「首页 / 找剧」右上角放大镜按钮进入），不引入上游的悬浮 `GlassTabBar` 与 `GlassNavigationRail`。
    - 推送进入详情或播放器时隐藏 TabBar，返回根页面恢复（`.toolbar(path.isEmpty ? .visible : .hidden, for: .tabBar)`）。
-   - 外层保留 `GeometryReader` 注入 `.environment(\.layoutMetrics, ...)`（供上游详情/列表响应式布局读取），并保留冷启动与切前台时触发 `HGAccountSync.shared.refreshIfDue()`。
+   - 外层保留 `GeometryReader` 与忽略键盘安全区的稳定视口高度测量（`LayoutMetrics.resolveViewportSize`）注入 `.environment(\.layoutMetrics, ...)`，并保留冷启动与切前台时触发 `HGAccountSync.shared.refreshIfDue()`。
 2. **红果账号同步与按分集 ID 续播**
    - 同步上游时不引入上游网页版红果扫码登录（`HongguoWebAccount` / `HongguoLoginView`），继续只使用私人库原生的 `HGAccountSync`（支持收藏 + 历史双向同步与访客记录隔离）。
    - 以下 5 个纯新增文件未经明确要求**不得修改**：

@@ -19,6 +19,16 @@ struct LayoutMetrics: Equatable {
 
     var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
     var isLandscape: Bool { width > height }
+
+    /// Resolves the responsive layout viewport size without letting the software keyboard shrink `height`
+    /// below compact breakpoints (such as `< 740` pt on standard iPhones).
+    static func resolveViewportSize(stable: CGSize, fallback: CGSize) -> CGSize {
+        guard stable.width > 1, stable.height > 1 else { return fallback }
+        if abs(stable.width - fallback.width) <= 1 {
+            return stable
+        }
+        return fallback
+    }
     var isUltra: Bool { width >= 1180 }
     var useRail: Bool { width >= 840 }
     var railWidth: CGFloat { 72 }

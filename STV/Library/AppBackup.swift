@@ -347,7 +347,6 @@ enum AppBackup {
 
     static func createBackupData(preserving carryover: RemoteCarryover? = nil) async throws -> Data {
         await MainActor.run { LibraryStore.shared.flush() }
-        await TVBoxStore.shared.flushForBackup()
 
         let defaultsSnap: [String: Any] = await MainActor.run {
             let all = UserDefaults.standard.dictionaryRepresentation()
@@ -407,30 +406,7 @@ enum AppBackup {
                 }
             }
 
-            // 2. TVBox configs & local attachments (skip runtime script cache)
-            let tvboxRoot = TVBoxStore.backupRoot
-            var tvboxBytes = 0
-            let stateFile = tvboxRoot.appendingPathComponent("tvbox_store_v2.json")
-            if let d = try? Data(contentsOf: stateFile), d.count <= (4 << 20) {
-                archive.tvboxFiles["tvbox_store_v2.json"] = d.base64EncodedString()
-                tvboxBytes += d.count
-            }
-            for sub in ["repos", "local"] {
-                let subDir = tvboxRoot.appendingPathComponent(sub, isDirectory: true)
-                let items = (try? fm.contentsOfDirectory(at: subDir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: [.skipsHiddenFiles])) ?? []
-                for f in items {
-                    let name = f.lastPathComponent
-                    guard isSafeSingleName(name) else { continue }
-                    let rv = try? f.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-                    let size = rv?.fileSize ?? 0
-                    guard rv?.isRegularFile == true, size <= (8 << 20), tvboxBytes + size <= (24 << 20),
-                          let d = try? Data(contentsOf: f) else { continue }
-                    archive.tvboxFiles["\(sub)/\(name)"] = d.base64EncodedString()
-                    tvboxBytes += d.count
-                }
-            }
-
-            // 3. Legado book sources
+            // 2. Legado book sources
             if let legadoData = try? Data(contentsOf: LegadoSourceStore.file), legadoData.count <= (32 << 20) {
                 archive.legadoSourcesBase64 = legadoData.base64EncodedString()
             }
@@ -489,7 +465,6 @@ enum AppBackup {
     static func restore(from rawData: Data) async throws -> RestoreSummary {
         guard isBackupData(rawData) else { throw BackupError.invalidFormat }
         await MainActor.run { LibraryStore.shared.flush() }
-        await TVBoxStore.shared.flushForBackup()
 
         let decoded: (archive: Archive, legadoSources: [LegadoSource]) = try await Task.detached(priority: .userInitiated) {
             let archive = try decodeArchive(rawData)
@@ -519,43 +494,7 @@ enum AppBackup {
                 }
             }
 
-            // 2. Restore TVBox files
-            if !archive.tvboxFiles.isEmpty {
-                let tvboxRoot = TVBoxStore.backupRoot
-                try? fm.createDirectory(at: tvboxRoot, withIntermediateDirectories: true)
-                for (rel, b64) in archive.tvboxFiles where rel != "tvbox_store_v2.json" && isSafeRelativePath(rel) {
-                    guard let bytes = Data(base64Encoded: b64) else { continue }
-                    let dest = tvboxRoot.appendingPathComponent(rel)
-                    try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try? bytes.write(to: dest, options: .atomic)
-                }
-                if let stateB64 = archive.tvboxFiles["tvbox_store_v2.json"],
-                   let stateBytes = Data(base64Encoded: stateB64) {
-                    let stateFile = tvboxRoot.appendingPathComponent("tvbox_store_v2.json")
-                    if let curData = try? Data(contentsOf: stateFile),
-                       let curObj = LenientJson.objectOrNull(String(decoding: curData, as: UTF8.self)),
-                       let incObj = LenientJson.objectOrNull(String(decoding: stateBytes, as: UTF8.self)) {
-                        var curState = TVBoxState.fromJSON(curObj)
-                        var incState = TVBoxState.fromJSON(incObj)
-                        let incRepoIDs = Set(incState.repos.map(\.id))
-                        incState.repos += curState.repos.filter { !incRepoIDs.contains($0.id) }
-                        let incDepotIDs = Set(incState.depots.map(\.id))
-                        incState.depots += curState.depots.filter { !incDepotIDs.contains($0.id) }
-                        if incState.active.isEmpty { incState.active = curState.active }
-                        incState.favorites = unionByID(incState.favorites, curState.favorites, id: { $0 })
-                        for (k, v) in curState.lastSite where incState.lastSite[k] == nil { incState.lastSite[k] = v }
-                        for (k, v) in curState.lastLive where incState.lastLive[k] == nil { incState.lastLive[k] = v }
-                        for (k, v) in curState.aliases where incState.aliases[k] == nil { incState.aliases[k] = v }
-                        for (k, v) in curState.unlocked { incState.unlocked[k, default: []].formUnion(v) }
-                        curState = incState
-                        try? Data(curState.toJSON().toString().utf8).write(to: stateFile, options: .atomic)
-                    } else {
-                        try? stateBytes.write(to: stateFile, options: .atomic)
-                    }
-                }
-            }
-
-            // 3. Restore local novel files (skip Android-specific layout entries)
+            // 2. Restore local novel files (skip Android-specific layout entries)
             if !archive.novelFiles.isEmpty {
                 let novelsRoot = NovelStore.root
                 for (rel, b64) in archive.novelFiles where isSafeRelativePath(rel) && rel != "novel-local.txt" && !rel.hasPrefix("android-books/") {
@@ -591,7 +530,6 @@ enum AppBackup {
             }
             PluginStore.shared.reloadFromDisk()
             PluginAccountManager.shared.reloadFromDefaults()
-            CMSStore.shared.reloadFromDefaults()
             SourceGate.shared.reloadFromDefaults()
             LibraryStore.shared.reloadFromDefaults()
             MangaStore.shared.reloadFromDefaults()
@@ -613,12 +551,11 @@ enum AppBackup {
                 LegadoSourceStore.shared.reloadFromDisk()
             }
         }
-        await TVBoxStore.shared.reloadFromDisk()
 
         let summary = await MainActor.run {
             RestoreSummary(
                 plugins: PluginStore.shared.plugins.count,
-                cmsSites: CMSStore.shared.sites.count,
+                cmsSites: 0,
                 favorites: LibraryStore.shared.allFavorites.count,
                 history: LibraryStore.shared.progress.count,
                 bookSources: LegadoSourceStore.shared.sources.count,
@@ -642,7 +579,6 @@ enum AppBackup {
         let hasUserData = await MainActor.run {
             !PluginStore.shared.plugins.isEmpty
                 || !PluginStore.shared.subscriptions.isEmpty
-                || !CMSStore.shared.sites.isEmpty
                 || !LibraryStore.shared.allFavorites.isEmpty
                 || !LibraryStore.shared.progress.isEmpty
                 || !LegadoSourceStore.shared.sources.isEmpty
@@ -761,11 +697,7 @@ enum AppBackup {
                     if let out = try? JSONEncoder().encode(unionByID(incList, curList, id: \.url)) { d.set(out, forKey: key) }
                 }
             case "stv.cms.sites":
-                if let incData = value as? Data,
-                   let incList = try? JSONDecoder().decode([CMSSite].self, from: incData) {
-                    let curList = d.data(forKey: key).flatMap { try? JSONDecoder().decode([CMSSite].self, from: $0) } ?? []
-                    if let out = try? JSONEncoder().encode(unionByID(incList, curList, id: \.key)) { d.set(out, forKey: key) }
-                }
+                break
             case "stv.legado.state":
                 if let incMap = value as? [String: [String: String]] {
                     LegadoSourceState.mergeAll(incMap)
@@ -1066,9 +998,7 @@ enum AppBackup {
                 updatedAtMs: ts
             )
         }
-        let cmsList = CMSStore.shared.sites.map { s in
-            PortableData.CMSSiteItem(key: s.key, name: s.name, api: s.api, adult: s.adult, enabled: s.enabled, origin: s.origin)
-        }
+        let cmsList: [PortableData.CMSSiteItem] = []
         let pluginSubs = PluginStore.shared.subscriptions.map { sub in
             PortableData.PluginSubItem(url: sub.url, name: sub.name)
         }
@@ -1276,8 +1206,6 @@ enum AppBackup {
             showMangaTab: gate.showMangaTab,
             showNovelTab: gate.showNovelTab,
             showMusicTab: gate.showMusicTab,
-            showTVBoxTab: gate.showTVBoxTab,
-            enableCMS: gate.enableCMS,
             adultChannels: gate.adultChannels,
             adultManga: gate.adultManga
         )
@@ -1386,12 +1314,7 @@ enum AppBackup {
             if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.searchHistoryMeta") }
         }
 
-        // 4. CMS sites & Plugin subscriptions
-        if let incCms = portable.cmsSites, !incCms.isEmpty {
-            let cur = d.data(forKey: "stv.cms.sites").flatMap { try? JSONDecoder().decode([CMSSite].self, from: $0) } ?? []
-            let incSites = incCms.map { CMSSite(key: $0.key, name: $0.name, api: $0.api, adult: $0.adult ?? false, enabled: $0.enabled ?? true, origin: $0.origin ?? "同步") }
-            if let out = try? JSONEncoder().encode(unionByID(incSites, cur, id: \.key)) { d.set(out, forKey: "stv.cms.sites") }
-        }
+        // 4. Plugin subscriptions
         if let incSubs = portable.pluginSubscriptions, !incSubs.isEmpty {
             let cur = d.data(forKey: "stv.plugins.subscriptions").flatMap { try? JSONDecoder().decode([PluginSubscription].self, from: $0) } ?? []
             let mapped = incSubs.filter { !$0.url.isEmpty }.map { PluginSubscription(url: $0.url, name: $0.name ?? "") }
@@ -1731,8 +1654,6 @@ enum AppBackup {
             if let v = hp.showMangaTab { d.set(v, forKey: "stv.home.showManga") }
             if let v = hp.showNovelTab { d.set(v, forKey: "stv.home.showNovel") }
             if let v = hp.showMusicTab { d.set(v, forKey: "stv.home.showMusic") }
-            if let v = hp.showTVBoxTab { d.set(v, forKey: "stv.home.showTVBox") }
-            if let v = hp.enableCMS { d.set(v, forKey: "stv.sources.enableCMS") }
             if hp.adultChannels == true { d.set(true, forKey: "stv.sources.adultChannels") }
             if hp.adultManga == true { d.set(true, forKey: "stv.sources.adultManga") }
         }

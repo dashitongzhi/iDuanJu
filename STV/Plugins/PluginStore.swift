@@ -386,7 +386,12 @@ final class PluginStore: ObservableObject {
         PluginLog.add(id, "已清除 cookie / 存储 / 浏览器数据")
     }
 
-    func setLearnedUA(_ id: String, _ ua: String) { mutate(id) { $0.learnedUA = ua } }
+    func setLearnedUA(_ id: String, _ ua: String) {
+        let trimmed = ua.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        mutate(id) { $0.learnedUA = trimmed }
+        PluginRuntime.setLearnedUAInPlace(id, trimmed)
+    }
 
     func cacheCategories(_ id: String, _ cats: [PluginCategory]) {
         guard plugin(id)?.cachedCategories != cats else { return }
@@ -415,16 +420,11 @@ final class PluginStore: ObservableObject {
 
     func importWebCookies(_ id: String) async {
         guard let rec = plugin(id) else { return }
-        let policy = DomainPolicy(rec.manifest.httpDomains + rec.extraDomains)
-        let allowedHosts = (rec.manifest.httpDomains + rec.extraDomains).map { $0.lowercased().replacingOccurrences(of: "*.", with: "") }
+        let domains = rec.manifest.httpDomains + rec.extraDomains
         let store = PluginCF.configuration(id).websiteDataStore
-        let cookies = await store.httpCookieStore.allCookies().filter { c in
-            let d = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            guard !d.isEmpty else { return false }
-            if policy.allows(d) { return true }
-            return allowedHosts.contains { $0 == d || $0.hasSuffix(".\(d)") }
-        }
+        let cookies = PluginCF.filterAllowedCookies(await store.httpCookieStore.allCookies(), domains: domains)
         PluginRuntime.jar(id).add(cookies)
+        PluginVerifyHost.shared.clearCooldown(for: id)
         revision += 1
         PluginLog.add(id, "从验证页同步 \(cookies.count) 个 cookie")
     }
@@ -677,24 +677,21 @@ enum PluginInstaller {
     }
 
     /// Text pasted / scanned by the user: a manifest URL, a subscription URL, an M3U URL, a bundle JSON or an M3U list.
-    /// `tvbox` carries the address or text for `TVBoxStore.importText`.
-    enum Pasted { case plugin(PendingInstall), subscription(String), tvbox(String) }
+    enum Pasted { case plugin(PendingInstall), subscription(String) }
     static func interpret(_ text: String) async throws -> Pasted {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if M3UImport.isChannelList(t) { return .plugin(try prepareM3U(t, url: nil, name: nil, origin: "粘贴")) }
-        if TVBoxConfig.isConfig(t) { return .tvbox(t) }
         if t.hasPrefix("http://") || t.hasPrefix("https://") {
             let data = try await download(t, limit: 2 << 20)
             if let list = String(data: data, encoding: .utf8), M3UImport.isChannelList(list) {
                 return .plugin(try prepareM3U(list, url: t, name: nil, origin: t))
             }
             if let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                if o["plugins"] != nil || o["cms"] != nil { return .subscription(t) }
+                if o["plugins"] != nil { return .subscription(t) }
                 if o["manifest"] != nil { return .plugin(try prepare(bundle: data, origin: t)) }
                 if o["schema"] != nil { return .plugin(try await prepare(manifestData: data, manifestURL: t, origin: t)) }
             }
-            if let text = try? TVBoxDecoder.decode(data), TVBoxConfig.isConfig(text) { return .tvbox(t) }
-            throw PluginError.install("这个链接不是插件 manifest / .idjplugin / 订阅列表 / M3U / TVBox 配置")
+            throw PluginError.install("这个链接不是插件 manifest / .idjplugin / 订阅列表 / M3U")
         }
         guard let data = t.data(using: .utf8) else { throw PluginError.install("无法识别") }
         return .plugin(try prepare(bundle: data, origin: "粘贴"))
@@ -768,13 +765,10 @@ enum PluginInstaller {
         // Reject foreign formats before mutating a saved subscription. Previously a TVBox
         // object silently succeeded with zero entries and erased the last good list.
         if o["sites"] != nil || o["spider"] != nil || o["lives"] != nil {
-            throw PluginError.install("这是 TVBox 配置，不是 idj1 订阅；请在「TVBox」页导入")
+            throw PluginError.install("已移除 TVBox 配置支持，请使用 idj1 插件订阅")
         }
-        guard o["plugins"] is [Any] || o["cms"] is [Any] else {
-            throw PluginError.install("不是 idj1 订阅（需要 plugins 或 cms 数组）；阅读 RSS 规则不能直接导入")
-        }
-        for key in ["plugins", "cms"] where o[key] != nil && !(o[key] is [Any]) {
-            throw PluginError.install("订阅字段 \(key) 必须是数组")
+        guard o["plugins"] is [Any] else {
+            throw PluginError.install("不是 idj1 订阅（需要 plugins 数组）；阅读 RSS 规则不能直接导入")
         }
         sub.name = o["name"] as? String ?? URL(string: sub.url)?.host ?? "订阅"
         let entries = (o["plugins"] as? [[String: Any]] ?? []).compactMap { e -> PluginSubscription.Entry? in
@@ -816,6 +810,10 @@ enum PluginRuntime {
     static func unload(_ id: String) {
         lock.lock(); let i = instances.removeValue(forKey: id); jars[id] = nil; lock.unlock()
         i?.shutdown()
+    }
+
+    static func setLearnedUAInPlace(_ id: String, _ ua: String) {
+        lock.withLock { instances[id]?.host.learnedUA = ua }
     }
 
     static func unloadAll() {

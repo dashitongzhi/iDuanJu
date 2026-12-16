@@ -5,7 +5,6 @@ import SwiftUI
 struct SourcesView: View {
     @ObservedObject private var gate = SourceGate.shared
     @ObservedObject private var pluginStore = PluginStore.shared
-    @ObservedObject private var cmsStore = CMSStore.shared
     @ObservedObject private var danmaku = DanmakuSettings.shared
     @State private var message: String?
     @State private var showHomeOrder = false
@@ -55,7 +54,6 @@ struct SourcesView: View {
                         DSToggleRow("显示「漫画」标签", isOn: Binding(get: { gate.showMangaTab }, set: { gate.setShowMangaTab($0) }), icon: "book")
                         DSToggleRow("显示「小说」标签", isOn: Binding(get: { gate.showNovelTab }, set: { gate.setShowNovelTab($0) }), icon: "text.book.closed")
                         DSToggleRow("底部导航显示「音乐」", isOn: Binding(get: { gate.showMusicTab }, set: { gate.setShowMusicTab($0) }), icon: "music.note", subtitle: "在底部导航栏显示独立音乐入口")
-                        DSToggleRow("启用苹果 CMS 采集站", isOn: Binding(get: { gate.enableCMS }, set: { gate.setEnableCMS($0) }), icon: "server.rack", subtitle: "默认关闭；开启后可在「插件」中管理采集站并在首页与搜索中显示")
                     }
                     DSSection("内置 18+ 片源", separatorInset: 58) {
                         DSToggleRow(DramaSource.huangguo.label, isOn: Binding(get: { gate.huangguo }, set: { gate.setHuangguo($0) }), icon: "film.stack",
@@ -68,17 +66,16 @@ struct SourcesView: View {
                             gate.setAllBuiltinAdult(!allBuiltinOn)
                         }
                     }
-                    DSSection(gate.enableCMS ? "扩展插件与采集站" : "扩展插件",
+                    DSSection("扩展插件",
                               footer: "这里的启用状态与「插件管理」实时同步。",
                               separatorInset: 58) {
-                        DSLinkRow("插件管理", route: Route.plugins, icon: "puzzlepiece.extension", subtitle: gate.enableCMS ? "导入 .idjplugin 插件、订阅、苹果 CMS 采集站与账号登录" : "导入 .idjplugin 插件、订阅与账号登录")
+                        DSLinkRow("插件管理", route: Route.plugins, icon: "puzzlepiece.extension", subtitle: "导入 .idjplugin 插件、订阅与账号登录")
                             .accessibilityIdentifier("sources.plugins")
                         let adultPlugins = pluginStore.plugins.filter {
                             !PluginStore.nativeShadowedIDs.contains($0.id) && $0.manifest.adult && [.video, .shortdrama].contains($0.manifest.type)
                         }
-                        let adultCMS = gate.enableCMS ? cmsStore.sites.filter { $0.adult && $0.origin != "TVBox" && !$0.origin.hasPrefix("TVBox") } : []
-                        let adultTotal = adultPlugins.count + adultCMS.count
-                        let adultEnabledCount = adultPlugins.filter(\.enabled).count + adultCMS.filter(\.enabled).count
+                        let adultTotal = adultPlugins.count
+                        let adultEnabledCount = adultPlugins.filter(\.enabled).count
                         if adultTotal > 0 {
                             DSRow(
                                 "管理 18+ 扩展片源",
@@ -461,7 +458,6 @@ struct SourcesView: View {
         @Environment(\.dismiss) private var dismiss
         @ObservedObject private var gate = SourceGate.shared
         @ObservedObject private var pluginStore = PluginStore.shared
-        @ObservedObject private var cmsStore = CMSStore.shared
         @State private var list: [HomeSource] = HomeSource.all
         @State private var draggingRow = false
 
@@ -496,7 +492,7 @@ struct SourcesView: View {
                 }
                 .scrollDisabled(draggingRow)
             }
-            .compatOnChange(of: "\(gate.revision)-\(pluginStore.revision)-\(cmsStore.revision)") { _ in list = HomeSource.all }
+            .compatOnChange(of: "\(gate.revision)-\(pluginStore.revision)") { _ in list = HomeSource.all }
             .dsSheetChrome([.medium, .large])
         }
     }
@@ -505,7 +501,6 @@ struct SourcesView: View {
         @Environment(\.dismiss) private var dismiss
         @ObservedObject private var gate = SourceGate.shared
         @ObservedObject private var pluginStore = PluginStore.shared
-        @ObservedObject private var cmsStore = CMSStore.shared
         @State private var query = ""
 
         private var adultPlugins: [InstalledPlugin] {
@@ -515,32 +510,22 @@ struct SourcesView: View {
             return all.filter { $0.manifest.name.localizedCaseInsensitiveContains(q) || $0.id.localizedCaseInsensitiveContains(q) }
         }
 
-        private var adultCMS: [CMSSite] {
-            guard gate.enableCMS else { return [] }
-            let all = cmsStore.sites.filter { $0.adult && $0.origin != "TVBox" && !$0.origin.hasPrefix("TVBox") }
-            let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !q.isEmpty else { return all }
-            return all.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.api.localizedCaseInsensitiveContains(q) }
-        }
-
         var body: some View {
-            DSSheet("18+ 片源管理", subtitle: "共 \(adultPlugins.count + adultCMS.count) 个匹配片源", onClose: { dismiss() }) {
+            DSSheet("18+ 片源管理", subtitle: "共 \(adultPlugins.count) 个匹配片源", onClose: { dismiss() }) {
                 List {
                     Group {
-                        DSTextField("搜索 18+ 插件或采集站…", text: $query, icon: "magnifyingglass")
+                        DSTextField("搜索 18+ 插件…", text: $query, icon: "magnifyingglass")
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                         HStack(spacing: 8) {
                             Button {
                                 DS.tick()
                                 pluginStore.setEnabledBatch(Set(adultPlugins.map(\.id)), true)
-                                for c in adultCMS { cmsStore.setEnabled(c.key, true) }
                             } label: { PillButtonPlain(title: "当前全开", expand: true) }
                             .buttonStyle(PressScale())
                             Button {
                                 DS.tick()
                                 pluginStore.setEnabledBatch(Set(adultPlugins.map(\.id)), false)
-                                for c in adultCMS { cmsStore.setEnabled(c.key, false) }
                             } label: { PillButtonPlain(title: "当前全停", expand: true) }
                             .buttonStyle(PressScale())
                         }
@@ -555,16 +540,6 @@ struct SourcesView: View {
                             isOn: Binding(get: { p.enabled }, set: { pluginStore.setEnabled(p.id, $0) }),
                             icon: "puzzlepiece.extension",
                             subtitle: "JS 插件 · " + (p.manifest.httpDomains.first ?? p.manifest.id)
-                        )
-                        .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 0, trailing: 18))
-                        .listRowBackground(STVTheme.card)
-                    }
-                    ForEach(adultCMS) { c in
-                        DSToggleRow(
-                            c.name,
-                            isOn: Binding(get: { c.enabled }, set: { cmsStore.setEnabled(c.key, $0) }),
-                            icon: "server.rack",
-                            subtitle: "苹果 CMS · " + (URL(string: c.api)?.host ?? c.api)
                         )
                         .listRowInsets(EdgeInsets(top: 0, leading: 18, bottom: 0, trailing: 18))
                         .listRowBackground(STVTheme.card)
@@ -590,8 +565,7 @@ struct SourcesView: View {
         case .youporn: "HLS + MP4 多画质 · 需代理"
         case .redtube: "HLS + MP4 多画质 · 需代理"
         case .hqporner: "MP4 多画质（mydaddy.cc 嵌入页）· 需代理"
-        default: s.pluginID != nil ? "JS 插件 · " + (PluginStore.snapshot(s.pluginID!)?.manifest.httpDomains.first ?? "") :
-                 s.cmsKey != nil ? "苹果 CMS 采集站 · " + (CMSStore.site(s.cmsKey!).flatMap { URL(string: $0.api)?.host } ?? "") : s.siteHost
+        default: s.pluginID != nil ? "JS 插件 · " + (PluginStore.snapshot(s.pluginID!)?.manifest.httpDomains.first ?? "") : s.siteHost
         }
     }
 }
@@ -621,10 +595,6 @@ struct PlayerCoreLicenses: View {
         Item(id: "dovi", title: "libdovi（dovi_tool dolby_vision crate）", license: "MIT · Copyright (c) quietvoid and contributors",
              links: [("github.com/quietvoid/dovi_tool", "https://github.com/quietvoid/dovi_tool")],
              note: "Dolby Vision Profile 5/7/8 RPU 解析（MIT）。", files: ["LibDovi-LICENSE"]),
-        Item(id: "cpython", title: "CPython 3.13（Python 脚本运行时）", license: "PSF-2.0 · Copyright © Python Software Foundation",
-             links: [("python.org", "https://www.python.org"), ("BeeWare Python-Apple-support 3.13-b18", "https://github.com/beeware/Python-Apple-support/releases/tag/3.13-b18")],
-             note: "运行 TVBox 的 Python 站点脚本；标准库已精简。内含 Expat、libffi、mpdecimal、bzip2、liblzma、HACL* 等组件，全文见下。部分构建不包含该运行时。",
-             files: ["CPython-LICENSE", "CPython-components"]),
     ]
     private func text(_ f: String) -> String {
         Bundle.main.url(forResource: f, withExtension: "txt").flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? f

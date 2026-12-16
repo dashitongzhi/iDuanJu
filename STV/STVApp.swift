@@ -7,8 +7,8 @@ struct STVApp: App {
     init() {
         CFSolver.install()
         SiteNetworkMonitor.shared.start()
-        // Load plugin / 采集站 indexes before anything reads `Sites.all` or `SourceGate`.
-        MainActor.assumeIsolated { _ = CMSStore.shared; _ = PluginStore.shared }
+        // Load plugin index before anything reads `Sites.all` or `SourceGate`.
+        MainActor.assumeIsolated { _ = PluginStore.shared }
     }
     private var shotMode: Bool {
         ProcessInfo.processInfo.environment["STV_SHOTS"] == "1"

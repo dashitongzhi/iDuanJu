@@ -189,23 +189,15 @@ final class MusicModuleTests: XCTestCase {
     @MainActor
     func testHomeFeatureTabsCanBeToggledAndRestored() {
         let gate = SourceGate.shared
-        let orig = (gate.showChannelsTab, gate.showMangaTab, gate.showNovelTab, gate.showMusicTab, gate.showTVBoxTab, gate.enableCMS)
+        let orig = (gate.showChannelsTab, gate.showMangaTab, gate.showNovelTab, gate.showMusicTab)
         defer {
             gate.setShowChannelsTab(orig.0)
             gate.setShowMangaTab(orig.1)
             gate.setShowNovelTab(orig.2)
             gate.setShowMusicTab(orig.3)
-            gate.setShowTVBoxTab(orig.4)
-            gate.setEnableCMS(orig.5)
         }
         // Music now lives in the bottom TabBar (not Home's top strip).
         XCTAssertFalse(HomeSource.defaultAll.contains { $0.label == "音乐" })
-
-        // TVBox & CMS are opt-in and default OFF
-        gate.setShowTVBoxTab(false)
-        gate.setEnableCMS(false)
-        XCTAssertFalse(gate.showTVBoxTab)
-        XCTAssertFalse(gate.enableCMS)
 
         gate.setShowMangaTab(false)
         XCTAssertFalse(HomeSource.defaultAll.contains(.manga))
@@ -216,8 +208,6 @@ final class MusicModuleTests: XCTestCase {
         XCTAssertFalse(gate.showMusicTab)
         gate.setShowMusicTab(true)
         XCTAssertTrue(gate.showMusicTab)
-        gate.setShowTVBoxTab(true)
-        XCTAssertTrue(gate.showTVBoxTab)
 
         // Verify direct no-proxy configuration (zero HTTP/HTTPS/SOCKS system proxy).
         let proxyDict = MusicDirectNet.session.configuration.connectionProxyDictionary

@@ -1,8 +1,8 @@
 import Foundation
 
 /// Which upstream a series comes from. All requests go directly from the device to that upstream.
-/// Built-in sources are fixed; plugin sources are `p.<plugin id>` (JS plugins) or `cms.<key>` (苹果 CMS 采集站).
-/// TVBox sources are `tvb.<site uid>` (点播站点, any spider type) and `tvl.<live uid>` (直播列表).
+/// Built-in sources are fixed; plugin sources are `p.<plugin id>` (JS plugins).
+/// Legacy `cms.*` / `tvb.*` / `tvl.*` raw values are still accepted for decoding old history/backup records.
 struct DramaSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable {
     let rawValue: String
     init?(rawValue: String) {
@@ -31,19 +31,9 @@ struct DramaSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable 
     static let builtins: [DramaSource] = [.hongguo, .huangguo, .jable, .missav, .hanime1, .supjav, .eporner, .xvideos, .xnxx, .pornhub, .youporn, .redtube, .hqporner, .telegram]
 
     static func plugin(_ id: String) -> DramaSource { DramaSource("p." + id) }
-    static func cms(_ key: String) -> DramaSource { DramaSource("cms." + key) }
-    static func tvbox(_ uid: String) -> DramaSource { DramaSource("tvb." + uid) }
-    static func tvboxLive(_ uid: String) -> DramaSource { DramaSource("tvl." + uid) }
     /// JS plugin id when this is a plugin source.
     var pluginID: String? { rawValue.hasPrefix("p.") ? String(rawValue.dropFirst(2)) : nil }
-    /// 苹果 CMS site key when this is a 采集站.
-    var cmsKey: String? { rawValue.hasPrefix("cms.") ? String(rawValue.dropFirst(4)) : nil }
-    /// TVBox 点播站点 uid (`TVBoxSite.uid`) when this is a TVBox VOD source.
-    var tvboxUID: String? { rawValue.hasPrefix("tvb.") ? String(rawValue.dropFirst(4)) : nil }
-    /// TVBox 直播列表 uid (`TVBoxLiveSource.uid`) when this is a live channel list.
-    var tvboxLiveUID: String? { rawValue.hasPrefix("tvl.") ? String(rawValue.dropFirst(4)) : nil }
-    var isTVBox: Bool { tvboxUID != nil || tvboxLiveUID != nil }
-    var isDynamic: Bool { pluginID != nil || cmsKey != nil || isTVBox }
+    var isDynamic: Bool { pluginID != nil }
 
     static let bundledToNativeMap: [String: DramaSource] = [
         "p.com.iduanju.hongguo": .hongguo,
@@ -81,9 +71,6 @@ struct DramaSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable 
         case .telegram: "Telegram"
         default:
             if let p = pluginID { PluginStore.snapshot(p)?.manifest.name ?? "插件（已移除）" }
-            else if let k = cmsKey { CMSStore.site(k)?.name ?? "采集站（已移除）" }
-            else if let u = tvboxUID { TVBoxStore.site(u)?.name ?? "TVBox" }
-            else if let u = tvboxLiveUID { TVBoxStore.live(u)?.name ?? "TVBox 直播" }
             else { rawValue }
         }
     }
@@ -182,6 +169,11 @@ struct HGSeriesDetail: Hashable {
     var blocks: [HGDetailBlock] = []
     /// Optional secondary list items returned by `detail({ mode: "list", items })`.
     var nestedItems: [HGSeries] = []
+    /// Pagination state for `detail({ mode: "list", items, hasMore, total, nextCursor })`.
+    var nestedHasMore: Bool = false
+    var nestedTotal: Int = 0
+    var nestedNextPage: Int = 2
+    var nestedNextCursor: String? = nil
 }
 
 /// A celebrity (actor) from a plugin or catalog source. `pluginID` identifies which plugin owns `id`.

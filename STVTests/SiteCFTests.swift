@@ -28,6 +28,18 @@ final class CFStubProtocol: URLProtocol {
 }
 
 final class SiteCFTests: XCTestCase {
+    func test429AndManagedChallengeDetection() {
+        let cf429Body = "<html><head><title>Error 1015</title></head><body>You are being rate limited by Cloudflare</body></html>"
+        XCTAssertTrue(CFDetect.isChallenge(status: 429, headers: ["Server": "cloudflare"], body: cf429Body))
+        XCTAssertTrue(CFDetect.isChallenge(status: 429, headers: [:], body: "<html><body>cloudflare challenge-platform</body></html>"))
+        XCTAssertFalse(CFDetect.isChallenge(status: 429, headers: ["Server": "nginx"], body: "Too Many Requests"))
+
+        let zh200 = "<html><head><title>请稍候…</title></head><body>loading</body></html>"
+        XCTAssertTrue(CFDetect.isChallenge(status: 200, headers: [:], body: zh200))
+        XCTAssertTrue(CFDetect.isChallenge(status: 200, headers: [:], body: "<html><body><script>window._cf_chl_opt={cvId:'3'}</script></body></html>"))
+        XCTAssertTrue(CFDetect.isChallenge(status: 403, headers: ["CF-Mitigated": " challenge "], body: ""))
+    }
+
     let webUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1"
 
     override func setUp() {

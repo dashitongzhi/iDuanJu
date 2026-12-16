@@ -89,18 +89,13 @@ enum HomeSource: Hashable, Identifiable {
         case .discoverEmpty, .channels, .manga, .novel: return "功能"
         case .site(let s):
             if s.pluginID != nil { return "插件" }
-            if s.cmsKey != nil { return "采集站" }
             return "内置"
         }
     }
     var canHideFromHome: Bool { self != .discoverEmpty }
     @MainActor static var defaultAll: [HomeSource] {
         let g = SourceGate.shared
-        let nonTVBoxSites = g.visibleSites.filter { src in
-            if let k = src.cmsKey, let s = CMSStore.site(k), s.origin == "TVBox" || s.origin.hasPrefix("TVBox") { return false }
-            return true
-        }
-        var list: [HomeSource] = [.hongguo] + (g.showHuangguo ? [.huangguo] : []) + [.ai] + nonTVBoxSites.map { .site($0) }
+        var list: [HomeSource] = [.hongguo] + (g.showHuangguo ? [.huangguo] : []) + [.ai] + g.visibleSites.map { .site($0) }
         if g.showChannelsTab { list.append(.channels) }
         if g.showMangaTab { list.append(.manga) }
         if g.showNovelTab { list.append(.novel) }
@@ -354,7 +349,6 @@ extension View {
 struct HomeView: View {
     @ObservedObject private var gate = SourceGate.shared
     @ObservedObject private var pluginStore = PluginStore.shared
-    @ObservedObject private var cmsStore = CMSStore.shared
     @State private var source: HomeSource
     @State private var scrollSourceKey: String?
     @State private var subs: [HomeSource: HomeTab]
@@ -400,7 +394,7 @@ struct HomeView: View {
     private var indicator: CGFloat { bottomInset }
     private var pinned: Bool { scrolled[source] ?? false }
     private var sourceRevisionToken: String {
-        "\(gate.revision)-\(pluginStore.revision)-\(cmsStore.revision)"
+        "\(gate.revision)-\(pluginStore.revision)"
     }
 
     init() {
@@ -596,7 +590,7 @@ struct HomeView: View {
         .onAppear {
             refreshSources()
             if !onboardingDone {
-                if pluginStore.plugins.isEmpty && cmsStore.sites.isEmpty {
+                if pluginStore.plugins.isEmpty {
                     showOnboarding = true
                 } else {
                     onboardingDone = true
@@ -981,12 +975,6 @@ struct HomeView: View {
                     refreshSources()
                     homeToast = "已彻底卸载「\(item.rawLabel)」"
                 } label: { Label("彻底卸载插件", systemImage: "trash") }
-            } else if let ck = ds.cmsKey {
-                Button(role: .destructive) {
-                    cmsStore.remove(ck)
-                    refreshSources()
-                    homeToast = "已删除采集站「\(item.rawLabel)」"
-                } label: { Label("删除采集站", systemImage: "trash") }
             }
         default:
             EmptyView()
@@ -997,23 +985,20 @@ struct HomeView: View {
         let all = HomeSource.allManageable
         let shorts = all.filter { channelBucket(for: $0) == .shortdrama }.map(\.key)
         let videos = all.filter { channelBucket(for: $0) == .video }.map(\.key)
-        let cms = all.filter { channelBucket(for: $0) == .cms }.map(\.key)
         var created = 0
         if shorts.count >= 2 { _ = gate.createFolder(name: "短剧", icon: "bolt", sourceKeys: shorts); created += 1 }
         if videos.count >= 2 { _ = gate.createFolder(name: "影视", icon: "film", sourceKeys: videos); created += 1 }
-        if cms.count >= 2 { _ = gate.createFolder(name: "采集站", icon: "server", sourceKeys: cms); created += 1 }
         refreshSources()
         homeToast = created > 0 ? "已按类型自动生成 \(created) 个顶栏文件夹" : "同类型片源不足 2 个，可长按任意标签手动建组"
     }
 
     private enum HomeChannelBucket: String, CaseIterable {
-        case shortdrama, video, cms, builtin, other
+        case shortdrama, video, builtin, other
 
         var label: String {
             switch self {
             case .shortdrama: "短剧插件"
             case .video: "长视频插件"
-            case .cms: "采集站"
             case .builtin: "内置与功能"
             case .other: "其他片源"
             }
@@ -1023,7 +1008,6 @@ struct HomeView: View {
             switch self {
             case .shortdrama: "film.stack"
             case .video: "play.rectangle.fill"
-            case .cms: "server.rack"
             case .builtin: "square.grid.2x2.fill"
             case .other: "puzzlepiece.extension"
             }
@@ -1033,7 +1017,6 @@ struct HomeView: View {
             switch self {
             case .shortdrama: STVTheme.accent
             case .video: Color(red: 0.35, green: 0.56, blue: 0.96)
-            case .cms: STVTheme.accentWarm
             case .builtin: STVTheme.ok
             case .other: Color(red: 0.62, green: 0.48, blue: 0.95)
             }
@@ -1043,7 +1026,6 @@ struct HomeView: View {
             switch self {
             case .shortdrama: STVTheme.accentSoft
             case .video: Color(red: 0.35, green: 0.56, blue: 0.96).opacity(0.14)
-            case .cms: STVTheme.warmSoft
             case .builtin: STVTheme.okSoft
             case .other: Color(red: 0.62, green: 0.48, blue: 0.95).opacity(0.14)
             }
@@ -1062,7 +1044,6 @@ struct HomeView: View {
                 default: return .other
                 }
             }
-            if s.cmsKey != nil { return .cms }
             return .builtin
         }
     }
@@ -1133,7 +1114,7 @@ struct HomeView: View {
         let anyCollapsed = activeBuckets.contains { !expandedChannelBuckets.contains($0.rawValue) }
         let enabledFeatureCount = [
             gate.showChannelsTab, gate.showMangaTab, gate.showNovelTab,
-            gate.showMusicTab, gate.showTVBoxTab, gate.enableCMS,
+            gate.showMusicTab,
         ].filter { $0 }.count
         let multiSubBuiltins = visibleItems.filter { $0.subs.count > 1 && matches($0) }
 
@@ -1540,8 +1521,6 @@ struct HomeView: View {
                                     homeFeatureChip("漫画", on: gate.showMangaTab) { gate.setShowMangaTab(!gate.showMangaTab) }
                                     homeFeatureChip("底部小说", on: gate.showNovelTab) { gate.setShowNovelTab(!gate.showNovelTab) }
                                     homeFeatureChip("底部音乐", on: gate.showMusicTab) { gate.setShowMusicTab(!gate.showMusicTab) }
-                                    homeFeatureChip("底部 TVBox", on: gate.showTVBoxTab) { gate.setShowTVBoxTab(!gate.showTVBoxTab) }
-                                    homeFeatureChip("苹果 CMS", on: gate.enableCMS) { gate.setEnableCMS(!gate.enableCMS) }
                                 }
                                 .padding(12)
                             }
@@ -1704,7 +1683,7 @@ struct HomeView: View {
 
     private var onboardingSheet: some View {
         let features: [(icon: String, title: String, detail: String)] = [
-            ("puzzlepiece.extension", "零内置纯净空壳", "不内置任何第三方源，支持导入 .idjplugin 沙箱插件、订阅链接与苹果 CMS 采集站。"),
+            ("puzzlepiece.extension", "零内置纯净空壳", "不内置任何第三方源，支持导入 .idjplugin 沙箱插件与订阅链接。"),
             ("arrow.triangle.2.circlepath", "与 PC / 手机 100% 备份互通", "支持导出或导入 .idjbackup 备份与 WebDAV 双向同步，一键迁移片源、观看进度与音乐库。"),
             ("line.3.horizontal", "顶部频道拖动排序与收起", "点击首页右上角「频道」，按住右侧 ≡ 即可直接拖动顺序或隐藏不常用片源。"),
             ("slider.horizontal.3", "全局播放偏好与影音体验", "可在设置中固定默认倍速与弹幕外观，同时畅享漫画、小说与译梦聚合音乐。"),
@@ -1864,7 +1843,7 @@ struct HomeSourceOrderRows: View {
                         .lineLimit(1)
                         .layoutPriority(1)
                     if case .site(let s) = item {
-                        DSTag(text: s.pluginID != nil ? "插件" : (s.cmsKey != nil ? "采集站" : "内置"))
+                        DSTag(text: s.pluginID != nil ? "插件" : "内置")
                     }
                     Spacer(minLength: 4)
                     if let onHide = onHideFromHome, item.canHideFromHome {
@@ -2031,7 +2010,7 @@ struct HomeTopEntryOrderRows: View {
                             .lineLimit(1)
                             .layoutPriority(1)
                         if case .site(let s) = item {
-                            DSTag(text: s.pluginID != nil ? "插件" : (s.cmsKey != nil ? "采集站" : "内置"))
+                            DSTag(text: s.pluginID != nil ? "插件" : "内置")
                         }
                     }
 
@@ -2262,8 +2241,6 @@ private struct HomeFeedPage: View {
         if case .site(let src) = tab {
             if let pid = src.pluginID {
                 PluginEditorialFeed(source: src, pluginID: pid, isPrimary: isPrimary)
-            } else if src.cmsKey != nil {
-                DynamicSiteFeed(source: src, isPrimary: isPrimary)
             } else {
                 rankFeed
             }
@@ -2418,7 +2395,11 @@ private struct HomeBoardSection: View {
                             Text(e.verifyTarget != nil ? "需要站点验证" : "加载失败").dsFont(13, relativeTo: .footnote).foregroundStyle(STVTheme.secondary)
                             Spacer(minLength: 0)
                             if let t = e.verifyTarget { Button { verify = t } label: { MiniButtonLabel(title: "去验证") } }
-                            Button { feed.load(force: true) } label: { MiniButtonLabel(title: "重试") }
+                            Button {
+                                CFSolver.shared.resetCooldown()
+                                PluginVerifyHost.shared.clearCooldown(for: e.verifyTarget?.source.pluginID)
+                                feed.load(force: true)
+                            } label: { MiniButtonLabel(title: "重试") }
                         }
                         .buttonStyle(PressScale())
                         .padding(.horizontal, layout.pagePadding)
@@ -2446,7 +2427,12 @@ private struct HomeBoardSection: View {
             }
         }
         .onAppear { feed.load() }
-        .sheet(item: $verify) { t in SiteVerifySheet(target: t, onDone: reloadAll) }
+        .sheet(item: $verify) { t in
+            SiteVerifySheet(target: t) {
+                if let pid = t.source.pluginID { PluginVerifyHost.shared.clearCooldown(for: pid) }
+                reloadAll()
+            }
+        }
     }
 }
 
@@ -2740,7 +2726,7 @@ private struct DynamicSiteFeed: View {
                         DSEmptyState(
                             filterActive ? "暂无符合条件的影片" : "该分类暂无内容",
                             systemImage: filterActive ? "line.3.horizontal.decrease.circle" : "rectangle.stack",
-                            message: filterActive ? "试试放宽地区、年份或分类筛选条件，或点「重置」查看全部。" : "部分采集站的父分类不直接提供资源，请选择动作片、国产剧等具体分类。"
+                            message: filterActive ? "试试放宽地区、年份或分类筛选条件，或点「重置」查看全部。" : "请切换其他具体分类或稍后重试。"
                         )
                     } else {
                         if showHero {
@@ -3051,15 +3037,6 @@ private struct DynamicSiteFeed: View {
     }
 
     private static func loadCategories(_ source: DramaSource) async -> [SiteCategory] {
-        if let key = source.cmsKey {
-            var stored = CMSStore.site(key)?.categories ?? []
-            if let site = CMSStore.site(key), let fresh = try? await MacCMSProvider.fetchCategories(api: site.api), !fresh.isEmpty {
-                stored = fresh
-                await MainActor.run { CMSStore.shared.cacheCategories(key, fresh) }
-            }
-            let latest = SiteCategory(id: "", title: "最新", path: "")
-            return [latest] + stored.map { SiteCategory(id: $0.id, title: $0.name, path: $0.id) }
-        }
         let fallback = SiteCategory(id: "", title: "推荐", path: "")
         guard let provider = Sites.provider(source) else { return [fallback] }
         let cats = provider.categories

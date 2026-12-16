@@ -85,6 +85,8 @@ struct DramaDetailView: View {
     @State private var pushSheetPlay = false
     @State private var activeBlockVideo: HGDetailBlock? = nil
     @State private var lightboxImageURL: String? = nil
+    @State private var nestedLoadingMore = false
+    @State private var nestedLoadError: String? = nil
     @Environment(\.zoomNS) private var ns
 
     @State private var detailPinned = false
@@ -207,9 +209,6 @@ struct DramaDetailView: View {
         .compatOnChange(of: detail?.episodes.count) { settle() }
         .task(id: detail?.seriesId) {
             guard let d = detail else { return }
-            if series.source.isTVBox {
-                return // lines and episodes come with the detail
-            }
             if series.source.isLongVideo, d.episodes.count <= 1 {
                 await loadSources(d)
             }
@@ -603,8 +602,15 @@ struct DramaDetailView: View {
         }
 
         if !d.nestedItems.isEmpty {
-            RichNestedListView(items: d.nestedItems)
-                .padding(.top, 16)
+            RichNestedListView(
+                items: d.nestedItems,
+                total: d.nestedTotal,
+                hasMore: d.nestedHasMore,
+                loadingMore: nestedLoadingMore,
+                loadError: nestedLoadError,
+                onLoadMore: { loadMoreNested() }
+            )
+            .padding(.top, 16)
         } else if !d.blocks.isEmpty {
             RichDetailBlocksView(
                 blocks: d.blocks,
@@ -619,10 +625,8 @@ struct DramaDetailView: View {
                 .padding(.top, d.lines.count > 1 ? 18 : 22)
         } else {
             if d.lines.count > 1 { lineSection(d).padding(.top, 22) }
-            if !series.source.isTVBox {
-                VStack(alignment: .leading, spacing: 0) { sourcesSection }
-                    .padding(.top, 22)
-            }
+            VStack(alignment: .leading, spacing: 0) { sourcesSection }
+                .padding(.top, 22)
         }
 
         let shelf = d.relatedSeries.count > 1 ? d.relatedSeries : seasons
@@ -902,9 +906,13 @@ struct DramaDetailView: View {
             if let sourcesError {
                 Text(sourcesError).dsFont(13, relativeTo: .footnote).foregroundStyle(STVTheme.secondary).padding(.horizontal, 20)
                 if let t = sourcesVerify {
-                    Button { verifySheet = t } label: { PillButtonLabel(title: "去验证", small: true) }.buttonStyle(PressScale())
-                        .padding(.horizontal, 20).padding(.top, 10)
-                        .sheet(item: $verifySheet) { t in SiteVerifySheet(target: t, onDone: retrySources) }
+                    HStack(spacing: 10) {
+                        Button { verifySheet = t } label: { PillButtonLabel(title: "去验证", small: true) }
+                        Button { retrySources() } label: { MiniButtonLabel(title: "重试") }
+                    }
+                    .buttonStyle(PressScale())
+                    .padding(.horizontal, 20).padding(.top, 10)
+                    .sheet(item: $verifySheet) { t in SiteVerifySheet(target: t, onDone: retrySources) }
                 }
             } else {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
@@ -941,6 +949,8 @@ struct DramaDetailView: View {
 
     private func retrySources() {
         guard let d = detail else { return }
+        CFSolver.shared.resetCooldown()
+        if let pid = series.source.pluginID { PluginVerifyHost.shared.clearCooldown(for: pid) }
         sourcesError = nil
         sourcesVerify = nil
         Task { await loadSources(d) }
@@ -1023,6 +1033,8 @@ struct DramaDetailView: View {
     }
 
     private func load() async {
+        nestedLoadingMore = false
+        nestedLoadError = nil
         do {
             let d = try await Catalog.detail(series)
             detail = d
@@ -1035,6 +1047,29 @@ struct DramaDetailView: View {
                 if let e = await Catalog.enriched(series, d), detail?.seriesId == e.seriesId { detail = e }
             }
         } catch { self.error = error }
+    }
+
+    private func loadMoreNested() {
+        guard !nestedLoadingMore, let current = detail, current.nestedHasMore else { return }
+        let sid = current.seriesId
+        let targetSeries = series
+        nestedLoadingMore = true
+        nestedLoadError = nil
+        Task {
+            do {
+                let updated = try await Catalog.detailNextPage(targetSeries, current: current)
+                if detail?.seriesId == sid {
+                    detail = updated
+                }
+            } catch {
+                if detail?.seriesId == sid {
+                    nestedLoadError = error.localizedDescription
+                }
+            }
+            if detail?.seriesId == sid {
+                nestedLoadingMore = false
+            }
+        }
     }
 }
 
@@ -1109,42 +1144,122 @@ private struct DetailInlineStats: View {
 
 private struct RichNestedListView: View {
     let items: [HGSeries]
+    var total: Int = 0
+    var hasMore: Bool = false
+    var loadingMore: Bool = false
+    var loadError: String? = nil
+    var onLoadMore: () -> Void = {}
+
+    private var displayTotal: Int { max(total, items.count) }
+
+    private var badgeText: String {
+        if hasMore && displayTotal > items.count {
+            return "已加载 \(items.count) / 共 \(displayTotal) 部"
+        }
+        return "共 \(displayTotal) 部"
+    }
+
+    private func maybeTriggerLoadMore(index: Int) {
+        guard hasMore, !loadingMore, loadError == nil else { return }
+        if index >= max(0, items.count - 4) {
+            onLoadMore()
+        }
+    }
 
     var body: some View {
-        LazyVStack(spacing: 10) {
-            ForEach(items) { item in
-                NavigationLink(value: Route.series(item)) {
-                    HStack(spacing: 12) {
-                        if !item.cover.isEmpty {
-                            CoverView(url: item.cover, corner: 10, maxPixelSize: CoverPixels.wide, fallback: item.cover)
-                                .frame(width: 112, height: 70)
-                        }
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(item.title)
-                                .dsFont(14.5, .semibold, relativeTo: .subheadline)
-                                .foregroundStyle(STVTheme.text)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                            let sub = item.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                            let meta = sub.isEmpty ? Fmt.meta(item) : sub
-                            if !meta.isEmpty {
-                                Text(meta)
-                                    .dsFont(12, relativeTo: .caption)
-                                    .foregroundStyle(STVTheme.secondary)
-                                    .lineLimit(1)
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("作品列表")
+                    .dsFont(17, .bold, relativeTo: .headline)
+                    .foregroundStyle(STVTheme.text)
+                Text(badgeText)
+                    .dsFont(12, .semibold, relativeTo: .caption)
+                    .foregroundStyle(STVTheme.secondary)
+                    .padding(.horizontal, 9).padding(.vertical, 3.5)
+                    .background(STVTheme.glass, in: Capsule())
+                Spacer(minLength: 0)
+            }
+            LazyVStack(spacing: 10) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                    NavigationLink(value: Route.series(item)) {
+                        HStack(spacing: 12) {
+                            if !item.cover.isEmpty {
+                                CoverView(url: item.cover, corner: 10, maxPixelSize: CoverPixels.wide, fallback: item.cover)
+                                    .frame(width: 112, height: 70)
                             }
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(item.title)
+                                    .dsFont(14.5, .semibold, relativeTo: .subheadline)
+                                    .foregroundStyle(STVTheme.text)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                let sub = item.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                let meta = sub.isEmpty ? Fmt.meta(item) : sub
+                                if !meta.isEmpty {
+                                    Text(meta)
+                                        .dsFont(12, relativeTo: .caption)
+                                        .foregroundStyle(STVTheme.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(STVTheme.tertiary)
                         }
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(STVTheme.tertiary)
+                        .padding(10)
+                        .background(STVTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(STVTheme.cardBorder, lineWidth: 0.7))
+                        .contentShape(Rectangle())
                     }
-                    .padding(10)
-                    .background(STVTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(STVTheme.cardBorder, lineWidth: 0.7))
-                    .contentShape(Rectangle())
+                    .buttonStyle(PressScale(scale: 0.985))
+                    .onAppear { maybeTriggerLoadMore(index: idx) }
                 }
-                .buttonStyle(PressScale(scale: 0.985))
+            }
+            if loadingMore {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在加载更多…")
+                        .dsFont(12.5, .medium, relativeTo: .caption)
+                        .foregroundStyle(STVTheme.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+            } else if let loadError, hasMore {
+                Button {
+                    DS.tick()
+                    onLoadMore()
+                } label: {
+                    Text("\(loadError) · 点击重试")
+                        .dsFont(12.5, .semibold, relativeTo: .caption)
+                        .foregroundStyle(STVTheme.secondary)
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(STVTheme.glass, in: Capsule())
+                }
+                .buttonStyle(PressScale())
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+            } else if hasMore {
+                Button {
+                    DS.tick()
+                    onLoadMore()
+                } label: {
+                    Text("加载更多")
+                        .dsFont(12.5, .semibold, relativeTo: .caption)
+                        .foregroundStyle(STVTheme.accent)
+                        .padding(.horizontal, 16).padding(.vertical, 8)
+                        .background(STVTheme.accentSoft, in: Capsule())
+                }
+                .buttonStyle(PressScale())
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .onAppear { onLoadMore() }
+            } else if items.count > 24 {
+                Text("已加载全部 \(items.count) 部")
+                    .dsFont(12, relativeTo: .caption)
+                    .foregroundStyle(STVTheme.tertiary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
             }
         }
         .padding(.horizontal, 20)

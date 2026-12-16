@@ -9,11 +9,12 @@ final class SystemTabBarUITests: XCTestCase {
     func testSystemTabsHideOnPushAndRestoreOnReturn() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchEnvironment["STV_TAB"] = "3"   // 我的 (root tabs: 首页 / TVBox / 找剧 / 我的)
+        app.launchEnvironment["STV_TAB"] = "3"   // 我的 (root tabs: 首页 / 找剧 / 可选音乐 / 我的)
         app.launch()
         let tabs = app.tabBars.firstMatch
         XCTAssertTrue(tabs.waitForExistence(timeout: 10))
-        for title in ["首页", "TVBox", "找剧", "我的"] {
+        XCTAssertFalse(tabs.buttons["TVBox"].exists)
+        for title in ["首页", "找剧", "我的"] {
             XCTAssertTrue(tabs.buttons[title].exists, "missing native tab \(title)")
         }
         XCTAssertFalse(tabs.buttons["搜索"].exists)

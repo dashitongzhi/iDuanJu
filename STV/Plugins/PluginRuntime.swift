@@ -46,14 +46,21 @@ final class PluginHostContext: @unchecked Sendable {
     private var requestsThisCall = 0
     static let maxRequestsPerCall = 60
     static let storageLimit = 1 << 20
-    var learnedUA: String?
+    private let uaLock = NSLock()
+    private var _learnedUA: String?
+    var learnedUA: String? {
+        get { uaLock.lock(); defer { uaLock.unlock() }; return _learnedUA }
+        set { uaLock.lock(); _learnedUA = newValue; uaLock.unlock() }
+    }
+    let allowedDomains: [String]
 
     init(manifest: PluginManifest, dir: URL, settings: [String: String], extraDomains: [String], learnedUA: String?) {
         id = manifest.id
         self.manifest = manifest
         self.dir = dir
         self.settings = settings
-        self.learnedUA = learnedUA
+        self._learnedUA = learnedUA
+        self.allowedDomains = manifest.httpDomains + extraDomains
         let jar = PluginCookieJar(file: dir.appendingPathComponent("cookies.plist"), persistSessionCookies: manifest.allowsLogin)
         let policy = DomainPolicy(manifest.httpDomains + extraDomains)
         let rules = manifest.cookieShareRules
@@ -294,14 +301,14 @@ final class PluginHostContext: @unchecked Sendable {
         var r = try net.perform(req, follow: follow, timeout: timeout, direct: direct, extraCookies: extraCookies)
         var text: String? = nil
         if (a["responseType"] as? String ?? "text") != "base64" { text = Self.decodeText(r.body, contentType: r.headers["content-type"]) }
-        let cfMode = a["cloudflare"] as? String ?? "auto"
+        let cfDisabled = (a["cloudflare"] as? Bool) == false || (a["cloudflare"] as? String)?.lowercased() == "off"
         if let t = text, CFDetect.isChallenge(status: r.status, headers: r.headers, body: t) {
-            guard manifest.allowsCF, cfMode != "off" else {
-                PluginLog.add(id, "⚠︎ \(url.host ?? "") 返回 Cloudflare 验证页（插件未申请 cloudflare 权限）")
+            guard !cfDisabled else {
                 return pack(r, text)
             }
-            PluginLog.add(id, "☁︎ \(url.host ?? "") 需要 Cloudflare 验证，后台验证中…")
-            if PluginCF.solveBlocking(self, url: r.url) {
+            let host = r.url.host ?? url.host ?? ""
+            PluginLog.add(id, "☁︎ \(host) 触发站点验证，等待用户完成验证")
+            if PluginVerifyHost.requestUserVerificationBlocking(self, url: r.url) {
                 req.setValue(learnedUA ?? Self.defaultUA, forHTTPHeaderField: "User-Agent")
                 if let again = try? net.perform(req, follow: follow, timeout: timeout, direct: direct, extraCookies: extraCookies) {
                     let t2 = Self.decodeText(again.body, contentType: again.headers["content-type"])
@@ -311,12 +318,8 @@ final class PluginHostContext: @unchecked Sendable {
                         return pack(r, (a["responseType"] as? String) == "base64" ? nil : t2)
                     }
                 }
-                if req.httpMethod == "GET", let page = PluginCF.fetchBlocking(self, url: r.url) {
-                    PluginLog.add(id, "☁︎ App 请求仍被拦，改用验证浏览器取页面")
-                    return ["status": 200, "url": r.url.absoluteString, "headers": [String: String](), "body": page]
-                }
             }
-            throw PluginError.runtime(code: "E_CF_REQUIRED", message: r.url.absoluteString)
+            throw PluginError.runtime(code: "E_CF_REQUIRED", message: PluginCF.encodeRequiredTarget(pluginID: id, url: r.url))
         }
         return pack(r, text)
     }

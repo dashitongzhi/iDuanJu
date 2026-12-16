@@ -39,15 +39,11 @@ final class SourceGate: ObservableObject {
     @Published private(set) var pinnedSearchSources: [String] = []
     /// Session-unlocked folder IDs for folders with `locked == true`.
     @Published private(set) var unlockedFolderIDs: Set<String> = []
-    /// User-configurable visibility for Home feature tabs (频道 / 漫画 / 小说 / 音乐 / TVBox) & MacCMS adapter.
+    /// User-configurable visibility for Home feature tabs (频道 / 漫画 / 小说 / 音乐).
     @Published private(set) var showChannelsTab: Bool
     @Published private(set) var showMangaTab: Bool
     @Published private(set) var showNovelTab: Bool
     @Published private(set) var showMusicTab: Bool
-    /// Bottom tab / iPad rail TVBox entry. Default ON for native 5-tab layout.
-    @Published private(set) var showTVBoxTab: Bool
-    /// Built-in MacCMS (苹果 CMS 采集站) adapter visibility. Default OFF (opt-in via 片源管理).
-    @Published private(set) var enableCMS: Bool
     /// Bumped after every state mutation so views observing `$revision` always read post-mutation values.
     @Published private(set) var revision = 0
     private let d = UserDefaults.standard
@@ -62,8 +58,6 @@ final class SourceGate: ObservableObject {
     private static let showMangaKey = "stv.home.showManga"
     private static let showNovelKey = "stv.home.showNovel"
     private static let showMusicKey = "stv.home.showMusic"
-    private static let showTVBoxKey = "stv.home.showTVBox"
-    private static let enableCMSKey = "stv.sources.enableCMS"
 
     private init() {
         let raw = d.stringArray(forKey: "stv.sources.enabled") ?? []
@@ -89,8 +83,6 @@ final class SourceGate: ObservableObject {
         showMangaTab = (d.object(forKey: Self.showMangaKey) as? Bool) ?? true
         showNovelTab = (d.object(forKey: Self.showNovelKey) as? Bool) ?? true
         showMusicTab = (d.object(forKey: Self.showMusicKey) as? Bool) ?? true
-        showTVBoxTab = (d.object(forKey: Self.showTVBoxKey) as? Bool) ?? true
-        enableCMS = (d.object(forKey: Self.enableCMSKey) as? Bool) ?? false
 
         let builtinSet = Set(Sites.builtinSites)
         let mapped = raw.compactMap(DramaSource.init(rawValue:)).map(\.canonical)
@@ -116,8 +108,6 @@ final class SourceGate: ObservableObject {
             d.set(true, forKey: "stv.sources.normalized_v3")
         }
         #if DEBUG
-        if ProcessInfo.processInfo.environment["STV_TAB"] == "1" { showTVBoxTab = true }
-        if ProcessInfo.processInfo.environment["STV_CMS_FIXTURE"] == "1" { enableCMS = true }
         // Simulator screenshot hook: STV_SOURCES=jable,missav enables those sites for this run.
         if let e = ProcessInfo.processInfo.environment["STV_SOURCES"], !e.isEmpty {
             enabled = Set(e.split(separator: ",").compactMap { DramaSource(rawValue: String($0)) })
@@ -129,11 +119,10 @@ final class SourceGate: ObservableObject {
     }
 
     /// Sites currently shown in 首页 / 搜索 / 继续观看.
-    /// Dynamic plugins & CMS sites already carry their own per-entry `enabled` switch in `PluginStore` / `CMSStore`
+    /// Dynamic plugins already carry their own per-entry `enabled` switch in `PluginStore`
     /// (`Sites.all` includes only enabled entries); adult entries additionally require the 18+ lock to be open.
     var visibleSites: [DramaSource] {
         Sites.all.filter { s in
-            if s.cmsKey != nil && !enableCMS { return false }
             if s.isDynamic { return !s.isAdult || unlocked }
             return unlocked && enabled.contains(s)
         }
@@ -142,28 +131,20 @@ final class SourceGate: ObservableObject {
         (huangguo ? 1 : 0)
             + enabled.intersection(Set(Sites.builtinSites)).count
             + PluginStore.videoSources().filter(\.isAdult).count
-            + (enableCMS ? CMSStore.sources().filter(\.isAdult).count : 0)
     }
     func isEnabled(_ s: DramaSource) -> Bool {
         let c = s.canonical
         if c == .hongguo { return true }
         if c == .huangguo { return huangguo }
         if let pid = c.pluginID { return PluginStore.snapshot(pid)?.enabled ?? false }
-        if let key = c.cmsKey { return enableCMS && (CMSStore.site(key)?.enabled ?? false) }
         return !c.isAdult || enabled.contains(c)
     }
     func isVisible(_ s: DramaSource) -> Bool {
         let c = s.canonical
-        // TVBox sites are switched on and off in their own config: only the adult lock applies here.
-        if c.isTVBox { return !c.isAdult || unlocked }
         if c == .huangguo { return showHuangguo }
         if let pid = c.pluginID {
             guard let rec = PluginStore.snapshot(pid), rec.enabled else { return false }
             return !rec.manifest.adult || unlocked
-        }
-        if let key = c.cmsKey {
-            guard enableCMS, let site = CMSStore.site(key), site.enabled else { return false }
-            return !site.adult || unlocked
         }
         return !c.isAdult || (unlocked && enabled.contains(c))
     }
@@ -185,15 +166,12 @@ final class SourceGate: ObservableObject {
     func setShowMangaTab(_ on: Bool) { showMangaTab = on; d.set(on, forKey: Self.showMangaKey); revision += 1 }
     func setShowNovelTab(_ on: Bool) { showNovelTab = on; d.set(on, forKey: Self.showNovelKey); revision += 1 }
     func setShowMusicTab(_ on: Bool) { showMusicTab = on; d.set(on, forKey: Self.showMusicKey); revision += 1 }
-    func setShowTVBoxTab(_ on: Bool) { showTVBoxTab = on; d.set(on, forKey: Self.showTVBoxKey); revision += 1 }
-    func setEnableCMS(_ on: Bool) { enableCMS = on; d.set(on, forKey: Self.enableCMSKey); revision += 1 }
 
     func set(_ s: DramaSource, on: Bool) {
         let c = s.canonical
         guard c.isAdult else { return }
         if c == .huangguo { setHuangguo(on); return }
         if let pid = c.pluginID { PluginStore.shared.setEnabled(pid, on); revision += 1; return }
-        if let key = c.cmsKey { CMSStore.shared.setEnabled(key, on); revision += 1; return }
         if on { enabled.insert(c) } else { enabled.remove(c) }
         d.set(enabled.map(\.rawValue).sorted(), forKey: "stv.sources.enabled")
         revision += 1
@@ -227,8 +205,6 @@ final class SourceGate: ObservableObject {
         showMangaTab = (d.object(forKey: Self.showMangaKey) as? Bool) ?? true
         showNovelTab = (d.object(forKey: Self.showNovelKey) as? Bool) ?? true
         showMusicTab = (d.object(forKey: Self.showMusicKey) as? Bool) ?? true
-        showTVBoxTab = (d.object(forKey: Self.showTVBoxKey) as? Bool) ?? false
-        enableCMS = (d.object(forKey: Self.enableCMSKey) as? Bool) ?? false
         revision += 1
     }
 

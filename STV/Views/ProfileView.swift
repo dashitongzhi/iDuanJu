@@ -321,15 +321,13 @@ private struct ProfileLinks: View {
     var refreshTick: Int = 0
     @ObservedObject private var gate = SourceGate.shared
     @ObservedObject private var plugins = PluginStore.shared
-    @ObservedObject private var cms = CMSStore.shared
-    @ObservedObject private var tvbox = TVBoxStore.shared
     /// Counts of stores that load from disk: read after the first frame instead of while 我的 is being built.
     @State private var counts = Counts()
     private struct Counts: Equatable { var channels: String?; var manga: String?; var music: String?; var downloads: String?; var plugins: String? }
 
     var body: some View {
-        let totalExt = plugins.visiblePlugins.count + cms.visibleSites.count
-        let enabledExt = plugins.visiblePlugins.filter(\.enabled).count + cms.visibleSites.filter(\.enabled).count
+        let totalExt = plugins.visiblePlugins.count
+        let enabledExt = plugins.visiblePlugins.filter(\.enabled).count
         let pluginsBadge = totalExt > 0 ? "已启用 \(enabledExt) / \(totalExt)" : nil
         let sourcesBadge = gate.lockEnabled && !gate.unlocked
             ? "已锁定"
@@ -346,14 +344,13 @@ private struct ProfileLinks: View {
                 DSLinkRow("红果账号同步", route: Route.hongguoAccount, icon: "arrow.triangle.2.circlepath", value: HGAccountSync.shared.active ? "已登录" : nil)
                 DSLinkRow("片源管理", route: Route.sources, icon: "square.stack.3d.down.right", value: sourcesBadge)
                 DSLinkRow("插件", route: Route.plugins, icon: "puzzlepiece.extension", value: pluginsBadge ?? counts.plugins)
-                DSLinkRow("TVBox 配置", route: Route.tvboxConfig, icon: "tv", value: tvbox.repos.isEmpty ? nil : "\(tvbox.repos.count) 个")
                 DSLinkRow("内容过滤词表", route: Route.contentFilter, icon: "line.3.horizontal.decrease.circle", value: ContentFilterStore.shared.isDefault ? nil : "已自定义")
                 DSLinkRow("开源许可", route: Route.licenses, icon: "doc.text")
             }
         }
         .task(id: "\(plugins.revision)|\(gate.revision)|\(gate.unlocked)|\(gate.adultManga)|\(gate.adultChannels)|\(refreshTick)") {
             await Task.yield()
-            let extCount = PluginStore.shared.visiblePlugins.count + (SourceGate.shared.enableCMS ? CMSStore.shared.visibleSites.count : 0)
+            let extCount = PluginStore.shared.visiblePlugins.count
             let loggedInCount = MusicStore.shared.sourcePrefs.filter { $0.customCookie?.isEmpty == false }.count
             let musicSrc = MusicStore.shared.enabledOnlineSources.count + MusicStore.shared.nasConfigs.count
             counts = Counts(channels: TGStore.shared.visibleChannels.isEmpty ? nil : "\(TGStore.shared.visibleChannels.count) 个",

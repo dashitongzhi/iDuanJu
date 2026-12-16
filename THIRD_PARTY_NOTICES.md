@@ -31,27 +31,12 @@ Pornhub / YouPorn / RedTube (mediaDefinitions) were cross-checked against its ex
   also bundled as `STV/Resources/Licenses/quickjs-ng-LICENSE.txt` and shown in 开源许可.
 - `idj_sandbox.c/.h` (eval-less sandbox wrapper, interrupt deadline, host bridge) is this app's own code.
 
-## CPython — PSF License 2.0 (iOS, optional Python runtime for TVBox Python spiders)
-- https://github.com/python/cpython 3.13.18 with the Apple-platform patches of BeeWare Python-Apple-support, downloaded at
-  build time as the unmodified release asset `Python-3.13-iOS-support.b18.tar.gz` of
-  https://github.com/beeware/Python-Apple-support (tag 3.13-b18, MIT build scripts; SHA-256 pinned in
-  `scripts/fetch-ios-python.sh`). Not in this repository; builds with `IDJ_PYTHON=0` do not contain it.
-- Shipped as `Frameworks/Python.framework`, one framework per extension module and `python/lib/stdlib.pyz`.
-  Changes: architectures thinned, symbols and install names stripped/rewritten, standard library trimmed and byte-compiled
-  (`scripts/embed-ios-python.sh`).
-- Statically included in the shipped binaries: Expat 2 (MIT), libffi 3.4.7 (MIT), mpdecimal 4.0.0 (BSD-2-Clause),
-  bzip2 1.0.8 (bzip2 license), liblzma / XZ Utils 5.6.4 (0BSD), HACL* (MIT), BLAKE2 (CC0), mimalloc (MIT), SipHash (MIT),
-  dtoa, Mersenne Twister and others named in the texts. zlib is the system library. OpenSSL is not shipped (`_ssl` and
-  `_hashlib` are left out; TLS goes through the app).
-- Texts: `STV/Resources/Licenses/CPython-LICENSE.txt` and `CPython-components.txt` (bundled, shown in 开源许可).
-- `Packages/PythonHost` and `PythonRuntime.swift` are this app's own code; they declare the parts of the C API they call.
-
 ## Rhino — Mozilla Public License 2.0
 - https://github.com/mozilla/rhino, version 1.7.15, unmodified Maven dependency `org.mozilla:rhino`.
 - Android book-source JavaScript evaluation runs interpreted, with a class shutter and explicit host bridge; no Java class or filesystem access is exposed to source scripts.
 - License: `STV/Resources/Licenses/Rhino-MPL-2.0.txt` (also bundled with Android). The shared Legado compatibility prelude is this project's own code.
 
-## TVBox engine (Android and the shared script runtime)
+## TVBox engine (Android script runtime)
 - The config, spider, live and proxy behaviour follows the publicly documented TVBox / CatVod interface; the Kotlin engine
   (`android/core/.../core/tvbox`), the Java host API (`android/app/src/main/java/com/github/catvod`), the JavaScript runtime
   (`shared/tvbox/js`, except crypto-js below) and the Python runtime (`shared/tvbox/py`) are this project's own code. Class and
@@ -83,7 +68,7 @@ Pornhub / YouPorn / RedTube (mediaDefinitions) were cross-checked against its ex
 ## Bundled plugin site references
 - manga18fx / komikindo / 18comic plugins (`STV/Resources/Plugins/*.idjplugin`) parse the sites' public HTML with the
   host CSS selector API; independent implementations.
-- 苹果 CMS v10 采集接口 (`?ac=list|detail`) adapter: independent implementation of the public API format.
+- Android / Desktop 苹果 CMS v10 采集接口 (`?ac=list|detail`) adapter: independent implementation of the public API format.
 
 ## AetherEngine — LGPL-3.0 with App Store / DRM Exception (player core, 1.5 build 2+)
 - https://github.com/superuser404notfound/AetherEngine — **tag 7.62.0** (commit a1d2cab8281cbf06f5f459b05dad4653ad12559f),

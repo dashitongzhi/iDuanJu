@@ -253,21 +253,20 @@ actor CoverStore {
     }
 
     private static func download(url: String, headers: [String: String], session: URLSession) async throws -> Data {
-        // TVBox covers may carry request headers (`url@Referer=…`) and raw characters.
-        let picture = TVBoxUrl.picture(url)
-        guard !url.isEmpty, var u = URL(string: picture.url) ?? TVBoxUrl.url(picture.url), u.scheme == "http" || u.scheme == "https" else {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, var u = URL(string: trimmed) ?? trimmed.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)), u.scheme == "http" || u.scheme == "https" else {
             throw ProviderError.invalid("empty cover")
         }
         // ATS: hongguo CDNs (fqnovelpic / douyinpic …) serve the same object over https.
         if u.scheme == "http", let h = u.host, h.hasSuffix("fqnovelpic.com") || h.hasSuffix("douyinpic.com") || h.hasSuffix("byteimg.com"),
-           let up = URL(string: "https" + picture.url.dropFirst(4)) { u = up }
+           let up = URL(string: "https" + trimmed.dropFirst(4)) { u = up }
         func fetch(_ targetStr: String, _ targetURL: URL) async throws -> Data {
             var req = URLRequest(url: targetURL)
             // Some cover CDNs stall on HTTP/3; ask for HTTP/2 instead.
             req.assumesHTTP3Capable = false
             req.setValue(HuangguoClient.userAgent, forHTTPHeaderField: "User-Agent")
             let kind = CoverCrypto.kind(for: targetStr)
-            var hdrs = CoverHeaders.for(url: targetStr).merging(picture.headers) { _, given in given }.merging(headers) { _, given in given }
+            var hdrs = CoverHeaders.for(url: targetStr).merging(headers) { _, given in given }
             if kind == .legacyXOR {
                 hdrs["Referer"] = hdrs["Referer"] ?? HuangguoClient.frontendURL + "/"
                 hdrs["Origin"] = hdrs["Origin"] ?? HuangguoClient.frontendURL

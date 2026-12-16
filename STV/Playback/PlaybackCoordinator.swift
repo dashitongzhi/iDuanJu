@@ -251,7 +251,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     private var openedContainer: MediaContainer?
     /// Where a file stopped long before its end.
     private var earlyEnd: (index: Int, at: Double)?
-    private var nextPrepared = false
     /// A seek in flight: ticks keep showing the target until the core gets there, so the knob never jumps back.
     private var seekHold: (target: Double, until: CFTimeInterval, hardUntil: CFTimeInterval)?
     /// Serialized seek loop so rapid scrubber taps coalesce cleanly instead of firing overlapping core seeks.
@@ -735,7 +734,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     /// Fires before the foreground frame is composited so the inline player never flashes the PiP placeholder pill.
     func willEnterForeground() {
         LocalHLSProxy.shared.ensureListeningAsync()
-        if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
         engine.setBackgroundAudioOnly(false)
         if pip?.isPictureInPictureActive == true || pipActive {
             continuePiP = false
@@ -748,7 +746,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
     func didBecomeActive() {
         clockAnchor = nil
         LocalHLSProxy.shared.ensureListeningAsync()
-        if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
         let resumeFromBackground = pausedByBackground
         pausedByBackground = false
         guard backgrounded else { return }
@@ -919,7 +916,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         surfaceRecoveryAttempted = false
         openedSource = nil
         openedContainer = nil
-        nextPrepared = false
         if (attempts[i]?.failures ?? 0) == 0 { openedAt = Date() }
         seekHold = nil
         if let r = readyIndex, heldFrame == nil, let img = Self.snapshot(engine.surface) { heldFrame = (img, r) }
@@ -1251,8 +1247,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 } else {
                     _ = try? await self.prepare(target)
                 }
-            } else if !self.series.source.isTVBox, self.episodes.indices.contains(i + 1) {
-                // TVBox waits until the end is near (`tick`): resolving may need a hidden browser
+            } else if self.episodes.indices.contains(i + 1) {
                 _ = try? await self.prepare(i + 1)
             }
         }
@@ -1365,7 +1360,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 return false
             }()
             if connError || staleLocalHLS {
-                if series.source.isTVBox { TVBoxRuntime.ensureProxyAliveAsync() }
                 if case .direct(let u) = src, LocalHLSProxy.token(of: u.absoluteString) != nil {
                     _ = LocalHLSProxy.shared.ensureListening()
                     if let tok = prefetchTokens.removeValue(forKey: i) { LocalHLSProxy.shared.release(tok) }
@@ -1404,7 +1398,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             // If a spider/source tagged an extensionless URL as HLS but the HLS proxy failed (e.g. upstream
             // actually returned MP4/FLV), drop the stale HLS format hint so direct playback sniffs the real media.
             if var cur = chosen[i], MediaContainer.from(mime: cur.format) == .hls,
-               let rawURL = URL(string: cur.url) ?? TVBoxUrl.url(cur.url),
+               let rawURL = URL(string: cur.url),
                MediaContainer.from(url: rawURL) != .hls {
                 cur.format = nil
                 chosen[i] = cur
@@ -1489,6 +1483,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
 
     /// 重试 from the error card: start over with everything allowed again.
     func retry(_ i: Int) {
+        CFSolver.shared.resetCooldown()
+        if let pid = series.source.pluginID { PluginVerifyHost.shared.clearCooldown(for: pid) }
         attempts[i] = nil
         bypassProxy.remove(i)
         prepared[i] = nil
@@ -1592,15 +1588,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 }
                 guard let u = URL(string: s.url) else { throw ProviderError.invalid(s.url) }
                 return .remote(u, s.headers)
-            case _ where series.source.isTVBox:
-                // Any container, any host, often token-bound to one connection: only 点播 HLS goes through the proxy
-                // (ad filter, pre-buffer); everything else is opened directly by whichever core handles it.
-                try await LanPolicy.check(s.url, lan: s.lan)
-                guard let u = URL(string: s.url) ?? TVBoxUrl.url(s.url) else { throw ProviderError.invalid(s.url) }
-                if !bypass, series.source.tvboxLiveUID == nil, s.key.isEmpty, MediaContainer.of(u, stream: s) == .hls {
-                    if let proxied = await self?.prebuffered(s, budget: BufferSettings.budget(for: series.source), index: i) { return proxied }
-                }
-                return .remote(u, s.headers)
             case .mp4Clear, .hls, .hlsAES:
                 if s.kind == .mp4Clear, !series.source.isLongVideo,
                    let f = EpisodePlaybackLoader.cachedFile(vid: ep.vid, stream: s) {
@@ -1666,7 +1653,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         let direct = prefersDirectSource
         let keyData = s.key.isEmpty ? nil : Bytes.fromHex(s.key).map { Data($0) }
         switch s.kind {
-        case _ where series.source.isTVBox: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, lan: s.lan, direct: direct)
         case .hls: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, inlineManifest: s.hlsManifest, direct: direct)
         case .hlsAES: proxied = LocalHLSProxy.shared.playlistURL(s.url, headers: s.headers, strip: false, budget: budget, hlsKey: keyData, inlineManifest: s.hlsManifest, direct: direct)
         case .mp4Clear: proxied = LocalHLSProxy.shared.mp4URL(s.url, headers: s.headers, budget: budget, direct: direct)
@@ -1986,10 +1972,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         // a minute without trouble earns a fresh failure budget
         if hasFirstFrame, !stopped, !waiting { steady += 0.25 }
         if steady >= 60, let i = readyIndex, attempts[i] != nil { attempts[i] = nil }
-        if hasFirstFrame, !nextPrepared, autoNext, series.source.tvboxUID != nil, d.isFinite, d > 0, d - t <= 60, let i = readyIndex, episodes.indices.contains(i + 1) {
-            nextPrepared = true
-            Task { [weak self] in _ = try? await self?.prepare(i + 1) }
-        }
         let sub = engine.subtitleText ?? externalSubtitles.text(at: shown)
         if sub != telemetry.subtitle { telemetry.subtitle = sub }
         if Date().timeIntervalSince(lastTech) > 2, let i = readyIndex {

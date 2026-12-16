@@ -70,13 +70,13 @@ android {
     sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/idj-assets"))
     sourceSets["main"].java.srcDir(if (withPython) "src/python/java" else "src/nopython/java")
 }
-// The script runtimes are shared with iOS (shared/tvbox); ios_site is the iOS-only replacement for the pip packages below.
+// Android TVBox scripts remain in shared/tvbox.
 val copyTVBoxScripts by tasks.registering(Sync::class) {
     from(rootProject.file("../shared/tvbox/js"))
     into(layout.buildDirectory.dir("generated/idj-assets/tvbox/js"))
 }
 val copyTVBoxPython by tasks.registering(Sync::class) {
-    from(rootProject.file("../shared/tvbox/py")) { exclude("ios_site/**", "**/__pycache__/**") }
+    from(rootProject.file("../shared/tvbox/py")) { exclude("**/__pycache__/**") }
     from("src/python/py")
     into(layout.buildDirectory.dir("generated/tvbox-py"))
 }

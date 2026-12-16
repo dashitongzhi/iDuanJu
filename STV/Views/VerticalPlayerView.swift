@@ -3,6 +3,24 @@ import AVFoundation
 import AVKit
 import UIKit
 
+/// Governs passive episode-switch OSD toasts so switches never flash the progress bar or center episode pill.
+enum EpisodeSwitchOverlayPolicy {
+    static func shouldShowEpisodeToast(
+        isIOS18OrNewer: Bool,
+        isLive: Bool,
+        isChannelList: Bool,
+        isAutoAdvance: Bool,
+        hideEpisodeToast: Bool
+    ) -> Bool {
+        if hideEpisodeToast { return false }
+        if isChannelList { return true }
+        if isLive || isAutoAdvance { return false }
+        return !isIOS18OrNewer
+    }
+
+    static let revealChromeOnEpisodeToast = false
+}
+
 /// Route entry. Hosts one `PlayerScreen` per series so switching season (多季) rebuilds the coordinator cleanly.
 struct VerticalPlayerView: View {
     let series: HGSeries
@@ -352,13 +370,23 @@ struct PlayerScreen: View {
             if speedMode { endSpeedMode() }
             if let new, co.channelList, co.episodes.indices.contains(new) {
                 LiveHooks.remember(co.episodes[new], in: series)
-                if !hideEpisodeToast { showOSD("\(new + 1)  \(co.episodes[new].title)") }
+                if EpisodeSwitchOverlayPolicy.shouldShowEpisodeToast(
+                    isIOS18OrNewer: true,
+                    isLive: co.isLive,
+                    isChannelList: true,
+                    isAutoAdvance: co.lastAdvanceWasAuto,
+                    hideEpisodeToast: hideEpisodeToast
+                ) {
+                    showOSD("\(new + 1)  \(co.episodes[new].title)", revealChrome: EpisodeSwitchOverlayPolicy.revealChromeOnEpisodeToast)
+                }
                 return
             }
             if new != nil {
                 centerSuppressed = true
                 if co.lastAdvanceWasAuto {
-                    withAnimation(.easeOut(duration: 0.2)) { showChrome = false }
+                    if showChrome {
+                        withAnimation(.easeOut(duration: 0.2)) { showChrome = false }
+                    }
                 } else if showChrome {
                     rearmAutoHide()
                 }
@@ -392,7 +420,12 @@ struct PlayerScreen: View {
         }
         
         .compatOnChange(of: landscape) { l in if !l { locked = false }; panel = nil }
-        .sheet(item: $verifyTarget) { t in SiteVerifySheet(target: t) { if let c = co.current { co.activate(c) } } }
+        .sheet(item: $verifyTarget) { t in
+            SiteVerifySheet(target: t) {
+                if let pid = t.source.pluginID { PluginVerifyHost.shared.clearCooldown(for: pid) }
+                if let c = co.current { co.activate(c) }
+            }
+        }
         .stvLocalColorScheme(.dark)
     }
 
@@ -770,7 +803,7 @@ struct PlayerScreen: View {
                             .opacity(panel != nil ? 0.35 : 1)
                             .allowsHitTesting(interactive)
                     } else {
-                        PlayerTimelineV3(co: co, scrubbing: $scrubbing, onInteract: flashChrome).id(i)
+                        PlayerTimelineV3(co: co, scrubbing: $scrubbing, onInteract: flashChrome)
                             .opacity(panel != nil ? 0.35 : 1)
                             .shadow(color: .black.opacity(chrome ? 0 : 0.6), radius: 2)
                             .allowsHitTesting(interactive && co.readyIndex == i)
@@ -936,7 +969,7 @@ struct PlayerScreen: View {
             if let i = co.current, co.episodes.indices.contains(i) {
                 VStack(spacing: 12) {
                     if !co.isLive {
-                        PlayerTimelineV3(co: co, scrubbing: $scrubbing, onInteract: flashChrome).id(i)
+                        PlayerTimelineV3(co: co, scrubbing: $scrubbing, onInteract: flashChrome)
                             .opacity(panel != nil ? 0.35 : 1)
                             .shadow(color: .black.opacity(chrome ? 0 : 0.6), radius: 2)
                             .allowsHitTesting(interactive && co.readyIndex == i)
@@ -974,7 +1007,6 @@ struct PlayerScreen: View {
         let e = co.episodes[i]
         let epNum = displayEp(i)
         if suppliedDetail != nil { return "第 \(e.ep) 章 · " + e.title }
-        if series.source.isTVBox { return [lineName, e.title].filter { !$0.isEmpty }.joined(separator: " · ") }
         if longForm {
             return co.episodes.count > 1 ? "S1:E\(epNum)" + (e.title.isEmpty ? "" : " · " + e.title) : (series.subtitle ?? Fmt.meta(series))
         }
@@ -1094,11 +1126,6 @@ struct PlayerScreen: View {
             rest = [co.replay == nil ? "" : e.title, e.page ?? "", liveSourceLabel(i)].filter { !$0.isEmpty }.joined(separator: " · ")
         } else if suppliedDetail != nil {
             line = ""; strong = "第\(e.ep)章"; rest = " · " + e.title
-        } else if series.source.isTVBox {
-            source = series.source.label
-            line = lineName.isEmpty ? "" : lineName + " · "
-            strong = e.title.isEmpty ? "第\(epNum)集" : e.title
-            rest = co.episodes.count > 1 ? " / 共\(co.episodes.count)集" : ""
         } else if longList {
             if co.episodes.count > 1 { line = ""; strong = "S1:E\(epNum)"; rest = e.title.isEmpty ? "" : " · " + e.title }
             else { line = series.subtitle ?? Fmt.meta(series); strong = ""; rest = "" }
@@ -1272,7 +1299,7 @@ struct PlayerScreen: View {
         case .quality:
             ScrollView {
                 QualityPopover(streams: co.streams[i] ?? [], chosen: co.chosen[i], sources: sourceRows,
-                               streamsTitle: co.isLive ? "线路" : series.source.isTVBox ? "画质" : longForm ? series.source.streamSectionTitle : "画质",
+                               streamsTitle: co.isLive ? "线路" : longForm ? series.source.streamSectionTitle : "画质",
                                lines: co.lines, lineIndex: co.lineIndex,
                                onLine: { idx in co.selectLine(idx); closePanel() }) { s in
                     co.choose(s, for: i); closePanel()
@@ -1305,7 +1332,7 @@ struct PlayerScreen: View {
             } else {
                 EpisodesPopover(episodes: co.episodes, current: i,
                                 seasons: seasonChips, currentSeason: series.seriesId,
-                                style: series.source.isTVBox || (co.lines.count > 1) ? .titles : (longForm ? .rows : .numbers),
+                                style: (co.lines.count > 1) ? .titles : (longForm ? .rows : .numbers),
                                 lines: co.lines, lineIndex: co.lineIndex,
                                 dateLine: series.onlineTime > 0 ? Self.date(series.onlineTime) : nil,
                                 onPick: { idx in closePanel(); co.select(idx) },
@@ -1393,9 +1420,9 @@ struct PlayerScreen: View {
         else { co.togglePause(); flashChrome() }
     }
 
-    private func showOSD(_ text: String) {
+    private func showOSD(_ text: String, revealChrome: Bool = true) {
         withAnimation(.easeOut(duration: 0.15)) { osd = text }
-        flashChrome()
+        if revealChrome { flashChrome() }
         Task {
             try? await Task.sleep(for: .seconds(1.4))
             if osd == text { withAnimation(.easeIn(duration: 0.25)) { osd = nil } }
@@ -1490,7 +1517,7 @@ struct PlayerScreen: View {
         do {
             let d: HGSeriesDetail
             // the list may be refreshed between the tap and here
-            let picked = startIndex.flatMap { i in series.source.tvboxLiveUID.flatMap { TVBoxStore.engine.listedChannel($0, i) } }
+            let picked: ChannelKey? = nil
             if let suppliedDetail { d = suppliedDetail } else { d = try await Catalog.detail(series) }
             try Task.checkCancellation()
             loadError = nil
@@ -1507,7 +1534,7 @@ struct PlayerScreen: View {
             co.adoptPreferredLine()
             co.select(min(start, max(0, co.episodes.count - 1)))
             flashChrome()
-            if suppliedDetail == nil, !series.source.isTVBox { seasons = await SeasonStore.seasons(for: d, series: series) }
+            if suppliedDetail == nil { seasons = await SeasonStore.seasons(for: d, series: series) }
         } catch { if !Task.isCancelled { loadError = error } }
     }
 
