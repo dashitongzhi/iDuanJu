@@ -37,6 +37,8 @@ final class LocalHLSProxy: @unchecked Sendable {
         /// Optional inline pre-resolved HLS playlist text for the root upstream URL.
         var inlineManifest: String? = nil
         var rootUpstream: String? = nil
+        /// Materialized `data:` sub-playlists referenced inside a master/inline manifest, keyed by short ID.
+        var inlineSubPlaylists: [String: InlineSubPlaylist] = [:]
         /// Set automatically when upstream playlist/segments use PNG `roUd` wrapping.
         var unwrapPNG: Bool = false
         /// MP4 chunk size (CENC uses small chunks so the header and first frames arrive fast on slow links).
@@ -47,6 +49,11 @@ final class LocalHLSProxy: @unchecked Sendable {
         var direct: Bool = false
         /// Insertion order for bounded FIFO eviction (never wipes active routes wholesale).
         var seq: UInt64 = 0
+    }
+    struct InlineSubPlaylist {
+        let text: String
+        let base: URL
+        let isSubtitle: Bool
     }
     static let shared = LocalHLSProxy()
 
@@ -557,13 +564,27 @@ final class LocalHLSProxy: @unchecked Sendable {
             guard let key = route(segs[0])?.hlsKey else { return reply(c, 404, "text/plain", Data(), head: isHead) }
             return reply(c, 200, "application/octet-stream", key, head: isHead)
         }
-        let encodedUpstream: String? = {
-            guard comps.count == 2 else { return nil }
-            for pair in comps[1].split(separator: "&") where pair.hasPrefix("u=") {
-                return String(pair.dropFirst(2))
+        let query = comps.count == 2 ? comps[1] : nil
+        if segs.count == 2, segs[1] == "p.m3u8", let inlineID = Self.queryValue("d", in: query) {
+            guard let rt = route(segs[0]), let entry = rt.inlineSubPlaylists[inlineID] else {
+                return reply(c, 404, "text/plain", Data(), head: isHead)
             }
-            return nil
-        }()
+            if let root = rt.rootUpstream {
+                do { try await LanPolicy.check(root, lan: rt.lan) } catch { return reply(c, 403, "text/plain", Data(error.localizedDescription.utf8), head: isHead) }
+            }
+            let activePort = locked { port != 0 ? port : preferredPort }
+            let original = (rt.guardedNet != nil || entry.isSubtitle) ? entry.text : HLSAdFilter.apply(entry.text, base: entry.base)
+            do {
+                if !entry.isSubtitle, let pf = rt.prefetcher, let units = HLSMedia.parse(original, base: entry.base), units.allSatisfy({ $0.range == nil }), await permitted(units, rt.lan) {
+                    pf.setUnits(units)
+                }
+                let text = try rewriteAndStore(original, base: entry.base, token: segs[0], activePort: activePort, route: rt, isSubtitlePlaylist: entry.isSubtitle)
+                return reply(c, 200, "application/vnd.apple.mpegurl", Data(text.utf8), head: isHead)
+            } catch {
+                return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
+            }
+        }
+        let encodedUpstream = Self.queryValue("u", in: query)
         guard segs.count == 2, let encodedUpstream,
               let upstream = Self.unb64(encodedUpstream), let url = URL(string: upstream) ?? upstream.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)),
               url.scheme == "https" || url.scheme == "http" else { return reply(c, 404, "text/plain", Data(), head: isHead) }
@@ -582,7 +603,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                 if let pf = rt.prefetcher, let units = HLSMedia.parse(original, base: url), units.allSatisfy({ $0.range == nil }), await permitted(units, lan) {
                     pf.setUnits(units)
                 }
-                let text = try rewrite(original, base: url, token: segs[0], activePort: activePort, guarded: rt.guardedNet != nil, hasStaticKey: rt.hlsKey != nil)
+                let text = try rewriteAndStore(original, base: url, token: segs[0], activePort: activePort, route: rt)
                 return reply(c, 200, "application/vnd.apple.mpegurl", Data(text.utf8), head: isHead)
             } catch {
                 return reply(c, Self.status(error), "text/plain", Data(error.localizedDescription.utf8), head: isHead)
@@ -653,7 +674,7 @@ final class LocalHLSProxy: @unchecked Sendable {
                     return reply(c, 502, "text/plain", Data("upstream did not return a valid HLS playlist".utf8), head: isHead)
                 }
                 let original = rt.guardedNet != nil ? rawPlaylist : HLSAdFilter.apply(rawPlaylist, base: final)
-                let text = try rewrite(original, base: final, token: segs[0], activePort: activePort, guarded: rt.guardedNet != nil, hasStaticKey: rt.hlsKey != nil)
+                let text = try rewriteAndStore(original, base: final, token: segs[0], activePort: activePort, route: rt)
                 reply(c, 200, "application/vnd.apple.mpegurl", Data(text.utf8), head: isHead)
                 let keyURL = (rt.guardedNet == nil && rt.hlsKey == nil) ? Self.firstKeyURL(in: original, base: final) : nil
                 let shouldPrefetch = !Self.isPNG(d) && rt.prefetcher != nil
@@ -1081,9 +1102,80 @@ final class LocalHLSProxy: @unchecked Sendable {
 
     private static let uriAttrRegex = try? NSRegularExpression(pattern: #"URI\s*=\s*"([^"]+)""#, options: .caseInsensitive)
 
-    private func rewrite(_ pl: String, base: URL, token: String, activePort: UInt16, guarded: Bool = false, hasStaticKey: Bool = false) throws -> String {
-        func local(_ raw: String, _ kind: String) -> String {
-            if raw.lowercased().hasPrefix("data:") { return raw }
+    private static func queryValue(_ name: String, in query: String?) -> String? {
+        guard let query else { return nil }
+        let prefix = name + "="
+        for pair in query.split(separator: "&") where pair.hasPrefix(prefix) {
+            return String(pair.dropFirst(prefix.count))
+        }
+        return nil
+    }
+
+    private func storeInlineSubPlaylists(_ items: [String: InlineSubPlaylist], token: String) {
+        guard !items.isEmpty else { return }
+        lock.lock()
+        if var cur = routes[token] {
+            for (k, v) in items where cur.inlineSubPlaylists.count < 64 || cur.inlineSubPlaylists[k] != nil {
+                cur.inlineSubPlaylists[k] = v
+            }
+            routes[token] = cur
+        }
+        lock.unlock()
+    }
+
+    private func rewriteAndStore(
+        _ original: String,
+        base: URL,
+        token: String,
+        activePort: UInt16,
+        route: Route,
+        isSubtitlePlaylist: Bool = false
+    ) throws -> String {
+        var subPlaylists: [String: InlineSubPlaylist] = [:]
+        let text = try rewrite(
+            original,
+            base: base,
+            token: token,
+            activePort: activePort,
+            guarded: route.guardedNet != nil,
+            hasStaticKey: route.hlsKey != nil,
+            isSubtitlePlaylist: isSubtitlePlaylist,
+            inlineSubPlaylists: &subPlaylists
+        )
+        storeInlineSubPlaylists(subPlaylists, token: token)
+        return text
+    }
+
+    /// Decodes a `data:` URI carrying an embedded HLS playlist so nested playlists longer than FFmpeg's
+    /// 4 KB `MAX_URL_SIZE` can be served over loopback HTTP without truncation and participate in proxy routing.
+    static func decodeDataPlaylist(_ raw: String) -> String? {
+        guard raw.lowercased().hasPrefix("data:"),
+              let comma = raw.firstIndex(of: ",") else { return nil }
+        let metaStart = raw.index(raw.startIndex, offsetBy: 5)
+        let meta = raw[metaStart..<comma].lowercased()
+        let payload = String(raw[raw.index(after: comma)...])
+        let isBase64 = meta.split(separator: ";").contains { $0.trimmingCharacters(in: .whitespaces) == "base64" }
+        let text: String?
+        if isBase64 {
+            let cleaned = payload.removingPercentEncoding ?? payload
+            text = Data(base64Encoded: cleaned, options: .ignoreUnknownCharacters).map { String(decoding: $0, as: UTF8.self) }
+        } else {
+            text = payload.removingPercentEncoding ?? payload
+        }
+        guard let text, text.utf8.count <= (2 << 20), isValidPlaylist(text) else { return nil }
+        return text
+    }
+
+    private func rewrite(_ pl: String, base: URL, token: String, activePort: UInt16, guarded: Bool = false, hasStaticKey: Bool = false, isSubtitlePlaylist: Bool = false, inlineSubPlaylists: inout [String: InlineSubPlaylist]) throws -> String {
+        func local(_ raw: String, _ kind: String, isSubtitle: Bool = false) -> String {
+            if raw.lowercased().hasPrefix("data:") {
+                if kind == "p.m3u8", let decoded = Self.decodeDataPlaylist(raw) {
+                    let id = PrefetchStore.key((isSubtitle ? "sub:" : "pl:") + raw)
+                    inlineSubPlaylists[id] = InlineSubPlaylist(text: decoded, base: base, isSubtitle: isSubtitle)
+                    return "http://127.0.0.1:\(activePort)/\(token)/p.m3u8?d=\(id)"
+                }
+                return raw
+            }
             guard let u = URL(string: raw, relativeTo: base)?.absoluteURL else { return raw }
             return "http://127.0.0.1:\(activePort)/\(token)/\(kind)?u=\(Self.b64(u.absoluteString))"
         }
@@ -1101,22 +1193,25 @@ final class LocalHLSProxy: @unchecked Sendable {
             if guarded && line.hasPrefix("#") && line.range(of:"URI\\s*=",options:[.regularExpression,.caseInsensitive]) != nil {
                 let supported=["#EXT-X-KEY:","#EXT-X-MAP:","#EXT-X-MEDIA:","#EXT-X-I-FRAME-STREAM-INF:","#EXT-X-SESSION-KEY:","#EXT-X-PRELOAD-HINT:","#EXT-X-RENDITION-REPORT:"]
                 guard supported.contains(where:up.hasPrefix),let regex=Self.uriAttrRegex,let match=regex.firstMatch(in:line,range:NSRange(line.startIndex...,in:line)),let range=Range(match.range(at:1),in:line) else{throw LegadoError.rule("安全播放不支持此含外部资源的 HLS 标签")}
+                let isMediaSub = up.hasPrefix("#EXT-X-MEDIA:") && up.contains("TYPE=SUBTITLES")
                 let kind=(up.hasPrefix("#EXT-X-MEDIA:") || up.hasPrefix("#EXT-X-I-FRAME") || up.hasPrefix("#EXT-X-RENDITION-REPORT:")) ? "p.m3u8" : "r"
-                return line.replacingCharacters(in:range,with:local(String(line[range]),kind))
+                return line.replacingCharacters(in:range,with:local(String(line[range]),kind,isSubtitle:isMediaSub))
             }
             if up.hasPrefix("#EXT-X-STREAM-INF") { expectPlaylist = true; return line }
             if up.hasPrefix("#EXT-X-KEY") || up.hasPrefix("#EXT-X-MAP") || up.hasPrefix("#EXT-X-MEDIA") || up.hasPrefix("#EXT-X-I-FRAME-STREAM-INF") {
                 if up.hasPrefix("#EXT-X-KEY"), hasStaticKey {
                     return replaceURI(in: line) { _ in "http://127.0.0.1:\(activePort)/\(token)/k.key" }
                 }
+                let isMediaSub = up.hasPrefix("#EXT-X-MEDIA") && up.contains("TYPE=SUBTITLES")
                 let kind = up.hasPrefix("#EXT-X-MEDIA") || up.hasPrefix("#EXT-X-I-FRAME") ? "p.m3u8" : "r"
-                return replaceURI(in: line) { local($0, kind) }
+                return replaceURI(in: line) { local($0, kind, isSubtitle: isMediaSub) }
             }
             if line.isEmpty || line.hasPrefix("#") { return line }
             defer { expectPlaylist = false }
             let resolvedPath = (URL(string: line, relativeTo: base)?.path ?? line).lowercased()
             let isPlaylist = expectPlaylist || resolvedPath.hasSuffix(".m3u8") || resolvedPath.hasSuffix(".m3u")
-            return local(line, isPlaylist ? "p.m3u8" : "s.ts")
+            let isSubSeg = !isPlaylist && (isSubtitlePlaylist || [".vtt", ".webvtt", ".srt", ".ass", ".ssa", ".ttml"].contains { resolvedPath.hasSuffix($0) })
+            return local(line, isPlaylist ? "p.m3u8" : (isSubSeg ? "r" : "s.ts"))
         }.joined(separator: "\n")
     }
 

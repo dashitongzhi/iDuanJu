@@ -243,4 +243,65 @@ final class PlaybackInputTests: XCTestCase {
         XCTAssertEqual((headResp as? HTTPURLResponse)?.statusCode, 200)
         XCTAssertTrue(headData.isEmpty)
     }
+
+    func testPlaylistRewriteMaterializesLongDataSubPlaylistsAndRoutesSubtitlesAsResources() async throws {
+        XCTAssertNil(LocalHLSProxy.decodeDataPlaylist("data:text/plain,not-a-playlist"))
+        XCTAssertEqual(
+            LocalHLSProxy.decodeDataPlaylist("data:application/vnd.apple.mpegurl,#EXTM3U%0A#EXTINF:4,%0Aseg.ts%0A#EXT-X-ENDLIST"),
+            "#EXTM3U\n#EXTINF:4,\nseg.ts\n#EXT-X-ENDLIST"
+        )
+
+        let vttBody = Data("WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n你好\n".utf8)
+        let vttUpstream = try upstream(vttBody)
+        let subPlaylist = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n\(vttUpstream)\n#EXT-X-ENDLIST\n"
+        let subDataURI = "data:application/vnd.apple.mpegurl;base64," + Data(subPlaylist.utf8).base64EncodedString()
+
+        let segUpstream = try upstream(Data([0x47, 0x00, 0x00, 0x10]))
+        let variantLines = (0..<80).map { idx in
+            "#EXTINF:10.0,\n\(segUpstream)?token=\(String(repeating: "t", count: 40))&\(idx)"
+        }
+        let longVariant = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n" + variantLines.joined(separator: "\n") + "\n#EXT-X-ENDLIST\n"
+        let varDataURI = "data:application/vnd.apple.mpegurl;base64," + Data(longVariant.utf8).base64EncodedString()
+        XCTAssertGreaterThan(varDataURI.count, 4096)
+
+        let master = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="繁體中文",DEFAULT=YES,LANGUAGE="zh-Hant",URI="\(subDataURI)"
+        #EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080,SUBTITLES="subs"
+        \(varDataURI)
+        """
+        let proxy = LocalHLSProxy()
+        let rootURL = try XCTUnwrap(proxy.playlistURL("https://cdn.example.com/master.m3u8", headers: [:], strip: false, budget: 4 * 1_048_576, inlineManifest: master))
+        let token = try XCTUnwrap(LocalHLSProxy.token(of: rootURL))
+        defer { proxy.release(token) }
+
+        let (hMaster, dMaster) = try await get(rootURL)
+        XCTAssertEqual(hMaster.statusCode, 200)
+        let rewrittenMaster = String(decoding: dMaster, as: UTF8.self)
+        XCTAssertFalse(rewrittenMaster.contains("data:application/vnd.apple.mpegurl"))
+
+        let lines = rewrittenMaster.split(separator: "\n").map(String.init)
+        let subLine = try XCTUnwrap(lines.first { $0.hasPrefix("#EXT-X-MEDIA:") })
+        let subRange = try XCTUnwrap(subLine.range(of: #"http://127\.0\.0\.1:\d+/[^"]+"#, options: .regularExpression))
+        let proxiedSubURL = String(subLine[subRange])
+        let proxiedVarURL = try XCTUnwrap(lines.last { $0.hasPrefix("http://127.0.0.1:") })
+        XCTAssertLessThan(proxiedVarURL.count, 256)
+
+        let (hVar, dVar) = try await get(proxiedVarURL)
+        XCTAssertEqual(hVar.statusCode, 200)
+        let rewrittenVar = String(decoding: dVar, as: UTF8.self)
+        let segLines = rewrittenVar.split(separator: "\n").filter { $0.hasPrefix("http://127.0.0.1:") && $0.contains("/s.ts?") }
+        XCTAssertEqual(segLines.count, 80)
+
+        let (hSub, dSub) = try await get(proxiedSubURL)
+        XCTAssertEqual(hSub.statusCode, 200)
+        let rewrittenSub = String(decoding: dSub, as: UTF8.self)
+        let vttProxiedURL = try XCTUnwrap(rewrittenSub.split(separator: "\n").map(String.init).first { $0.contains("/r?") })
+        XCTAssertFalse(rewrittenSub.contains("/s.ts?"))
+
+        let (hVtt, dVtt) = try await get(vttProxiedURL)
+        XCTAssertEqual(hVtt.statusCode, 200)
+        XCTAssertEqual(dVtt, vttBody)
+    }
 }
