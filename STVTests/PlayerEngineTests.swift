@@ -3,6 +3,14 @@ import XCTest
 @testable import STV
 
 final class PlayerEngineTests: XCTestCase {
+    func testRecoveryPositionAcrossFailedLoads() {
+        let position = PlaybackCoordinator.recoveryPosition
+        XCTAssertEqual(position(true, nil, 34.2, 34, 0), 34.2)
+        XCTAssertEqual(position(true, nil, 0, 34, 0), 34)
+        XCTAssertEqual(position(false, nil, 5, 0, 34), 34)
+        XCTAssertEqual(position(true, 12, 34, 34, 0), 12)
+    }
+
     func testMPVInputRouting() throws {
         let file = URL(fileURLWithPath: "/tmp/a.mp4")
         guard case .url(let u, _, false)? = MPVPlayerEngine.input(for: .file(file)) else { return XCTFail() }

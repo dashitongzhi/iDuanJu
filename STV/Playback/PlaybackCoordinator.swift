@@ -566,6 +566,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             PlayLinePrefs.set(lines[index].id, for: series)
         }
         if hasFirstFrame, !isLive { carryPosition = (next, seekHold?.target ?? engine.currentTime) }
+        else if automatic, carryPosition?.index == i { carryPosition?.index = next }
         readyIndex = nil
         hasFirstFrame = false
         tasks.values.forEach { $0.cancel() }
@@ -912,6 +913,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         hasFirstFrame = false
         waitingForMedia = wantsPlayback
         steady = 0
+        startPosition = 0
         blackScreenSeconds = 0
         surfaceRecoveryAttempted = false
         openedSource = nil
@@ -991,7 +993,7 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                 var start: Double?
                 if !channelList, let p = LibraryStore.shared.progress(for: series), p.resumeIndex(in: episodes) == i, p.seconds > 3,
                    p.duration <= 0 || p.seconds < p.duration - 5 { start = p.seconds }
-                if let c = carryPosition, c.index == i, c.seconds > 1 { start = c.seconds }
+                if let c = carryPosition, c.index == i, c.seconds > 0.05 { start = c.seconds }
                 carryPosition = nil
                 startPosition = start ?? 0
                 // Resuming: buffer from the resume point, not from the start of the file.
@@ -1330,11 +1332,23 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
         if engineKind != next.kind { engineKind = next.kind }
     }
 
+    // A failed core may already have reset its clock. Before first frame it may still report the previous item.
+    nonisolated static func recoveryPosition(rendered: Bool, target: Double?, current: Double, sampled: Double, start: Double) -> Double {
+        if let target { return target }
+        guard rendered else { return start }
+        return current.isFinite && current > 0 ? current : sampled
+    }
+
     /// Fallback ladder: the other core on the same source → a fresh address → straight from the CDN (loopback-proxied source,
     /// fresh resolve) → next stream (画质 / 播放源) → next 线路 → error with the code. A stall skips the core swap: a source
     /// that sends nothing to one core sends nothing to the other.
     func playbackFailed(_ i: Int, src: Source, container: MediaContainer, engine kind: PlayerEngineKind, error: Error?, stalled: Bool = false) {
         let hadFirstFrame = hasFirstFrame
+        if !isLive {
+            let position = Self.recoveryPosition(rendered: hadFirstFrame, target: seekHold?.target,
+                                                 current: engine.currentTime, sampled: time, start: startPosition)
+            if position.isFinite, position > 0.05 { carryPosition = (i, position) }
+        }
         readyIndex = nil
         hasFirstFrame = false
         waitingForMedia = false
@@ -1365,8 +1379,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
                     if let tok = prefetchTokens.removeValue(forKey: i) { LocalHLSProxy.shared.release(tok) }
                     prepared[i] = nil
                     attempts[i]?.engines = []
-                    let pos = max(0, seekHold?.target ?? engine.currentTime)
-                    if !isLive, pos > 0.05 { carryPosition = (i, pos) }
                     activate(i)
                     return
                 }
@@ -1385,8 +1397,6 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             )
         }
         if (!stalled && !sourceDead) || avStalledBeforeFirstFrame, canTryOtherEngine(i, src, container) {
-            let pos = max(0, seekHold?.target ?? engine.currentTime)
-            if !isLive, pos > 0.05 { carryPosition = (i, pos) }
             activate(i)
             return
         }
@@ -1935,7 +1945,8 @@ final class PlaybackCoordinator: NSObject, @preconcurrency AVPictureInPictureCon
             || (!waiting && !stopped && openedContainer == .audio && t > startPosition + 0.15) {
             hasFirstFrame = true
             watchdog?.cancel()
-            if let i = readyIndex { attempts[i]?.engines = [] }
+            // Keep failed cores excluded until the steady-play reset below or a source change.
+            // A replacement can render a frame and fail again at the very same timestamp.
         }
         // Mid-playback black-screen watchdog (#87): if audio/clock keeps advancing while the inline video surface
         // lost its compositor or video track, rebuild the surface in-place first, then failover at the same timestamp.
