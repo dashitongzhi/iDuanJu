@@ -113,6 +113,8 @@ final class LXMusicSourceStore: ObservableObject {
     }
 
     private static let preferKey = "stv.music.lx.prefer"
+    /// 串行写盘：多次 `persist()` 按顺序落盘，`reloadFromDisk()` 先等待未完成的写入。
+    private nonisolated static let writeQueue = DispatchQueue(label: "stv.music.lx.write", qos: .utility)
     private nonisolated static var fileURL: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("MusicLXSources.json")
@@ -124,6 +126,7 @@ final class LXMusicSourceStore: ObservableObject {
     }
 
     func reloadFromDisk() {
+        Self.writeQueue.sync {}
         preferLXSource = UserDefaults.standard.object(forKey: Self.preferKey) as? Bool ?? false
         sources = Self.loadFromDisk()
     }
@@ -164,7 +167,7 @@ final class LXMusicSourceStore: ObservableObject {
     private func persist() {
         let snapshot = sources
         let target = Self.fileURL
-        DispatchQueue.global(qos: .utility).async {
+        Self.writeQueue.async {
             try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: target, options: .atomic)
@@ -286,7 +289,15 @@ enum LXMusicRuntime {
         if let p = track.lxPlatform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !p.isEmpty {
             return p
         }
-        return lxSourceKey(for: track.source)
+        if let k = lxSourceKey(for: track.source) { return k }
+        let hint = [track.pluginId ?? "", track.sourceDisplayLabel].joined(separator: " ").lowercased()
+        if hint.contains("netease") || hint.contains("网易") { return "wy" }
+        if hint.contains("qq") || hint.contains("tx") { return "tx" }
+        if hint.contains("kugou") || hint.contains("酷狗") { return "kg" }
+        if hint.contains("kuwo") || hint.contains("酷我") { return "kw" }
+        if hint.contains("migu") || hint.contains("咪咕") { return "mg" }
+        if hint.contains("qishui") || hint.contains("汽水") { return "qs" }
+        return nil
     }
 
     static func qualityCandidates(for quality: MusicAudioQuality, declared: [String]) -> [String] {
@@ -352,26 +363,43 @@ enum LXMusicRuntime {
         return parsed
     }
 
+    static func resolveFromSource(
+        _ cfg: LXMusicSourceConfig,
+        for track: MusicTrack,
+        preferredQuality: MusicAudioQuality,
+        requireEnabled: Bool = true
+    ) async -> MusicProviderHub.ResolvedAudio? {
+        guard let lxKey = lxSourceKey(for: track) else { return nil }
+        if requireEnabled && !cfg.enabled { return nil }
+        guard cfg.supports(lxKey: lxKey, action: "musicUrl") else { return nil }
+        let declaredQ = cfg.sources[lxKey]?.qualitys ?? []
+        let tiers = qualityCandidates(for: preferredQuality, declared: declaredQ)
+        guard !tiers.isEmpty else { return nil }
+        let meta = LXScriptHeaderMeta(name: cfg.name, description: cfg.description, version: cfg.version, author: cfg.author, homepage: cfg.homepage)
+        let batch: [[String: Any]] = tiers.map { q in
+            ["quality": q, "payload": buildPayload(lxKey: lxKey, action: "musicUrl", track: track, quality: q)]
+        }
+        guard let batchJSON = encodeJSON(batch) else { return nil }
+        if let res = try? await runJS(script: cfg.script, meta: meta, invokeExpr: "globalThis.__lxDispatchFirst(\(batchJSON))", timeout: 22),
+           let dict = res as? [String: Any],
+           let q = dict["quality"] as? String,
+           let rawResult = dict["result"],
+           let resolved = parseMusicURLResult(rawResult, track: track, lxQuality: q, sourceName: cfg.name) {
+            return resolved
+        }
+        return nil
+    }
+
     static func resolveAudio(
         for track: MusicTrack,
         preferredQuality: MusicAudioQuality,
-        sources: [LXMusicSourceConfig]
+        sources: [LXMusicSourceConfig],
+        excludingURL: URL? = nil
     ) async -> MusicProviderHub.ResolvedAudio? {
-        guard let lxKey = lxSourceKey(for: track), !sources.isEmpty else { return nil }
-        for cfg in sources where cfg.enabled && cfg.supports(lxKey: lxKey, action: "musicUrl") {
-            let declaredQ = cfg.sources[lxKey]?.qualitys ?? []
-            let tiers = qualityCandidates(for: preferredQuality, declared: declaredQ)
-            guard !tiers.isEmpty else { continue }
-            let meta = LXScriptHeaderMeta(name: cfg.name, description: cfg.description, version: cfg.version, author: cfg.author, homepage: cfg.homepage)
-            let batch: [[String: Any]] = tiers.map { q in
-                ["quality": q, "payload": buildPayload(lxKey: lxKey, action: "musicUrl", track: track, quality: q)]
-            }
-            guard let batchJSON = encodeJSON(batch) else { continue }
-            if let res = try? await runJS(script: cfg.script, meta: meta, invokeExpr: "globalThis.__lxDispatchFirst(\(batchJSON))", timeout: 22),
-               let dict = res as? [String: Any],
-               let q = dict["quality"] as? String,
-               let rawResult = dict["result"],
-               let resolved = parseMusicURLResult(rawResult, track: track, lxQuality: q, sourceName: cfg.name) {
+        guard !sources.isEmpty else { return nil }
+        for cfg in sources where cfg.enabled {
+            if let resolved = await resolveFromSource(cfg, for: track, preferredQuality: preferredQuality, requireEnabled: true) {
+                if let ex = excludingURL, resolved.url == ex { continue }
                 return resolved
             }
         }
@@ -407,12 +435,9 @@ enum LXMusicRuntime {
 
     private static func buildPayload(lxKey: String, action: String, track: MusicTrack, quality: String) -> [String: Any] {
         let hash = (track.extraHash?.isEmpty == false) ? track.extraHash! : track.sourceId
-        let normalizedSongMid = (lxKey == "kw" && track.sourceId.hasPrefix("MUSIC_"))
-            ? String(track.sourceId.dropFirst(6))
-            : track.sourceId
         var musicInfo: [String: Any] = [
             "id": track.sourceId,
-            "songmid": normalizedSongMid,
+            "songmid": track.sourceId,
             "name": track.title,
             "singer": track.artist,
             "albumName": track.album,
@@ -435,9 +460,6 @@ enum LXMusicRuntime {
                 musicInfo["albumId"] = aid
                 metaObj["albumId"] = aid
             }
-        } else if lxKey == "mg" {
-            musicInfo["copyrightId"] = hash
-            metaObj["copyrightId"] = hash
         }
         musicInfo["meta"] = metaObj
         return [

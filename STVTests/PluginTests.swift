@@ -6,231 +6,6 @@ import CryptoKit
 /// 1.5 plugin runtime: sandbox isolation, host API, manifest validation, bundled comic plugins (offline fixtures),
 /// JM stripe unscramble and the minors content filter.
 final class PluginTests: XCTestCase {
-    @MainActor
-    func testDetailListModePaginationAndRaisedCap() async throws {
-        let pluginID = "com.test.listpage." + UUID().uuidString.lowercased()
-        let srcCode = """
-        export default {
-          async home() { return { items: [] }; },
-          async detail({ id, page = 1, cursor }) {
-            if (id === 'loop') {
-              return {
-                title: '死循环防抖',
-                mode: 'list',
-                hasMore: true,
-                total: 999,
-                items: [{ id: 'same1', title: '重复条目' }]
-              };
-            }
-            if (page === 1) {
-              const items = [];
-              for (let i = 1; i <= 150; i++) {
-                items.push({ id: `w${i}`, title: `作品 ${i}`, cover: 'https://seed.example.com/c.jpg' });
-              }
-              items.splice(1, 0, { id: 'w1', title: '作品 1 重复' });
-              return { title: '标签合集', mode: 'list', total: '281', hasMore: true, nextCursor: 'cur_p2', items };
-            }
-            return {
-              title: '标签合集',
-              mode: 'list',
-              total: 281,
-              hasMore: false,
-              items: [
-                { id: 'w150', title: '重复跨页' },
-                { id: `w151_${cursor || 'none'}`, title: '第二页作品' }
-              ]
-            };
-          },
-          async play() { return { streams: [] }; }
-        };
-        """
-        let manifestObj: [String: Any] = [
-            "schema": 1, "id": pluginID, "name": "ListPageTest", "version": "1.0.0",
-            "author": ["name": "t"], "type": "video", "adult": false, "minAppVersion": "1.5",
-            "entry": "main.js",
-            "permissions": ["http": ["seed.example.com"]],
-            "capabilities": ["home", "detail", "play"],
-        ]
-        let bundleData = try JSONSerialization.data(withJSONObject: ["manifest": manifestObj, "files": ["main.js": srcCode]])
-        let pending = try PluginInstaller.prepare(bundle: bundleData, origin: "test")
-        try PluginStore.shared.commit(pending)
-        defer {
-            PluginStore.shared.uninstall(pluginID)
-        }
-
-        let series = HGSeries(source: .plugin(pluginID), seriesId: "col1", title: "标签合集", cover: "")
-        let p1 = try await Catalog.detail(series)
-        XCTAssertEqual(p1.nestedItems.count, 150, "must exceed old 120 cap and dedupe within page")
-        XCTAssertEqual(p1.nestedTotal, 281)
-        XCTAssertTrue(p1.nestedHasMore)
-        XCTAssertEqual(p1.nestedNextPage, 2)
-        XCTAssertEqual(p1.nestedNextCursor, "cur_p2")
-        XCTAssertEqual(p1.episodeLabel, "共 281 部作品")
-
-        let p2 = try await Catalog.detailNextPage(series, current: p1)
-        XCTAssertEqual(p2.nestedItems.count, 151, "must append only new unique items across pages")
-        XCTAssertEqual(p2.nestedItems.last?.seriesId, "w151_cur_p2", "cursor must be forwarded to page 2")
-        XCTAssertFalse(p2.nestedHasMore)
-        XCTAssertEqual(p2.nestedTotal, 281)
-
-        // Infinite-loop guard: page 2 returning 0 new items forces nestedHasMore = false.
-        let loopSeries = HGSeries(source: .plugin(pluginID), seriesId: "loop", title: "死循环防抖", cover: "")
-        let lp1 = try await Catalog.detail(loopSeries)
-        XCTAssertTrue(lp1.nestedHasMore)
-        let lp2 = try await Catalog.detailNextPage(loopSeries, current: lp1)
-        XCTAssertEqual(lp2.nestedItems.count, 1)
-        XCTAssertFalse(lp2.nestedHasMore, "zero new items must stop further pagination")
-    }
-
-    func testPluginCFRequiredErrorProducesVerifyTarget() throws {
-        let pluginID = "com.test.cfplugin"
-        let url = URL(string: "https://example.com/list?page=1&sort=new")!
-        let encoded = PluginCF.encodeRequiredTarget(pluginID: pluginID, url: url)
-        let err: Error = PluginError.runtime(code: "E_CF_REQUIRED", message: encoded)
-
-        let target = try XCTUnwrap(err.verifyTarget)
-        XCTAssertEqual(target.source, .plugin(pluginID))
-        XCTAssertEqual(target.url, url.absoluteString)
-        XCTAssertEqual(err.localizedDescription, "站点需要 Cloudflare 验证。点「去验证」完成一次后重试。")
-
-        // Malformed or non-CF errors must not produce a verifyTarget.
-        XCTAssertNil(PluginError.runtime(code: "E_CF_REQUIRED", message: "https://example.com/no-id").verifyTarget)
-        XCTAssertNil(PluginError.runtime(code: "E_CF_REQUIRED", message: "|https://example.com/").verifyTarget)
-        XCTAssertNil(PluginError.runtime(code: "E_CF_REQUIRED", message: "\(pluginID)|javascript:alert(1)").verifyTarget)
-        XCTAssertNil(PluginError.runtime(code: "E_NETWORK", message: encoded).verifyTarget)
-    }
-
-    func testPluginCFVisibleVerificationFlowAndRetry() async throws {
-        let verifiedUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Verified/1.0"
-        let challengeBody = Data("<html><head><title>请稍候…</title></head><body><script>window._cf_chl_opt={cvId:'3'}</script></body></html>".utf8)
-        let challengeHeaders = ["content-type": "text/html; charset=utf-8", "server": "cloudflare", "cf-mitigated": "challenge"]
-        var seenRequests: [URLRequest] = []
-
-        PluginFixtures.responder = { req in
-            seenRequests.append(req)
-            let cookie = req.value(forHTTPHeaderField: "Cookie") ?? ""
-            let ua = req.value(forHTTPHeaderField: "User-Agent") ?? ""
-            if cookie.contains("cf_clearance=passed-token") && ua == verifiedUA {
-                return PluginFixtures.Reply(status: 200, headers: ["content-type": "text/html; charset=utf-8"], body: Data("ok:\(req.url?.host ?? "")".utf8))
-            }
-            return PluginFixtures.Reply(status: 403, headers: challengeHeaders, body: challengeBody)
-        }
-
-        var verifyCalls: [(String, String)] = []
-        var shouldApprove = true
-        PluginVerifyHost.testHandler = { ctx, url in
-            verifyCalls.append((ctx.id, url.absoluteString))
-            guard shouldApprove else { return false }
-            if let host = url.host,
-               let cookie = HTTPCookie(properties: [
-                   .domain: "." + host,
-                   .path: "/",
-                   .name: "cf_clearance",
-                   .value: "passed-token",
-                   .secure: "TRUE",
-                   .expires: Date().addingTimeInterval(3600),
-               ]) {
-                ctx.net.jar.add([cookie])
-            }
-            ctx.learnedUA = verifiedUA
-            return true
-        }
-
-        // 1. Plugin WITH permissions.cloudflare: true triggers visible verification and retries with learned UA + cookie.
-        let withCFManifest = try PluginManifest.decode(try JSONSerialization.data(withJSONObject: [
-            "schema": 1, "id": "com.test.cf.yes", "name": "CFYes", "version": "1.0.0",
-            "author": ["name": "t"], "type": "comic", "adult": false, "minAppVersion": "1.5",
-            "entry": "main.js",
-            "permissions": ["http": ["cf.example.com"], "cloudflare": true],
-            "capabilities": ["detail", "pages"],
-        ]))
-        let pYes = try instance(manifest: withCFManifest)
-        defer { pYes.shutdown() }
-        let yesBody = try await pYes.evalForTest("(async () => (await host.http.get('https://cf.example.com/feed')).body)()")
-        XCTAssertEqual(yesBody as? String, "ok:cf.example.com")
-        XCTAssertEqual(verifyCalls.count, 1)
-        XCTAssertEqual(verifyCalls[0].0, "com.test.cf.yes")
-        XCTAssertEqual(verifyCalls[0].1, "https://cf.example.com/feed")
-        XCTAssertEqual(seenRequests.last?.value(forHTTPHeaderField: "User-Agent"), verifiedUA)
-        XCTAssertTrue(seenRequests.last?.value(forHTTPHeaderField: "Cookie")?.contains("cf_clearance=passed-token") == true)
-
-        // 2. Plugin WITHOUT permissions.cloudflare (omitted) STILL gets visible user verification on authorized httpDomains.
-        let withoutCFManifest = Self.manifest(id: "com.test.cf.omitted", http: ["nocf.example.com"])
-        XCTAssertFalse(withoutCFManifest.allowsCF)
-        let pOmitted = try instance(manifest: withoutCFManifest)
-        defer { pOmitted.shutdown() }
-        let omittedBody = try await pOmitted.evalForTest("(async () => (await host.http.get('https://nocf.example.com/list')).body)()")
-        XCTAssertEqual(omittedBody as? String, "ok:nocf.example.com")
-        XCTAssertEqual(verifyCalls.count, 2)
-        XCTAssertEqual(verifyCalls[1].0, "com.test.cf.omitted")
-
-        // 3. Explicit cloudflare: "off" skips verification and returns the raw challenge response.
-        let offManifest = Self.manifest(id: "com.test.cf.off", http: ["off.example.com"])
-        let pOff = try instance(manifest: offManifest)
-        defer { pOff.shutdown() }
-        let offStatus = try await pOff.evalForTest("(async () => (await host.http.get('https://off.example.com/raw', { cloudflare: 'off' })).status)()")
-        XCTAssertEqual(offStatus as? Int, 403)
-        XCTAssertEqual(verifyCalls.count, 2, "cloudflare:'off' must not invoke PluginVerifyHost")
-
-        // 4. Cancelled verification throws E_CF_REQUIRED with valid verifyTarget, activates cooldown, and clearCooldown resets it.
-        shouldApprove = false
-        let cancelID = "com.test.cf.cancel"
-        let pCancel = try instance(manifest: Self.manifest(id: cancelID, http: ["cancel.example.com"]))
-        defer { pCancel.shutdown() }
-        do {
-            _ = try await pCancel.evalForTest("(async () => (await host.http.get('https://cancel.example.com/home')).body)()")
-            XCTFail("expected E_CF_REQUIRED")
-        } catch {
-            XCTAssertEqual(code(error), "E_CF_REQUIRED")
-            let target = try XCTUnwrap(error.verifyTarget)
-            XCTAssertEqual(target.source, .plugin(cancelID))
-            XCTAssertEqual(target.url, "https://cancel.example.com/home")
-        }
-        XCTAssertEqual(verifyCalls.count, 3)
-
-        // Immediate retry hits 15s cancel cooldown without re-opening the verification UI.
-        await expectCode("E_CF_REQUIRED") {
-            try await pCancel.evalForTest("(async () => (await host.http.get('https://cancel.example.com/home')).body)()")
-        }
-        XCTAssertEqual(verifyCalls.count, 3, "cancel cooldown must prevent immediate popup storm")
-
-        // Clearing cooldown (e.g. user taps 重试 / 去验证) allows prompting again and succeeding.
-        await MainActor.run { PluginVerifyHost.shared.clearCooldown(for: cancelID) }
-        shouldApprove = true
-        let recovered = try await pCancel.evalForTest("(async () => (await host.http.get('https://cancel.example.com/home')).body)()")
-        XCTAssertEqual(recovered as? String, "ok:cancel.example.com")
-        XCTAssertEqual(verifyCalls.count, 4)
-    }
-
-    func testPluginCFFilterAllowedCookiesUnpartitionsAndScopes() throws {
-        var partitionedProps: [HTTPCookiePropertyKey: Any] = [
-            .domain: ".example.com",
-            .path: "/",
-            .name: "cf_clearance",
-            .value: "chip-token",
-            .secure: "TRUE",
-            .expires: Date().addingTimeInterval(3600),
-        ]
-        partitionedProps[HTTPCookiePropertyKey("StoragePartition")] = "https://www.example.com"
-        let apexClearance = try XCTUnwrap(HTTPCookie(properties: partitionedProps))
-        let exactHostCookie = try XCTUnwrap(HTTPCookie(properties: [
-            .domain: "www.example.com", .path: "/", .name: "sid", .value: "1",
-        ]))
-        let thirdPartyCookie = try XCTUnwrap(HTTPCookie(properties: [
-            .domain: ".evil.test", .path: "/", .name: "track", .value: "bad",
-        ]))
-        let cfHostCookie = try XCTUnwrap(HTTPCookie(properties: [
-            .domain: ".cloudflare.com", .path: "/", .name: "__cf_bm", .value: "x",
-        ]))
-        let filtered = PluginCF.filterAllowedCookies(
-            [apexClearance, exactHostCookie, thirdPartyCookie, cfHostCookie],
-            domains: ["www.example.com"]
-        )
-        XCTAssertEqual(Set(filtered.map(\.name)), ["cf_clearance", "sid"])
-        let clearance = try XCTUnwrap(filtered.first { $0.name == "cf_clearance" })
-        XCTAssertNil(clearance.properties?[HTTPCookiePropertyKey("StoragePartition")])
-    }
-
 
     // MARK: helpers
 
@@ -277,6 +52,7 @@ final class PluginTests: XCTestCase {
         PluginFixtures.responder = nil
         PluginNet.testProtocolClasses = nil
         NetGuard.resolverOverride = nil
+        PluginDomainAuthorizer.resetForTesting()
         PluginVerifyHost.resetForTesting()
         super.tearDown()
     }
@@ -493,16 +269,16 @@ final class PluginTests: XCTestCase {
         XCTAssertFalse(try m(["capabilities": ["detail"]]).problems(appVersion: "1.5").isEmpty)
         XCTAssertFalse(try m(["minAppVersion": "9.0"]).problems(appVersion: "1.5").isEmpty)
         XCTAssertFalse(try m(["entry": "../x.js"]).problems(appVersion: "1.5").isEmpty)
-        // Integrity fields are accepted without blocking install/load (v1.0.31 removed SHA/signature blocking).
+        // Integrity mismatch (object form)
         let bad = try m(["integrity": ["files": ["main.js": "sha256-AAAA"]]])
-        XCTAssertNoThrow(try PluginInstaller.validate(manifest: bad, source: Data(Self.stub.utf8), origin: "test"))
+        XCTAssertThrowsError(try PluginInstaller.validate(manifest: bad, source: Data(Self.stub.utf8), origin: "test"))
         // Shorthand flat-string integrity form (e.g. moytv plugin packs)
         let goodHash = PluginManifest.fileHash(Data(Self.stub.utf8))
         let strGood = try m(["integrity": goodHash])
         XCTAssertEqual(strGood.integrity?.hash, goodHash)
         XCTAssertNoThrow(try PluginInstaller.validate(manifest: strGood, source: Data(Self.stub.utf8), origin: "test"))
         let strBad = try m(["integrity": "sha256-AAAA"])
-        XCTAssertNoThrow(try PluginInstaller.validate(manifest: strBad, source: Data(Self.stub.utf8), origin: "test"))
+        XCTAssertThrowsError(try PluginInstaller.validate(manifest: strBad, source: Data(Self.stub.utf8), origin: "test"))
         // Subscription relative manifest URL resolution
         var sub = PluginSubscription(url: "https://raw.githubusercontent.com/hoyittvggfh45/moytv/plugins/index.json")
         let subData = Data(#"{"name":"moytv","plugins":[{"id":"com.idj.ext.porntube","name":"PT","manifest":"porntube/porntube.idjplugin","adult":true}]}"#.utf8)
@@ -515,88 +291,15 @@ final class PluginTests: XCTestCase {
         XCTAssertTrue(diff.needsConsent)
     }
 
-    /// The app ships no bundled `.idjplugin` files (plugins install from subscriptions), while built-in native sources remain intact.
-    @MainActor func testAppShipsNoBundledPlugins() throws {
-        _ = PluginStore.shared
-        XCTAssertTrue(PluginInstaller.bundled().isEmpty, "STV/Resources/Plugins must not ship bundled plugins")
-        for site: DramaSource in [.missav, .jable, .pornhub, .xvideos] {
-            XCTAssertTrue(Sites.builtinSites.contains(site))
-        }
-        XCTAssertTrue(Sites.provider(.missav) is MissAVProvider)
-        XCTAssertTrue(MangaSourceID.allCases.contains(.baozi))
-        XCTAssertTrue(MangaSourceID.allCases.contains(.mangadex))
-        XCTAssertTrue(SourceGate.shared.isVisible(.hongguo))
-        XCTAssertEqual(DramaSource(rawValue: "p.com.iduanju.hongguo")?.canonical, .hongguo)
-        XCTAssertEqual(DramaSource(rawValue: "p.com.idj.bundled.missav")?.canonical, .missav)
-    }
-
-    @MainActor func testUnifiedSourceAndSubscriptionRules() async throws {
-        _ = PluginStore.shared
-        for expected in ["com.iduanju.hongguo", "com.iduanju.huangguo", "com.idj.bundled.missav",
-                         "com.idj.bundled.jable", "com.idj.bundled.hanime1", "com.idj.bundled.eporner",
-                         "com.idj.bundled.hqporner", "com.idj.bundled.pornhub", "com.idj.bundled.redtube",
-                         "com.idj.bundled.xnxx", "com.idj.bundled.xvideos", "com.idj.bundled.youporn"] {
-            XCTAssertTrue(PluginStore.nativeShadowedIDs.contains(expected), expected)
-        }
-        for ext in ["com.idj.bundled.91porn", "com.idj.bundled.ehentai", "com.idj.bundled.picacg",
-                    "com.idj.bundled.jm18comic", "com.idj.bundled.komikindo", "com.idj.bundled.manga18fx"] {
-            XCTAssertFalse(PluginStore.nativeShadowedIDs.contains(ext), ext)
-        }
-
-        let id = "com.test.sub.updatable"
-        func makeBundle(version: String) throws -> Data {
-            let m: [String: Any] = [
-                "schema": 1, "id": id, "name": "订阅更新测试", "version": version,
-                "author": ["name": "test"], "type": "comic", "adult": false,
-                "minAppVersion": "1.5", "entry": "main.js",
-                "permissions": ["http": ["example.com"]], "capabilities": ["detail", "pages"]
-            ]
-            return try JSONSerialization.data(withJSONObject: ["manifest": m, "files": ["main.js": Self.stub]])
-        }
-        let v1 = try makeBundle(version: "1.0.0")
-        let v2 = try makeBundle(version: "1.1.0")
-        try PluginStore.shared.commit(PluginInstaller.prepare(bundle: v1, origin: "test"))
-        let subURL = "https://compat.example.org/sub-upd/list.json"
-        let pkgURL = "https://compat.example.org/sub-upd/plugins/updatable.idjplugin"
-        let subBody = Data(#"{"name":"TestSub","plugins":[{"id":"com.test.sub.updatable","manifest":"plugins/updatable.idjplugin","version":"1.1.0"}]}"#.utf8)
-        PluginFixtures.responder = { req in
-            switch req.url?.absoluteString {
-            case subURL: return .init(body: subBody)
-            case pkgURL: return .init(body: v2)
-            default: return nil
-            }
-        }
-        defer {
-            PluginStore.shared.uninstall(id)
-            PluginStore.shared.removeSubscription(subURL)
-            PluginFixtures.responder = nil
-        }
-        try await PluginStore.shared.addSubscription(subURL)
-        let updates = await PluginStore.shared.checkUpdates()
-        XCTAssertTrue(updates.contains { $0.manifest.id == id && $0.manifest.version == "1.1.0" })
-    }
-
-    /// The comic plugin sources in this repo pack into valid, installable plugins.
-    func testPluginSourcesPackAndValidate() throws {
-        let packs = try Self.packedSources()
-        XCTAssertFalse(packs.isEmpty)
-        for (name, data) in packs {
-            let m = try Self.manifest(of: data)
-            XCTAssertTrue(m.adult, "\(name) must sit behind the adult switch")
-            let p = try PluginInstaller.prepare(bundle: data, origin: "test")
-            XCTAssertTrue(Set(p.exported).isSuperset(of: ["home", "category", "search", "detail", "pages"]), "\(name): \(p.exported)")
-        }
-    }
-
     static func localPluginsDir() -> URL {
         URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("local-plugins")
     }
 
     func testNoBundledPluginsAndLocalPacksValidate() throws {
-        // Shipped app bundle must carry ZERO third-party .idjplugin bundles; private fork retains native built-ins.
+        // Shipped app bundle must carry ZERO third-party .idjplugin bundles or built-in manga/video sources.
         XCTAssertTrue(PluginInstaller.bundled().isEmpty, "STV/Resources/Plugins must not ship bundled third-party plugins")
-        XCTAssertFalse(MangaSourceID.builtins.isEmpty)
-        XCTAssertFalse(Sites.builtinSites.isEmpty)
+        XCTAssertTrue(MangaSourceID.builtins.isEmpty, "built-in third-party manga sources must be stripped")
+        XCTAssertTrue(Sites.builtinSites.isEmpty, "built-in third-party video sites must be stripped")
 
         let dir = Self.localPluginsDir()
         let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
@@ -866,7 +569,7 @@ final class PluginTests: XCTestCase {
 
     func testSubscriptionRejectsForeignWithoutClobberingCache() throws {
         var sub = PluginSubscription(url: "https://example.org/sub.json")
-        try PluginInstaller.applySubscription(Data(#"{"name":"good","plugins":[{"id":"com.example.demo","name":"Demo","manifest":"demo.json"}]}"#.utf8), to: &sub)
+        try PluginInstaller.applySubscription(Data(#"{"name":"good","plugins":[{"id":"com.example.a","manifest":"a.json"}]}"#.utf8), to: &sub)
         for text in [#"{}"#, #"{"sites":[],"spider":"https://example.org/a.jar"}"#,
                      #"{"sourceUrl":"https://example.org/rss","ruleArticles":"item"}"#,
                      #"{"plugins":{}}"#, #"{"plugins":null}"#] {
@@ -876,6 +579,17 @@ final class PluginTests: XCTestCase {
         }
         try PluginInstaller.applySubscription(Data(#"{"plugins":[]}"#.utf8), to: &sub)
         XCTAssertTrue(sub.plugins.isEmpty, "an explicitly empty idj1 subscription is still valid")
+    }
+
+    func testPluginSourcesPackAndValidate() throws {
+        let packs = try Self.packedSources()
+        XCTAssertFalse(packs.isEmpty)
+        for (name, data) in packs {
+            let m = try Self.manifest(of: data)
+            XCTAssertTrue(m.adult, "\(name) must sit behind the adult switch")
+            let p = try PluginInstaller.prepare(bundle: data, origin: "test")
+            XCTAssertTrue(Set(p.exported).isSuperset(of: ["home", "category", "search", "detail", "pages"]), "\(name): \(p.exported)")
+        }
     }
 
     // MARK: bundled comic plugins against saved pages (offline)
@@ -1002,11 +716,11 @@ final class PluginTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let file = dir.appendingPathComponent("cookies.plist")
-        let jar1 = PluginCookieJar(file: file)
+        let jar1 = PluginCookieJar(file: file, persistSessionCookies: true)
         jar1.store(["Set-Cookie": "AVS=sess123; Path=/; HttpOnly"], for: URL(string: "https://18comic.ink/login")!)
         XCTAssertEqual(jar1.cookies(for: URL(string: "https://18comic.ink/user")!).first?.value, "sess123")
 
-        let jar2 = PluginCookieJar(file: file)
+        let jar2 = PluginCookieJar(file: file, persistSessionCookies: true)
         let loaded = jar2.cookies(for: URL(string: "https://18comic.ink/user/favorite/albums")!)
         XCTAssertEqual(loaded.map(\.name), ["AVS"])
         XCTAssertEqual(loaded.first?.value, "sess123")
@@ -1564,6 +1278,88 @@ final class PluginTests: XCTestCase {
         XCTAssertEqual(listDet.nestedItems.map(\.seriesId), ["p1", "p2"])
     }
 
+    func testSuggestedWildcardRules() {
+        XCTAssertEqual(DomainRule.suggestedWildcard(for: "911bl2026.xyz"), "*.911bl2026.xyz")
+        XCTAssertEqual(DomainRule.suggestedWildcard(for: "api.911bl2026.xyz"), "*.911bl2026.xyz")
+        XCTAssertEqual(DomainRule.suggestedWildcard(for: "img.sub.example.com.cn"), "*.example.com.cn")
+        XCTAssertNil(DomainRule.suggestedWildcard(for: "demo.pages.dev"), "multi-tenant suffix must not suggest *.pages.dev")
+        XCTAssertEqual(DomainRule.suggestedWildcard(for: "api.demo.pages.dev"), "*.demo.pages.dev")
+        XCTAssertNil(DomainRule.suggestedWildcard(for: "127.0.0.1"))
+    }
+
+    @MainActor
+    func testDynamicDomainAuthorizationPromptAndCooldown() async throws {
+        PluginFixtures.responder = { req in
+            PluginFixtures.Reply(body: Data("ok:\(req.url?.host ?? "")".utf8))
+        }
+        NetGuard.resolverOverride = { h in
+            h.hasPrefix("lan.") ? ["192.168.1.20"] : ["93.184.216.34"]
+        }
+        var prompts: [(String, String, String?)] = []
+        PluginDomainAuthorizer.testHandler = { pluginID, host, wild in
+            prompts.append((pluginID, host, wild))
+            if host.hasSuffix("mirror2026.xyz") { return .allowWildcard }
+            return .deny
+        }
+
+        let srcCode = """
+        export default {
+          async home() { return { items: [] }; },
+          async detail() { return {}; },
+          async play() { return { streams: [] }; }
+        };
+        """
+        let manifestObj: [String: Any] = [
+            "schema": 1, "id": "com.test.dynauth", "name": "DynAuthTest", "version": "1.0.0",
+            "author": ["name": "t"], "type": "video", "adult": false, "minAppVersion": "1.5",
+            "entry": "main.js",
+            "permissions": ["http": ["seed.example.com"]],
+            "capabilities": ["home", "detail", "play"],
+        ]
+        let bundleData = try JSONSerialization.data(withJSONObject: ["manifest": manifestObj, "files": ["main.js": srcCode]])
+        let pending = try PluginInstaller.prepare(bundle: bundleData, origin: "test")
+        try PluginStore.shared.commit(pending)
+        defer { PluginStore.shared.uninstall("com.test.dynauth") }
+
+        let inst = try await PluginRuntime.instance("com.test.dynauth")
+
+        // 1. Passive host.http.allowed() must NOT trigger authorization prompt.
+        let passiveAllowed = try await inst.evalForTest("host.http.allowed('https://api.mirror2026.xyz/list')")
+        XCTAssertEqual(passiveAllowed as? Bool, false)
+        XCTAssertTrue(prompts.isEmpty)
+
+        // 2. First request to undeclared domain prompts once, persists *.mirror2026.xyz, and succeeds in-flight.
+        let firstBody = try await inst.evalForTest("(async () => (await host.http.get('https://api.mirror2026.xyz/list')).body)()")
+        XCTAssertEqual(firstBody as? String, "ok:api.mirror2026.xyz")
+        XCTAssertEqual(prompts.count, 1)
+        XCTAssertEqual(prompts.first?.1, "api.mirror2026.xyz")
+        XCTAssertEqual(prompts.first?.2, "*.mirror2026.xyz")
+        XCTAssertEqual(PluginStore.shared.plugin("com.test.dynauth")?.extraDomains, ["*.mirror2026.xyz"])
+
+        // 3. Sibling subdomain is now covered without a second prompt, and http.allowed() reflects it immediately.
+        let siblingBody = try await inst.evalForTest("(async () => (await host.http.get('https://img.mirror2026.xyz/cover.jpg')).body)()")
+        XCTAssertEqual(siblingBody as? String, "ok:img.mirror2026.xyz")
+        XCTAssertEqual(prompts.count, 1)
+        let activeAllowed = try await inst.evalForTest("host.http.allowed('https://cdn.mirror2026.xyz/x')")
+        XCTAssertEqual(activeAllowed as? Bool, true)
+
+        // 4. Denied domain throws E_PERMISSION and caches denial during cooldown so repeated calls don't spam prompts.
+        await expectCode("E_PERMISSION") {
+            try await inst.evalForTest("(async () => (await host.http.get('https://blocked-mirror.org/a')).body)()")
+        }
+        XCTAssertEqual(prompts.count, 2)
+        await expectCode("E_PERMISSION") {
+            try await inst.evalForTest("(async () => (await host.http.get('https://blocked-mirror.org/b')).body)()")
+        }
+        XCTAssertEqual(prompts.count, 2, "denied host must not re-prompt during cooldown")
+
+        // 5. IP literals must never invoke prompt handler.
+        await expectCode("E_PERMISSION") {
+            try await inst.evalForTest("(async () => (await host.http.get('https://127.0.0.1/')).body)()")
+        }
+        XCTAssertEqual(prompts.count, 2)
+    }
+
     func testPlaybackStreamURLAllowsPublicIPBlocksPrivate() {
         let old = NetGuard.resolverOverride
         NetGuard.resolverOverride = { h in h == "lan.example.com" ? ["192.168.1.5"] : ["93.184.216.34"] }
@@ -1590,5 +1386,437 @@ final class PluginTests: XCTestCase {
         ] {
             XCTAssertFalse(JSVideoProvider.isAllowedPlaybackStreamURL(bad), "expected blocked: \(bad)")
         }
+    }
+
+    @MainActor
+    func testDetailListModePaginationAndRaisedCap() async throws {
+        let srcCode = """
+        export default {
+          async home() { return { items: [] }; },
+          async detail({ id, page = 1, cursor }) {
+            if (id === 'loop') {
+              return {
+                title: '死循环防抖',
+                mode: 'list',
+                hasMore: true,
+                total: 999,
+                items: [{ id: 'same1', title: '重复条目' }]
+              };
+            }
+            if (page === 1) {
+              const items = [];
+              for (let i = 1; i <= 150; i++) {
+                items.push({ id: `w${i}`, title: `作品 ${i}`, cover: 'https://seed.example.com/c.jpg' });
+              }
+              items.splice(1, 0, { id: 'w1', title: '作品 1 重复' });
+              return { title: '标签合集', mode: 'list', total: '281', hasMore: true, nextCursor: 'cur_p2', items };
+            }
+            return {
+              title: '标签合集',
+              mode: 'list',
+              total: 281,
+              hasMore: false,
+              items: [
+                { id: 'w150', title: '重复跨页' },
+                { id: `w151_${cursor || 'none'}`, title: '第二页作品' }
+              ]
+            };
+          },
+          async play() { return { streams: [] }; }
+        };
+        """
+        let manifestObj: [String: Any] = [
+            "schema": 1, "id": "com.test.listpage", "name": "ListPageTest", "version": "1.0.0",
+            "author": ["name": "t"], "type": "video", "adult": false, "minAppVersion": "1.5",
+            "entry": "main.js",
+            "permissions": ["http": ["seed.example.com"]],
+            "capabilities": ["home", "detail", "play"],
+        ]
+        let bundleData = try JSONSerialization.data(withJSONObject: ["manifest": manifestObj, "files": ["main.js": srcCode]])
+        let pending = try PluginInstaller.prepare(bundle: bundleData, origin: "test")
+        try PluginStore.shared.commit(pending)
+        defer {
+            Catalog.invalidate(pluginID: "com.test.listpage")
+            PluginStore.shared.uninstall("com.test.listpage")
+        }
+
+        let series = HGSeries(source: .plugin("com.test.listpage"), seriesId: "col1", title: "标签合集", cover: "")
+        let p1 = try await Catalog.detail(series)
+        XCTAssertEqual(p1.nestedItems.count, 150, "must exceed old 120 cap and dedupe within page")
+        XCTAssertEqual(p1.nestedTotal, 281)
+        XCTAssertTrue(p1.nestedHasMore)
+        XCTAssertEqual(p1.nestedNextPage, 2)
+        XCTAssertEqual(p1.nestedNextCursor, "cur_p2")
+        XCTAssertEqual(p1.episodeLabel, "共 281 部作品")
+
+        let p2 = try await Catalog.detailNextPage(series, current: p1)
+        XCTAssertEqual(p2.nestedItems.count, 151, "must append only new unique items across pages")
+        XCTAssertEqual(p2.nestedItems.last?.seriesId, "w151_cur_p2", "cursor must be forwarded to page 2")
+        XCTAssertFalse(p2.nestedHasMore)
+        XCTAssertEqual(p2.nestedTotal, 281)
+
+        // Infinite-loop guard: page 2 returning 0 new items forces nestedHasMore = false.
+        let loopSeries = HGSeries(source: .plugin("com.test.listpage"), seriesId: "loop", title: "死循环防抖", cover: "")
+        let lp1 = try await Catalog.detail(loopSeries)
+        XCTAssertTrue(lp1.nestedHasMore)
+        let lp2 = try await Catalog.detailNextPage(loopSeries, current: lp1)
+        XCTAssertEqual(lp2.nestedItems.count, 1)
+        XCTAssertFalse(lp2.nestedHasMore, "zero new items must stop further pagination")
+    }
+
+    @MainActor
+    func testLivePluginDiscoveryRoutingAndVODExclusion() throws {
+        let liveFeedID = "com.test.live.tvfeed"
+        let livePlayOnlyID = "com.test.live.playonly"
+        let vodID = "com.test.vod.normal"
+
+        func installPlugin(id: String, name: String, type: String, caps: [String], src: String) throws {
+            let manifestObj: [String: Any] = [
+                "schema": 1, "id": id, "name": name, "version": "1.0.0",
+                "author": ["name": "t"], "type": type, "adult": false, "minAppVersion": "1.5",
+                "entry": "main.js",
+                "permissions": ["http": ["live.example.com"]],
+                "capabilities": caps,
+            ]
+            let bundle = try JSONSerialization.data(withJSONObject: ["manifest": manifestObj, "files": ["main.js": src]])
+            let pending = try PluginInstaller.prepare(bundle: bundle, origin: "test")
+            PluginRuntime.unload(id)
+            try PluginStore.shared.commit(pending)
+            PluginStore.shared.setEnabled(id, true)
+        }
+
+        try installPlugin(
+            id: liveFeedID, name: "测试直播台", type: "live", caps: ["home", "search", "play"],
+            src: "export default { async home(){ return { items: [] }; }, async search(){ return { items: [] }; }, async play(){ return { streams: [] }; } };"
+        )
+        try installPlugin(
+            id: livePlayOnlyID, name: "纯解析直播", type: "live", caps: ["play"],
+            src: "export default { async play(){ return { streams: [] }; } };"
+        )
+        try installPlugin(
+            id: vodID, name: "普通点播", type: "video", caps: ["home", "search", "detail", "play"],
+            src: "export default { async home(){ return { items: [] }; }, async search(){ return { items: [] }; }, async detail(){ return {}; }, async play(){ return { streams: [] }; } };"
+        )
+        defer {
+            PluginStore.shared.uninstall(liveFeedID)
+            PluginStore.shared.uninstall(livePlayOnlyID)
+            PluginStore.shared.uninstall(vodID)
+        }
+
+        let liveFeedSource = DramaSource.plugin(liveFeedID)
+        let livePlayOnlySource = DramaSource.plugin(livePlayOnlyID)
+        let vodSource = DramaSource.plugin(vodID)
+
+        // 1. Discovery: enabled live plugins appear in videoSources() / videoPlugins().
+        let allVideoSources = PluginStore.videoSources()
+        XCTAssertTrue(allVideoSources.contains(liveFeedSource))
+        XCTAssertTrue(allVideoSources.contains(livePlayOnlySource))
+        XCTAssertTrue(allVideoSources.contains(vodSource))
+
+        let allVideoPlugins = PluginStore.videoPlugins()
+        XCTAssertTrue(allVideoPlugins.contains { $0.id == liveFeedID })
+        XCTAssertTrue(allVideoPlugins.contains { $0.id == livePlayOnlyID })
+        XCTAssertTrue(PluginStore.videoPlugins(capability: "search").contains { $0.id == liveFeedID })
+        XCTAssertFalse(PluginStore.videoPlugins(capability: "search").contains { $0.id == livePlayOnlyID })
+
+        // 2. Recognition & landscape/live metadata.
+        XCTAssertTrue(liveFeedSource.isLivePlugin)
+        XCTAssertTrue(liveFeedSource.isLongVideo, "live TV streams should default to landscape layout")
+        XCTAssertEqual(liveFeedSource.streamSectionTitle, "直播线路")
+        XCTAssertEqual(BufferSettings.budget(for: liveFeedSource), 0, "live streams must not enable VOD byte pre-buffering")
+        XCTAssertEqual(HomeSource.site(liveFeedSource).categoryTag, "直播")
+        XCTAssertFalse(vodSource.isLivePlugin)
+
+        // 3. Home & Search respect live capabilities.
+        let homeSources = HomeSource.defaultAll
+        XCTAssertTrue(homeSources.contains(.site(liveFeedSource)), "home-capable live plugin should appear on Home")
+        XCTAssertFalse(homeSources.contains(.site(livePlayOnlySource)), "play-only live plugin without home/category should stay off Home")
+        XCTAssertTrue(SourceGate.shared.searchSources.contains(liveFeedSource))
+        XCTAssertFalse(SourceGate.shared.searchSources.contains(livePlayOnlySource))
+
+        // 4. VOD-only helpers exclude live plugins (used by 换源).
+        let vodPluginIDs = Set(PluginStore.vodPlugins().map(\.id))
+        XCTAssertTrue(vodPluginIDs.contains(vodID))
+        XCTAssertFalse(vodPluginIDs.contains(liveFeedID))
+        XCTAssertFalse(vodPluginIDs.contains(livePlayOnlyID))
+        XCTAssertTrue(PluginStore.vodSources().contains(vodSource))
+        XCTAssertFalse(PluginStore.vodSources().contains(liveFeedSource))
+        XCTAssertTrue(SourceGate.shared.vodSwitchSources.contains(vodSource))
+        XCTAssertFalse(SourceGate.shared.vodSwitchSources.contains(liveFeedSource))
+        XCTAssertFalse(SourceGate.shared.vodSwitchSources.contains(livePlayOnlySource))
+    }
+
+    @MainActor
+    func testLivePluginDetailSynthesisAndFullDetail() async throws {
+        NetGuard.resolverOverride = { _ in ["93.184.216.34"] }
+
+        // Case B: detail-less live plugin (home + play only).
+        let directID = "com.test.live.direct"
+        let directSrc = """
+        export default {
+          async home() {
+            return { items: [{ id: 'cctv1', title: 'CCTV-1 综合', remarks: '央视' }] };
+          },
+          async play({ episodeId, id }) {
+            return {
+              streams: [
+                { name: '主线路', url: `https://live.example.com/${episodeId || id}.m3u8`, format: 'hls' }
+              ]
+            };
+          }
+        };
+        """
+        let directManifest: [String: Any] = [
+            "schema": 1, "id": directID, "name": "免详情直播", "version": "1.0.0",
+            "author": ["name": "t"], "type": "live", "adult": false, "minAppVersion": "1.5",
+            "entry": "main.js",
+            "permissions": ["http": ["live.example.com"]],
+            "capabilities": ["home", "play"],
+        ]
+        let directBundle = try JSONSerialization.data(withJSONObject: ["manifest": directManifest, "files": ["main.js": directSrc]])
+        try PluginStore.shared.commit(try PluginInstaller.prepare(bundle: directBundle, origin: "test"))
+        defer {
+            Catalog.invalidate(pluginID: directID)
+            PluginStore.shared.uninstall(directID)
+        }
+
+        let directSource = DramaSource.plugin(directID)
+        XCTAssertTrue(directSource.prefersDirectLivePlay)
+        let directProv = JSVideoProvider(source: directSource)
+        let directSeries = HGSeries(source: directSource, seriesId: "cctv1", title: "CCTV-1 综合", cover: "", subtitle: "央视")
+        let synthDetail = try await directProv.detail(directSeries)
+        XCTAssertTrue(synthDetail.isLive)
+        XCTAssertEqual(synthDetail.episodeLabel, "直播")
+        XCTAssertEqual(synthDetail.episodes.count, 1)
+        XCTAssertEqual(synthDetail.episodes[0].vid, "cctv1")
+        XCTAssertEqual(synthDetail.episodes[0].title, "CCTV-1 综合")
+        XCTAssertEqual(synthDetail.episodes[0].page, "央视")
+
+        let directResolved = try await directProv.resolve(directSeries, synthDetail.episodes[0])
+        XCTAssertEqual(directResolved.streams.first?.url, "https://live.example.com/cctv1.m3u8")
+        XCTAssertEqual(directResolved.streams.first?.kind, .hls)
+
+        // Case A + error/empty fallbacks: full-detail live plugin (home + detail + play).
+        let fullID = "com.test.live.full"
+        let fullSrc = """
+        export default {
+          async home() { return { items: [] }; },
+          async detail({ id }) {
+            if (id === 'broken') throw host.error('E_PARSE', 'detail unavailable');
+            if (id === 'empty') return { title: '空线路频道', lines: [] };
+            return {
+              title: '央视频道合集',
+              lines: [
+                { name: '主线', episodes: [{ id: 'ch1', name: 'CCTV-1' }, { id: 'ch2', name: 'CCTV-2' }] },
+                { name: '备线', episodes: [{ id: 'ch1_b', name: 'CCTV-1 备用' }, { id: 'ch2_b', name: 'CCTV-2 备用' }] }
+              ]
+            };
+          },
+          async play({ episodeId }) {
+            if (episodeId === 'flv_ch') {
+              return { streams: [{ name: 'FLV流', url: 'https://live.example.com/live/room', format: 'flv' }] };
+            }
+            return { streams: [{ name: 'HLS流', url: `https://live.example.com/${episodeId}.m3u8`, format: 'hls' }] };
+          }
+        };
+        """
+        let fullManifest: [String: Any] = [
+            "schema": 1, "id": fullID, "name": "完整直播", "version": "1.0.0",
+            "author": ["name": "t"], "type": "live", "adult": false, "minAppVersion": "1.5",
+            "entry": "main.js",
+            "permissions": ["http": ["live.example.com"]],
+            "capabilities": ["home", "detail", "play"],
+        ]
+        let fullBundle = try JSONSerialization.data(withJSONObject: ["manifest": fullManifest, "files": ["main.js": fullSrc]])
+        try PluginStore.shared.commit(try PluginInstaller.prepare(bundle: fullBundle, origin: "test"))
+        defer {
+            Catalog.invalidate(pluginID: fullID)
+            PluginStore.shared.uninstall(fullID)
+        }
+
+        let fullSource = DramaSource.plugin(fullID)
+        XCTAssertFalse(fullSource.prefersDirectLivePlay)
+        let fullProv = JSVideoProvider(source: fullSource)
+
+        // Multi-channel / multi-line full detail.
+        let bouquet = try await fullProv.detail(HGSeries(source: fullSource, seriesId: "bouquet", title: "央视", cover: ""))
+        XCTAssertTrue(bouquet.isLive)
+        XCTAssertEqual(bouquet.lines.count, 2)
+        XCTAssertEqual(bouquet.episodes.map(\.vid), ["ch1", "ch2"])
+        XCTAssertEqual(bouquet.episodeLabel, "共2个频道")
+
+        // Empty lines fallback synthesizes playable episode.
+        let emptyDet = try await fullProv.detail(HGSeries(source: fullSource, seriesId: "empty", title: "占位台", cover: ""))
+        XCTAssertTrue(emptyDet.isLive)
+        XCTAssertEqual(emptyDet.episodes.count, 1)
+        XCTAssertEqual(emptyDet.episodes[0].vid, "empty")
+        XCTAssertEqual(emptyDet.episodes[0].title, "空线路频道")
+
+        // Throwing detail() fallback synthesizes playable episode instead of failing.
+        let brokenDet = try await fullProv.detail(HGSeries(source: fullSource, seriesId: "broken", title: "容错台", cover: ""))
+        XCTAssertTrue(brokenDet.isLive)
+        XCTAssertEqual(brokenDet.episodes.count, 1)
+        XCTAssertEqual(brokenDet.episodes[0].vid, "broken")
+        XCTAssertEqual(brokenDet.episodes[0].title, "容错台")
+
+        // FLV live stream retains FFmpeg container hint instead of being forced to video/mp4.
+        let flvResolved = try await fullProv.resolve(
+            HGSeries(source: fullSource, seriesId: "flv_ch", title: "FLV台", cover: ""),
+            HGEpisode(ep: 1, vid: "flv_ch", duration: 0, title: "FLV台")
+        )
+        let flvStream = try XCTUnwrap(flvResolved.streams.first)
+        XCTAssertEqual(flvStream.format, "video/x-flv")
+        XCTAssertEqual(MediaContainer.of(URL(string: flvStream.url)!, stream: flvStream), .ffmpeg)
+    }
+
+    // MARK: Cloudflare visible verification
+
+    func testPluginCFRequiredErrorProducesVerifyTarget() throws {
+        let pluginID = "com.test.cfplugin"
+        let url = URL(string: "https://example.com/list?page=1&sort=new")!
+        let encoded = PluginCF.encodeRequiredTarget(pluginID: pluginID, url: url)
+        let err: Error = PluginError.runtime(code: "E_CF_REQUIRED", message: encoded)
+
+        let target = try XCTUnwrap(err.verifyTarget)
+        XCTAssertEqual(target.source, .plugin(pluginID))
+        XCTAssertEqual(target.url, url.absoluteString)
+        XCTAssertEqual(err.localizedDescription, "站点需要 Cloudflare 验证。点「去验证」完成一次后重试。")
+
+        // Malformed or non-CF errors must not produce a verifyTarget.
+        XCTAssertNil(PluginError.runtime(code: "E_CF_REQUIRED", message: "https://example.com/no-id").verifyTarget)
+        XCTAssertNil(PluginError.runtime(code: "E_CF_REQUIRED", message: "|https://example.com/").verifyTarget)
+        XCTAssertNil(PluginError.runtime(code: "E_CF_REQUIRED", message: "\(pluginID)|javascript:alert(1)").verifyTarget)
+        XCTAssertNil(PluginError.runtime(code: "E_NETWORK", message: encoded).verifyTarget)
+    }
+
+    func testPluginCFVisibleVerificationFlowAndRetry() async throws {
+        let verifiedUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Verified/1.0"
+        let challengeBody = Data("<html><head><title>请稍候…</title></head><body><script>window._cf_chl_opt={cvId:'3'}</script></body></html>".utf8)
+        let challengeHeaders = ["content-type": "text/html; charset=utf-8", "server": "cloudflare", "cf-mitigated": "challenge"]
+        var seenRequests: [URLRequest] = []
+
+        PluginFixtures.responder = { req in
+            seenRequests.append(req)
+            let cookie = req.value(forHTTPHeaderField: "Cookie") ?? ""
+            let ua = req.value(forHTTPHeaderField: "User-Agent") ?? ""
+            if cookie.contains("cf_clearance=passed-token") && ua == verifiedUA {
+                return PluginFixtures.Reply(status: 200, headers: ["content-type": "text/html; charset=utf-8"], body: Data("ok:\(req.url?.host ?? "")".utf8))
+            }
+            return PluginFixtures.Reply(status: 403, headers: challengeHeaders, body: challengeBody)
+        }
+
+        var verifyCalls: [(String, String)] = []
+        var shouldApprove = true
+        PluginVerifyHost.testHandler = { ctx, url in
+            verifyCalls.append((ctx.id, url.absoluteString))
+            guard shouldApprove else { return false }
+            if let host = url.host,
+               let cookie = HTTPCookie(properties: [
+                   .domain: "." + host,
+                   .path: "/",
+                   .name: "cf_clearance",
+                   .value: "passed-token",
+                   .secure: "TRUE",
+                   .expires: Date().addingTimeInterval(3600),
+               ]) {
+                ctx.net.jar.add([cookie])
+            }
+            ctx.learnedUA = verifiedUA
+            return true
+        }
+
+        // 1. Plugin WITH permissions.cloudflare: true triggers visible verification and retries with learned UA + cookie.
+        let withCFManifest = try PluginManifest.decode(try JSONSerialization.data(withJSONObject: [
+            "schema": 1, "id": "com.test.cf.yes", "name": "CFYes", "version": "1.0.0",
+            "author": ["name": "t"], "type": "comic", "adult": false, "minAppVersion": "1.5",
+            "entry": "main.js",
+            "permissions": ["http": ["cf.example.com"], "cloudflare": true],
+            "capabilities": ["detail", "pages"],
+        ]))
+        let pYes = try instance(manifest: withCFManifest)
+        defer { pYes.shutdown() }
+        let yesBody = try await pYes.evalForTest("(async () => (await host.http.get('https://cf.example.com/feed')).body)()")
+        XCTAssertEqual(yesBody as? String, "ok:cf.example.com")
+        XCTAssertEqual(verifyCalls.count, 1)
+        XCTAssertEqual(verifyCalls[0].0, "com.test.cf.yes")
+        XCTAssertEqual(verifyCalls[0].1, "https://cf.example.com/feed")
+        XCTAssertEqual(seenRequests.last?.value(forHTTPHeaderField: "User-Agent"), verifiedUA)
+        XCTAssertTrue(seenRequests.last?.value(forHTTPHeaderField: "Cookie")?.contains("cf_clearance=passed-token") == true)
+
+        // 2. Plugin WITHOUT permissions.cloudflare (omitted) STILL gets visible user verification on authorized httpDomains.
+        let withoutCFManifest = Self.manifest(id: "com.test.cf.omitted", http: ["nocf.example.com"])
+        XCTAssertFalse(withoutCFManifest.allowsCF)
+        let pOmitted = try instance(manifest: withoutCFManifest)
+        defer { pOmitted.shutdown() }
+        let omittedBody = try await pOmitted.evalForTest("(async () => (await host.http.get('https://nocf.example.com/list')).body)()")
+        XCTAssertEqual(omittedBody as? String, "ok:nocf.example.com")
+        XCTAssertEqual(verifyCalls.count, 2)
+        XCTAssertEqual(verifyCalls[1].0, "com.test.cf.omitted")
+
+        // 3. Explicit cloudflare: "off" skips verification and returns the raw challenge response.
+        let offManifest = Self.manifest(id: "com.test.cf.off", http: ["off.example.com"])
+        let pOff = try instance(manifest: offManifest)
+        defer { pOff.shutdown() }
+        let offStatus = try await pOff.evalForTest("(async () => (await host.http.get('https://off.example.com/raw', { cloudflare: 'off' })).status)()")
+        XCTAssertEqual(offStatus as? Int, 403)
+        XCTAssertEqual(verifyCalls.count, 2, "cloudflare:'off' must not invoke PluginVerifyHost")
+
+        // 4. Cancelled verification throws E_CF_REQUIRED with valid verifyTarget, activates cooldown, and clearCooldown resets it.
+        shouldApprove = false
+        let cancelID = "com.test.cf.cancel"
+        let pCancel = try instance(manifest: Self.manifest(id: cancelID, http: ["cancel.example.com"]))
+        defer { pCancel.shutdown() }
+        do {
+            _ = try await pCancel.evalForTest("(async () => (await host.http.get('https://cancel.example.com/home')).body)()")
+            XCTFail("expected E_CF_REQUIRED")
+        } catch {
+            XCTAssertEqual(code(error), "E_CF_REQUIRED")
+            let target = try XCTUnwrap(error.verifyTarget)
+            XCTAssertEqual(target.source, .plugin(cancelID))
+            XCTAssertEqual(target.url, "https://cancel.example.com/home")
+        }
+        XCTAssertEqual(verifyCalls.count, 3)
+
+        // Immediate retry hits 15s cancel cooldown without re-opening the verification UI.
+        await expectCode("E_CF_REQUIRED") {
+            try await pCancel.evalForTest("(async () => (await host.http.get('https://cancel.example.com/home')).body)()")
+        }
+        XCTAssertEqual(verifyCalls.count, 3, "cancel cooldown must prevent immediate popup storm")
+
+        // Clearing cooldown (e.g. user taps 重试 / 去验证) allows prompting again and succeeding.
+        await MainActor.run { PluginVerifyHost.shared.clearCooldown(for: cancelID) }
+        shouldApprove = true
+        let recovered = try await pCancel.evalForTest("(async () => (await host.http.get('https://cancel.example.com/home')).body)()")
+        XCTAssertEqual(recovered as? String, "ok:cancel.example.com")
+        XCTAssertEqual(verifyCalls.count, 4)
+    }
+
+    func testPluginCFFilterAllowedCookiesUnpartitionsAndScopes() throws {
+        var partitionedProps: [HTTPCookiePropertyKey: Any] = [
+            .domain: ".example.com",
+            .path: "/",
+            .name: "cf_clearance",
+            .value: "chip-token",
+            .secure: "TRUE",
+            .expires: Date().addingTimeInterval(3600),
+        ]
+        partitionedProps[HTTPCookiePropertyKey("StoragePartition")] = "https://www.example.com"
+        let apexClearance = try XCTUnwrap(HTTPCookie(properties: partitionedProps))
+        let exactHostCookie = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: "www.example.com", .path: "/", .name: "sid", .value: "1",
+        ]))
+        let thirdPartyCookie = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: ".evil.test", .path: "/", .name: "track", .value: "bad",
+        ]))
+        let cfHostCookie = try XCTUnwrap(HTTPCookie(properties: [
+            .domain: ".cloudflare.com", .path: "/", .name: "__cf_bm", .value: "x",
+        ]))
+        let filtered = PluginCF.filterAllowedCookies(
+            [apexClearance, exactHostCookie, thirdPartyCookie, cfHostCookie],
+            domains: ["www.example.com"]
+        )
+        XCTAssertEqual(Set(filtered.map(\.name)), ["cf_clearance", "sid"])
+        let clearance = try XCTUnwrap(filtered.first { $0.name == "cf_clearance" })
+        XCTAssertNil(clearance.properties?[HTTPCookiePropertyKey("StoragePartition")])
     }
 }

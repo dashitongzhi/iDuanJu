@@ -367,34 +367,6 @@ enum MusicFreeRuntime {
         return nil
     }
 
-    static func inferLXPlatform(item: [String: Any], pluginName: String) -> String? {
-        for key in ["platform", "source"] {
-            if let s = item[key] as? String, !s.isEmpty, let inferred = inferLXPlatform(from: s) {
-                return inferred
-            }
-        }
-        func hasNonEmpty(_ key: String) -> Bool {
-            guard let v = item[key] else { return false }
-            let s = "\(v)".trimmingCharacters(in: .whitespacesAndNewlines)
-            return !s.isEmpty && s != "<null>"
-        }
-        if hasNonEmpty("copyrightId") { return "mg" }
-        if hasNonEmpty("songmid") || hasNonEmpty("strMediaMid") { return "tx" }
-        if let h = (item["hash"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           h.count == 32, h.allSatisfy(\.isHexDigit) {
-            return "kg"
-        }
-        if hasNonEmpty("rid") || hasNonEmpty("musicrid") { return "kw" }
-        if let inferred = inferLXPlatform(from: pluginName) { return inferred }
-        let aliases: [(String, String)] = [
-            ("小秋", "tx"), ("小蜗", "kw"), ("小芸", "wy"), ("小枸", "kg"), ("小蜜", "mg"),
-        ]
-        for (alias, code) in aliases where pluginName.contains(alias) {
-            return code
-        }
-        return nil
-    }
-
     static func qualityCandidates(for quality: MusicAudioQuality) -> [String] {
         switch quality {
         case .hires: return ["super", "high", "standard", "low"]
@@ -440,13 +412,31 @@ enum MusicFreeRuntime {
         )
     }
 
-    static func search(cfg: MusicFreePluginConfig, query: String, page: Int = 1, limit: Int = 18) async -> [MusicTrack] {
-        guard cfg.supports("search") else { return [] }
-        guard let qJSON = encodeJSON(query) else { return [] }
-        guard let raw = try? await runJS(script: cfg.script, invokeExpr: "globalThis.__mfSearch(\(qJSON), \(page))", timeout: 8),
-              let dict = raw as? [String: Any],
-              let list = dict["data"] as? [[String: Any]] else { return [] }
-        return list.prefix(limit).compactMap { toTrack($0, cfg: cfg) }
+    static func searchPage(cfg: MusicFreePluginConfig, query: String, page: Int = 1, limit: Int = 50) async -> (tracks: [MusicTrack], hasMore: Bool) {
+        guard cfg.supports("search") else { return ([], false) }
+        guard let qJSON = encodeJSON(query) else { return ([], false) }
+        let effectivePage = max(1, page)
+        let effectiveLimit = max(1, limit)
+        guard let raw = try? await runJS(script: cfg.script, invokeExpr: "globalThis.__mfSearch(\(qJSON), \(effectivePage))", timeout: 15) else {
+            return ([], false)
+        }
+        let list: [[String: Any]]
+        let isEnd: Bool
+        if let dict = raw as? [String: Any] {
+            list = (dict["data"] as? [[String: Any]]) ?? []
+            isEnd = (dict["isEnd"] as? Bool) ?? false
+        } else if let arr = raw as? [[String: Any]] {
+            list = arr
+            isEnd = arr.isEmpty
+        } else {
+            return ([], false)
+        }
+        let tracks = list.prefix(effectiveLimit).compactMap { toTrack($0, cfg: cfg) }
+        return (tracks, !isEnd && !tracks.isEmpty)
+    }
+
+    static func search(cfg: MusicFreePluginConfig, query: String, page: Int = 1, limit: Int = 50) async -> [MusicTrack] {
+        await searchPage(cfg: cfg, query: query, page: page, limit: limit).tracks
     }
 
     static func fetchCharts(cfg: MusicFreePluginConfig, maxBoards: Int = 4) async -> [MusicChart] {
@@ -602,9 +592,7 @@ enum MusicFreeRuntime {
         let rawDur = (item["duration"] as? NSNumber)?.doubleValue ?? 210
         let durSec = rawDur > 36000 ? rawDur / 1000.0 : rawDur
         let rawJSON = encodeJSON(item)
-        let extraHash = [item["hash"], item["songmid"], item["strMediaMid"], item["copyrightId"]]
-            .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
+        let extraHash = (item["hash"] as? String) ?? (item["songmid"] as? String)
         let directURL = (item["url"] as? String).flatMap { ($0.hasPrefix("http://") || $0.hasPrefix("https://")) ? $0 : nil }
         return MusicTrack(
             id: "mf:\(cfg.id):\(sid)",
@@ -620,7 +608,7 @@ enum MusicFreeRuntime {
             streamURL: directURL,
             pluginId: cfg.pluginID,
             extraHash: extraHash,
-            lxPlatform: inferLXPlatform(item: item, pluginName: cfg.name),
+            lxPlatform: inferLXPlatform(from: cfg.name),
             mfRawItemJSON: rawJSON
         )
     }
@@ -1362,10 +1350,11 @@ enum MusicFreeRuntime {
   };
   g.__mfSearch = async (query, page) => {
     const p = g.__mfResolvePlugin();
-    if (typeof p.search !== 'function') return { data: [] };
+    if (typeof p.search !== 'function') return { data: [], isEnd: true };
     const r = await p.search(query, page || 1, 'music');
-    if (Array.isArray(r)) return { data: r };
-    return { data: Array.isArray(r && r.data) ? r.data : [] };
+    if (Array.isArray(r)) return { data: r, isEnd: r.length === 0 };
+    const list = Array.isArray(r && r.data) ? r.data : [];
+    return { data: list, isEnd: Boolean(r && r.isEnd) };
   };
   g.__mfCharts = async (maxBoards) => {
     const p = g.__mfResolvePlugin();

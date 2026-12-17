@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "configVersion": 3,
-  "notes": "7.4.5.32 profile, omit medusa field21 (312 is rejected since 2026-12-03, 377 since 2026-11-23), preload/v1 primary, video_tab GET secondary, preferFallbackIdentity=true (fresh anonymous devices currently soft-rejected)",
+  "configVersion": 4,
+  "notes": "7.4.7.32 profile, medusa field21=369, zero flags, video_model/v1 single (reading.snssdk.com) + preload/v1 deviceLevel=4, video_tab GET fallback with HL/LF",
   "preferFallbackIdentity": true,
-  "medusa": { "field21": null },
+  "medusa": { "field21": 369 },
   "appQuery": [
     "aid=8662",
     "app_name=novelread",
-    "version_code=74532",
-    "version_name=7.4.5.32",
-    "update_version_code=74532",
-    "manifest_version_code=74532",
+    "version_code=74732",
+    "version_name=7.4.7.32",
+    "update_version_code=74732",
+    "manifest_version_code=74732",
     "os=android",
     "ssmix=a",
     "channel=update_64",
@@ -27,10 +27,10 @@
     "hosts": ["reading.snssdk.com", "api5-normal-sinfonlinea.fqnovel.com", "api5-normal-sinfonlineb.fqnovel.com"],
     "path": "/novel/player/multi_video_model/preload/v1",
     "drScene": "preload",
-    "deviceLevel": 2
+    "deviceLevel": 4
   },
   "tab": {
-    "hosts": ["api5-normal-sinfonlineb.fqnovel.com", "api5-normal-hl.fqnovel.com"],
+    "hosts": ["api5-normal-sinfonlineb.fqnovel.com", "api5-normal-hl.fqnovel.com", "api5-normal-lf.fqnovel.com"],
     "path": "/reading/bookapi/video_tab/multi_video_model/v1/",
     "deviceLevel": 1
   },

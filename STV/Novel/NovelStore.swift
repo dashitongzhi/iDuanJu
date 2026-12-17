@@ -629,6 +629,8 @@ final class NovelPrefs: ObservableObject {
     /// `NovelFonts.all` id.
     @Published var fontID: String { didSet { d.set(fontID, forKey: "stv.novel.fontID") } }
     @Published var indent: Bool { didSet { d.set(indent, forKey: "stv.novel.indent") } }
+    /// Single-tapping either left or right third advances to the next page (swipe right still goes back).
+    @Published var tapBothNext: Bool { didSet { d.set(tapBothNext, forKey: "stv.novel.tapBothNext") } }
     private let d = UserDefaults.standard
 
     private init() {
@@ -639,6 +641,7 @@ final class NovelPrefs: ObservableObject {
         turn = (d.object(forKey: "stv.novel.turnStyle") as? Int).flatMap(NovelTurnStyle.init(rawValue:)) ?? .slide
         fontID = d.string(forKey: "stv.novel.fontID") ?? "system"
         indent = d.object(forKey: "stv.novel.indent") as? Bool ?? true
+        tapBothNext = d.object(forKey: "stv.novel.tapBothNext") as? Bool ?? false
     }
 
     func reloadFromDefaults() {
@@ -649,5 +652,6 @@ final class NovelPrefs: ObservableObject {
         turn = (d.object(forKey: "stv.novel.turnStyle") as? Int).flatMap(NovelTurnStyle.init(rawValue:)) ?? .slide
         fontID = d.string(forKey: "stv.novel.fontID") ?? "system"
         indent = d.object(forKey: "stv.novel.indent") as? Bool ?? true
+        tapBothNext = d.object(forKey: "stv.novel.tapBothNext") as? Bool ?? false
     }
 }

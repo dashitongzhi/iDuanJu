@@ -54,28 +54,14 @@
 
 安装后请在「我的 → 插件 / 小说 / Telegram 频道」中导入你自己的内容。**本仓库与 Releases 均不提供任何插件或源。**
 
-## 此 Fork 的 iOS 调整（当前版本 `1.6 (57)`）
+## 此 Fork 的 iOS 调整（1.6 构建 67）
 
-- **部署目标保持 iOS 18.0**，工程级约定见 [`AGENTS.md`](AGENTS.md)。上游为了兼容 iOS 16 新增的 `Compat16` 封装按约定保留，不做批量回滚。
-- **可控合入上游 `93a32ab`（`v1.0.9+`）并完整保留私人定制**：
-  - 合入上游插件工作台（分类与状态筛选、订阅详情分条挑装、`PluginAccountManager` 插件账号扫码与云同步）、首页来源自定义排序/隐藏/文件夹、跨端 `.idjbackup`（`PortableData`）与 WebDAV LWW 删除墓碑双向合并、自定义「内容过滤词表」、音乐（含 LX / MusicFree 与音效）及 Legado 小说增强、`PlayerAdjust` 竖屏/横屏滑动调节手感优化。
-  - **严格保留本 Fork 特色内容**：原生 `Sites.builtinSites`（11 个长视频站）与 `MangaSourceID.builtins`（包子漫画 / MangaDex）、Apple 默认系统蓝自适应主题与 `1.6 (56)` 混搭播放器UI、`1.6 (53)` 音乐桌面网页登录缩放/滚动/防误关修复、`Prefetch` 自适应预缓冲上限与并发请求合并、`PlaybackCoordinator` 退后台回前台恢复播放修复、以及 `EpisodeFeedScrollConfiguration` 防误触顶部回滚。
-- **根页面使用系统原生 Tab 栏**（首页 / 找剧 / 音乐 / 我的，其中「音乐」可在「片源管理」单独开关，首页内可自由显示/隐藏「频道 / 漫画 / 小说」标签；搜索从「首页 / 找剧」右上角放大镜按钮进入），不引入上游的悬浮 `GlassTabBar` 与 `GlassNavigationRail`；进入详情或播放器后隐藏，返回根页面后恢复。
-- **Serverless 音乐与完整 Legado 小说对齐**：
-  - **独立 Serverless 音乐模块**（`STV/Music/*`）：免部署直连音源，底部全局迷你播放条与全屏播放页、漫/文阅读页迷你控制条、`AppAudioArbiter` 与视频播放器音频互斥仲裁，以及汽水音乐曲库、扫码登录与桌面网页登录自适应缩放（`适配 / 100%`、横向/纵向滚动与防下拉误关 Sheet）修复。
-  - **完整 Legado 书源与阅读器修复**（`STV/Novel/*`）：补齐 JS 书源、登录验证、限速、替换规则、评论、TTF 字体及书源调试工具，并修复小说目录跳转与缓存恢复。
-- **规范化片源、插件与订阅分工**：
-  - **「我的 → 片源管理」**统一管理所有内置片源（常规片源 `红果短剧 / 包子漫画 · MangaDex` 常驻内置；`黄果短剧` 与 11 个长视频站支持单项开关及一键全开/全关）、首页排序与展示开关、18+ 扩展片源批量开关与隐私锁。
-  - **「我的 → 插件」**专注扩展插件、订阅：App 安装包保持纯净不内置 `.idjplugin`（`STV/Resources/Plugins/` 为空），本仓库 `PluginsSrc/` 保留维护的漫画插件源码并发布至 `plugin` 订阅分支；订阅列表支持状态筛选、批量安装与订阅更新检测。
-  - **历史兼容**：通过 `DramaSource.canonical` 与启动迁移保持既有红果同步库、收藏及观看记录始终完整可见，并在红果官网分集 token（`v1_`）及旧版 `p.com.iduanju.*` 记录回放时自动规范化路由。
-- **红果账号同步**沿用本 Fork 原生的「我的 → 红果账号同步」（`HGAccountSync`）：扫码连接后同步收藏与观看记录、可只读或写回、本机访客记录与账号记录隔离（支持书架分页读取、禁用 HTTP/3 防卡顿、4 并发进度核对、5s 节流异步持久化及待写回独立上传队列，避免每次写回重拉全量记录）；不引入上游的网页版红果扫码登录。
-- **无损备份、防掉签自动快照与 WebDAV 多端同步**（合入上游 `v1.6b47`）：在「我的 → 数据备份与迁移」支持导出/导入 `.idjbackup` 全量备份（插件/订阅/本机记录与收藏/小说书源，自动排除敏感凭证与红果云端缓存）、退到后台自动写入系统「文件 → 我的 iPhone → i短剧 → AutoBackup」防证书掉签丢数据，并支持坚果云 / Alist / NAS 等 WebDAV 双向智能合并与自动同步。
-- **按分集 ID 续播**：红果记录以视频 ID 而非目录顺序定位，片源调整顺序后仍能找回对应分集；既有本机记录继续兼容读取。
-- **弱网 / 慢速 Wi-Fi 与连接优化**：全链路禁用容易卡在代理/慢网环境的 HTTP/3（`SiteKit` / `CoverStore` / `LocalHLSProxy` / `PluginNet` / `PluginMedia` / `HLSPlayback` / `HuangguoClient` / `MangaHTTP` / `HGAccountCloud`），对封面、插件图片与流分片补充瞬时重试；原生 `MissAVProvider` 竞速与 `playlist.m3u8` 自适应 ABR；漫画阅读器按当前页优先顺序预读且单页自动重试；`AVPlayer` 前向缓冲提升至 `15s`，「我的 → 片源管理」支持一键测速、自适应预缓冲预算及清理封面与短剧缓存。
-- **播放器新版 UI + 120 Hz ProMotion 胶片刻度进度条 + iPad 分栏适配**：
-  - **UI 与手势（融合 `1.6b47` 清晰基底 + `0acca93` 拖动刻度尺与系统蓝联动）**：常规态保留纯白时间码、`4pt` 进度条、`14pt` 圆形游标及黑透磨砂/液态玻璃控件（音量/亮度沿用分区防误触与系统硬件音量修复 `PlayerAdjust`）；按住拖动时平滑展开为 `18pt` 双级胶片刻度尺、底边 Apple 默认系统蓝（`systemBlue`）进度线与 `3.5×22pt` 发光蓝色垂直指针，倍速面板、顶部极简倍速胶囊 `PlayerSpeedHUD` 与工具栏激活态统一使用 Apple 系统蓝高亮，同时包含简洁竖屏底栏 `PlayerPortraitDock` 及 iPad 宽屏 9:16 环境光晕与分栏抽屉。
-  - **保留定制与稳定性保障**：进度条内部继续采用 UIKit `CADisplayLink`（`80–120 Hz`）直驱 `CALayer` 的 `NativeProMotionScrubber`（需在 `Info.plist` 启用 `CADisableMinimumFrameDurationOnPhone`），结合 AVPlayer 零滞后硬件时钟支持 `0.5× / 0.25× / 0.1×` 下拉精细调节与缩略图预览；详情页与播放器选集网格保留三/四位数集号自适应列宽与等宽缩放、横屏全高与安全区适配、长按倍速松手/锁屏/切集/退后台兜底复位；合入上游 `v1.6b47` 播放稳定性修复（`EpisodeFeed18`、`AVAudioSession` 引用计数与串行 Seek、PiP 保活与弹幕时间轴唤醒）及退后台回前台恢复播放修复，并保留 `EpisodeFeedScrollConfiguration` 禁用纵向剧集轻点顶部回滚。
-- 宿主插件框架支持独立浏览器登录页、登录态 Cookie 持久化与密钥清除、简写单字符串 `integrity` 哈希校验，漫画页在站点要求登录或 Cloudflare 验证时给出「去登录 / 去验证」引导。
+iOS 18+。基于上游 v1.0.36 后的提交 `0248776`，音乐、播放界面、直播插件和 WebDAV 同步跟随上游。工程约定见 [AGENTS.md](AGENTS.md)。
+
+- 使用系统 Tab 栏，保留首页、找剧、可选音乐与我的。频道、漫画、小说在首页管理。首页与找剧可直接搜索红果。
+- 在「我的 → 红果账号同步」扫码连接。账号收藏与观看记录和访客数据分开，保留只读与写回开关，续播优先按分集 ID 定位。
+- 纵向播放时轻触状态栏不会滚回首集。切换内核或重试时保留播放位置，避免故障后从头反复播放。
+- 自制漫画插件在 [PluginsSrc](PluginsSrc) 维护，通过 [私人订阅](https://raw.githubusercontent.com/dashitongzhi/iDuanJu/plugin/subscription.json) 安装。保留登录验证、密钥清除、按需解析图片和阅读预加载。安装包不内置插件。
 
 ## 交流群
 

@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import CoreGraphics
+import ImageIO
 
 /// Host-side content rule applied to every plugin / 采集站 result (plugins cannot opt out):
 /// anything tagged or titled as involving minors is dropped.
@@ -49,9 +50,7 @@ enum PluginMedia {
                         newRequest request: URLRequest) async -> URLRequest? {
             guard let u = request.url, let h = u.host, u.scheme == "https" || u.scheme == "http", policy.allows(h),
                   !NetGuard.isIPLiteral(h), !NetGuard.resolvesToBlocked(h) else { blocked = request.url?.host; return nil }
-            var r = request
-            r.assumesHTTP3Capable = false
-            return r
+            return request
         }
     }
 
@@ -60,9 +59,7 @@ enum PluginMedia {
         c.httpCookieStorage = nil
         c.httpShouldSetCookies = false
         c.urlCache = nil
-        c.timeoutIntervalForRequest = 15
-        c.timeoutIntervalForResource = 45
-        c.httpMaximumConnectionsPerHost = 10
+        c.timeoutIntervalForRequest = 20
         return URLSession(configuration: c)
     }()
 
@@ -79,105 +76,203 @@ enum PluginMedia {
         return URLSession(configuration: c)
     }()
 
-    /// Final image bytes (transform applied).
-    static func load(_ ref: String) async throws -> Data {
+    /// Display-ready payload returned by `loadForDisplay`: stripe-unscrambled images return `UIImage` directly
+    /// so `CoverStore` never pays for a redundant JPEG re-encode + second JPEG decode on the hot display path.
+    enum DisplayPayload: @unchecked Sendable {
+        case data(Data)
+        case image(UIImage)
+    }
+
+    /// Bounds concurrent CPU-heavy image transforms (stripe unscramble / AES / XOR) without blocking Swift concurrency threads.
+    private actor TransformGate {
+        private let limit: Int
+        private var active = 0
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        init(limit: Int) { self.limit = max(1, limit) }
+
+        func acquire() async {
+            if active < limit {
+                active += 1
+                return
+            }
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                waiters.append(cont)
+            }
+        }
+
+        func release() {
+            if !waiters.isEmpty {
+                let next = waiters.removeFirst()
+                next.resume()
+            } else {
+                active = max(0, active - 1)
+            }
+        }
+    }
+
+    private static let transformGate = TransformGate(limit: max(2, min(4, ProcessInfo.processInfo.activeProcessorCount - 2)))
+
+    private static func withTransformSlot<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        await transformGate.acquire()
+        do {
+            try Task.checkCancellation()
+            let res = try await Task.detached(priority: .userInitiated) {
+                try autoreleasepool { try work() }
+            }.value
+            await transformGate.release()
+            return res
+        } catch {
+            await transformGate.release()
+            throw error
+        }
+    }
+
+    /// Raw fetched bytes + parsed URL/transform (before image transform / decryption).
+    private static func loadRaw(_ ref: String) async throws -> (data: Data, url: URL, transform: [String: Any]?) {
         guard let r = parse(ref) else { throw ProviderError.invalid("图片地址无效") }
-        guard let rec = PluginStore.snapshot(r.plugin), rec.enabled else { throw ProviderError.invalid("插件未启用") }
-        let policy = DomainPolicy(rec.manifest.mediaDomains + rec.manifest.httpDomains + rec.extraDomains)
-        func fetchOnce() async throws -> (Data, [String: Any]?) {
-            var targetURL = r.url
-            var targetHeaders = r.headers
-            var finalTransform = r.transform
-            if (r.transform?["type"] as? String) == "resolve" {
-                let res = try await PluginRuntime.call(r.plugin, "resolveImage", ["url": r.url.absoluteString]) as? [String: Any] ?? [:]
-                let resolved = PluginOut.url(res["url"])
-                guard let u = URL(string: resolved), !resolved.isEmpty else {
-                    throw ProviderError.upstream("插件未能解析图片地址")
-                }
-                targetURL = u
-                let extra = PluginOut.headers(res["headers"])
-                if !extra.isEmpty { targetHeaders = targetHeaders.merging(extra) { _, b in b } }
-                if let t = res["transform"] as? [String: Any], ["stripes", "aes"].contains(t["type"] as? String ?? "") {
-                    finalTransform = t
-                } else {
-                    finalTransform = nil
-                }
+        guard var rec = PluginStore.snapshot(r.plugin), rec.enabled else { throw ProviderError.invalid("插件未启用") }
+        var policy = DomainPolicy(rec.manifest.mediaDomains + rec.manifest.httpDomains + rec.extraDomains)
+        var targetURL = r.url
+        var targetHeaders = r.headers
+        var finalTransform = r.transform
+        if (r.transform?["type"] as? String) == "resolve" {
+            let res = try await PluginRuntime.call(r.plugin, "resolveImage", ["url": r.url.absoluteString]) as? [String: Any] ?? [:]
+            let resolved = PluginOut.url(res["url"])
+            guard let u = URL(string: resolved), !resolved.isEmpty else {
+                throw ProviderError.upstream("插件未能解析图片地址")
             }
-            guard let host = targetURL.host, targetURL.scheme == "https" || targetURL.scheme == "http", policy.allows(host), !NetGuard.isIPLiteral(host) else {
-                PluginLog.add(r.plugin, "✕ 图片域名未授权 \(targetURL.host ?? "?")")
-                throw ProviderError.invalid("图片域名未授权：\(targetURL.host ?? "")")
+            targetURL = u
+            let extra = PluginOut.headers(res["headers"])
+            if !extra.isEmpty { targetHeaders = targetHeaders.merging(extra) { _, b in b } }
+            if let t = res["transform"] as? [String: Any], ["stripes", "aes"].contains(t["type"] as? String ?? "") {
+                finalTransform = t
+            } else {
+                finalTransform = nil
             }
-            let blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
-            if blocked { throw ProviderError.invalid("图片地址解析到内网") }
-            if let fx = PluginFixtures.responder, let reply = fx(URLRequest(url: targetURL)) {
-                return (reply.body, finalTransform)
+        }
+        guard let host = targetURL.host?.lowercased(), targetURL.scheme == "https" || targetURL.scheme == "http", !NetGuard.isIPLiteral(host) else {
+            PluginLog.add(r.plugin, "✕ 图片域名未授权 \(targetURL.host ?? "?")")
+            throw ProviderError.invalid("图片域名未授权：\(targetURL.host ?? "")")
+        }
+        if !policy.allows(host) {
+            let granted = await PluginDomainAuthorizer.requestApprovalAsync(
+                pluginID: r.plugin,
+                pluginName: rec.manifest.name,
+                host: host
+            )
+            if granted, let refreshed = PluginStore.snapshot(r.plugin) {
+                rec = refreshed
+                policy = DomainPolicy(rec.manifest.mediaDomains + rec.manifest.httpDomains + rec.extraDomains)
             }
-            func requestBytes(_ url: URL) async throws -> Data {
-                var req = URLRequest(url: url)
-                req.assumesHTTP3Capable = false
-                req.setValue(rec.learnedUA ?? PluginHostContext.defaultUA, forHTTPHeaderField: "User-Agent")
-                let ck = CoverCrypto.kind(for: url.absoluteString)
-                if ck == .legacyXOR {
-                    req.setValue(HuangguoClient.frontendURL + "/", forHTTPHeaderField: "Referer")
-                    req.setValue(HuangguoClient.frontendURL, forHTTPHeaderField: "Origin")
-                }
-                for (k, v) in targetHeaders where allowedHeaders.contains(k.lowercased()) { req.setValue(v, forHTTPHeaderField: k) }
-                let cs = PluginRuntime.jar(r.plugin).cookies(for: url)
-                for (k, v) in HTTPCookie.requestHeaderFields(with: cs) { req.setValue(v, forHTTPHeaderField: k) }
+        }
+        guard policy.allows(host) else {
+            PluginLog.add(r.plugin, "✕ 图片域名未授权 \(host)")
+            throw ProviderError.invalid("图片域名未授权：\(host)")
+        }
+        let blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
+        if blocked { throw ProviderError.invalid("图片地址解析到内网") }
+        let data: Data
+        if let fx = PluginFixtures.responder, let reply = fx(URLRequest(url: targetURL)) { data = reply.body }
+        else {
+            var req = URLRequest(url: targetURL)
+            req.setValue(rec.learnedUA ?? PluginHostContext.defaultUA, forHTTPHeaderField: "User-Agent")
+            let ck = CoverCrypto.kind(for: targetURL.absoluteString)
+            if ck == .legacyXOR {
+                req.setValue(HuangguoClient.frontendURL + "/", forHTTPHeaderField: "Referer")
+                req.setValue(HuangguoClient.frontendURL, forHTTPHeaderField: "Origin")
+            }
+            for (k, v) in targetHeaders where allowedHeaders.contains(k.lowercased()) { req.setValue(v, forHTTPHeaderField: k) }
+            let cs = PluginRuntime.jar(r.plugin).cookies(for: targetURL)
+            for (k, v) in HTTPCookie.requestHeaderFields(with: cs) { req.setValue(v, forHTTPHeaderField: k) }
+            var lastError: Error?
+            var fetched: Data?
+            let activeSession = rec.manifest.prefersDirect ? directSession : session
+            for attempt in 0..<3 {
                 let guardD = RedirectGuard(policy: policy)
-                let activeSession = rec.manifest.prefersDirect ? directSession : session
-                let (d, resp) = try await activeSession.data(for: req, delegate: guardD)
-                if let b = guardD.blocked { throw ProviderError.invalid("图片跳转到未授权域名 \(b)") }
-                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                guard (200..<300).contains(code), !d.isEmpty else { throw ProviderError.upstream("图片 HTTP \(code) · \(url.host ?? host)") }
-                guard d.count <= 30 << 20 else { throw ProviderError.upstream("图片太大") }
-                return d
-            }
-            do {
-                return (try await requestBytes(targetURL), finalTransform)
-            } catch {
-                if targetURL.host?.lowercased() == "fourhoi.mrstcdn.store",
-                   policy.allows("fourhoi.com"),
-                   var comps = URLComponents(url: targetURL, resolvingAgainstBaseURL: false) {
-                    comps.host = "fourhoi.com"
-                    if let fallbackURL = comps.url {
-                        return (try await requestBytes(fallbackURL), finalTransform)
+                do {
+                    let (d, resp) = try await activeSession.data(for: req, delegate: guardD)
+                    if let b = guardD.blocked { throw ProviderError.invalid("图片跳转到未授权域名 \(b)") }
+                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    guard (200..<300).contains(code), !d.isEmpty else {
+                        throw ProviderError.upstream("图片 HTTP \(code) · \(host)")
                     }
+                    guard d.count <= 30 << 20 else { throw ProviderError.upstream("图片太大") }
+                    let type = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+                    let head = String(decoding: d.prefix(64), as: UTF8.self).lowercased()
+                    let challenge = type.contains("text/html") || head.contains("<!doctype") || head.contains("<html")
+                    if challenge {
+                        if attempt < 2 { continue }
+                        throw ProviderError.upstream("图片源返回验证页")
+                    }
+                    fetched = d
+                    lastError = nil
+                    break
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch let err as ProviderError {
+                    if case .invalid = err { throw err }
+                    lastError = err
+                    guard attempt < 2 else { throw err }
+                } catch {
+                    lastError = error
+                    guard attempt < 2 else { throw error }
                 }
-                throw error
+            }
+            if let fetched {
+                data = fetched
+            } else {
+                throw lastError ?? ProviderError.upstream("图片加载失败 · \(host)")
             }
         }
-        func isTransient(_ error: Error) -> Bool {
-            if let u = error as? URLError {
-                return [.timedOut, .networkConnectionLost, .cannotConnectToHost, .secureConnectionFailed, .dnsLookupFailed, .cannotFindHost].contains(u.code)
+        return (data, targetURL, finalTransform)
+    }
+
+    /// Final image bytes (transform applied with bounded concurrency).
+    static func load(_ ref: String) async throws -> Data {
+        let raw = try await loadRaw(ref)
+        if let t = raw.transform {
+            nonisolated(unsafe) let transform = t
+            return try await withTransformSlot {
+                try apply(transform, raw.data)
             }
-            if case let ProviderError.upstream(msg) = error {
-                return msg.contains("HTTP 502") || msg.contains("HTTP 503") || msg.contains("HTTP 504") || msg.contains("HTTP 200")
-            }
-            return false
         }
-        var data = Data()
-        var finalTransform: [String: Any]?
-        for attempt in 0..<2 {
-            do {
-                (data, finalTransform) = try await fetchOnce()
-                break
-            } catch {
-                if attempt == 0, PluginFixtures.responder == nil, isTransient(error) {
-                    try? await Task.sleep(for: .milliseconds(300))
-                    try Task.checkCancellation()
-                    continue
+        let ck = CoverCrypto.kind(for: raw.url.absoluteString)
+        if ck != .plain {
+            return try await withTransformSlot {
+                try CoverCrypto.decrypt(raw.data, kind: ck)
+            }
+        }
+        return raw.data
+    }
+
+    /// Display-optimized loader: stripe-unscrambled images return `UIImage` directly without JPEG re-encoding.
+    static func loadForDisplay(_ ref: String) async throws -> DisplayPayload {
+        let raw = try await loadRaw(ref)
+        if let t = raw.transform {
+            if (t["type"] as? String) == "stripes", let n = t["segments"] as? Int, n > 1 {
+                let image = try await withTransformSlot { () throws -> UIImage in
+                    guard let out = ImageStripes.unscrambleImage(raw.data, segments: n) else {
+                        throw ProviderError.invalid("图片还原失败")
+                    }
+                    return out
                 }
-                throw error
+                return .image(image)
             }
+            nonisolated(unsafe) let transform = t
+            let bytes = try await withTransformSlot {
+                try apply(transform, raw.data)
+            }
+            return .data(bytes)
         }
-        if let t = finalTransform {
-            data = try apply(t, data)
-        } else {
-            let ck = CoverCrypto.kind(for: r.url.absoluteString)
-            if ck != .plain { data = try CoverCrypto.decrypt(data, kind: ck) }
+        let ck = CoverCrypto.kind(for: raw.url.absoluteString)
+        if ck != .plain {
+            let bytes = try await withTransformSlot {
+                try CoverCrypto.decrypt(raw.data, kind: ck)
+            }
+            return .data(bytes)
         }
-        return data
+        return .data(raw.data)
     }
 
     static func apply(_ t: [String: Any], _ data: Data) throws -> Data {
@@ -245,6 +340,13 @@ enum ImageStripes {
             out.append((ySrc, yDst, move))
         }
         return out
+    }
+
+    static func unscrambleImage(_ data: Data, segments: Int) -> UIImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        guard let out = unscramble(img, segments: segments) else { return nil }
+        return UIImage(cgImage: out, scale: 1, orientation: .up)
     }
 
     static func unscramble(_ img: CGImage, segments: Int) -> CGImage? {
@@ -456,6 +558,7 @@ struct JSVideoProvider: SiteProvider {
     let source: DramaSource
     var pluginID: String { source.pluginID ?? "" }
     static let homeID = "__home"
+    private var isLivePlugin: Bool { PluginStore.snapshot(pluginID)?.manifest.type == .live }
 
     var categories: [SiteCategory] {
         let cached = PluginStore.snapshot(pluginID)?.cachedCategories ?? []
@@ -499,6 +602,18 @@ struct JSVideoProvider: SiteProvider {
 
     func list(_ c: SiteCategory, page p: Int) async throws -> HGPage {
         if c.id == Self.homeID || c.id.isEmpty {
+            if !PluginRuntime.supportsCapability(pluginID, "home"),
+               PluginRuntime.supportsCapability(pluginID, "category") {
+                let r = try await PluginRuntime.call(pluginID, "category", ["id": "", "page": p, "filters": [String: String]()])
+                if p == 1 {
+                    let cats = PluginOut.categories((r as? [String: Any])?["categories"])
+                    if !cats.isEmpty {
+                        let id = pluginID
+                        await MainActor.run { PluginStore.shared.cacheCategories(id, cats) }
+                    }
+                }
+                return page(r, p)
+            }
             if p > 1 { return HGPage(items: [], hasMore: false) }
             let r = try await PluginRuntime.call(pluginID, "home", [:])
             let cats = PluginOut.categories((r as? [String: Any])?["categories"])
@@ -645,14 +760,61 @@ struct JSVideoProvider: SiteProvider {
         return page(try await PluginRuntime.call(pluginID, "search", arg), p)
     }
 
+    /// Synthesizes a direct-playable live detail with one channel episode (`vid = s.seriesId`, `title = s.title`)
+    /// when a `type: "live"` plugin does not implement `detail()` or `detail()` fails / returns empty lines.
+    private func synthesizedLiveDetail(for s: HGSeries) -> HGSeriesDetail {
+        let title = s.title.trimmingCharacters(in: .whitespacesAndNewlines).nonEmptyOr(s.seriesId)
+        let ep = HGEpisode(
+            ep: 1,
+            vid: s.seriesId,
+            duration: 0,
+            title: title,
+            page: s.subtitle?.nilIfEmpty ?? source.label
+        )
+        var det = HGSeriesDetail(
+            source: source,
+            seriesId: s.seriesId,
+            title: title,
+            cover: s.cover,
+            desc: "",
+            author: s.author,
+            actors: s.actors,
+            onlineTime: s.onlineTime,
+            totalEps: 1,
+            episodes: [ep],
+            tags: s.tags,
+            episodeLabel: "直播"
+        )
+        det.isLive = true
+        return det
+    }
+
     func detail(_ s: HGSeries) async throws -> HGSeriesDetail {
         try await detail(s, page: 1, cursor: nil)
     }
 
     func detail(_ s: HGSeries, page p: Int, cursor: String? = nil) async throws -> HGSeriesDetail {
+        let livePlugin = isLivePlugin
+        if livePlugin && !PluginRuntime.supportsCapability(pluginID, "detail") {
+            guard !ContentFilter.isBlocked([s.title] + s.tags) else { throw ProviderError.unsupported("该内容已被过滤") }
+            return synthesizedLiveDetail(for: s)
+        }
         var arg: [String: Any] = ["id": s.seriesId, "page": max(1, p)]
         if let cursor, !cursor.isEmpty { arg["cursor"] = cursor }
-        let o = try await PluginRuntime.call(pluginID, "detail", arg) as? [String: Any] ?? [:]
+        let rawResult: Any
+        do {
+            rawResult = try await PluginRuntime.call(pluginID, "detail", arg)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if livePlugin {
+                guard !ContentFilter.isBlocked([s.title] + s.tags) else { throw ProviderError.unsupported("该内容已被过滤") }
+                return synthesizedLiveDetail(for: s)
+            }
+            throw error
+        }
+        let o = rawResult as? [String: Any] ?? [:]
+        let isLive = livePlugin || (o["isLive"] as? Bool == true)
         let title = PluginOut.s(o["title"], max: 200).nonEmptyOr(s.title)
         let tags = PluginOut.strings(o["tags"])
         guard !ContentFilter.isBlocked([title] + tags) else { throw ProviderError.unsupported("该内容已被过滤") }
@@ -664,12 +826,21 @@ struct JSVideoProvider: SiteProvider {
             for (i, e) in ((line["episodes"] as? [[String: Any]]) ?? []).prefix(3000).enumerated() {
                 let id = PluginOut.s(e["id"], max: 2000)
                 guard !id.isEmpty else { continue }
+                let fallbackName = isLive ? "频道 \(i + 1)" : "第\(i + 1)集"
                 lineEps.append(HGEpisode(ep: lineEps.count + 1, vid: id, duration: (e["duration"] as? NSNumber)?.intValue ?? 0,
-                                         title: PluginOut.s(e["name"], max: 80).nonEmptyOr("第\(i + 1)集"), page: lineName))
+                                         title: PluginOut.s(e["name"], max: 80).nonEmptyOr(fallbackName), page: lineName))
             }
             if !lineEps.isEmpty { playLines.append(HGPlayLine(id: "l\(li)", name: lineName, episodes: lineEps)) }
         }
-        let eps = playLines.first?.episodes ?? []
+        var eps = playLines.first?.episodes ?? []
+        let parsedBlocks = await parseDetailBlocks(o["blocks"])
+        let isListMode = PluginOut.s(o["mode"], max: 20).lowercased() == "list"
+        let parsedNested: [HGSeries] = isListMode
+            ? PluginOut.unique(((o["items"] as? [[String: Any]]) ?? []).prefix(2000).compactMap(series)) { $0.id }
+            : []
+        if isLive && eps.isEmpty && parsedBlocks.isEmpty && parsedNested.isEmpty {
+            eps = [HGEpisode(ep: 1, vid: s.seriesId, duration: 0, title: title, page: s.subtitle?.nilIfEmpty ?? source.label)]
+        }
         let cover = PluginOut.url(o["cover"])
         let cast: [HGCelebrity] = ((o["cast"] as? [[String: Any]]) ?? []).prefix(40).compactMap { c in
             let cname = PluginOut.s(c["name"], max: 80)
@@ -690,6 +861,10 @@ struct JSVideoProvider: SiteProvider {
         let actorNames = !cast.isEmpty ? cast.map(\.name) : PluginOut.strings(o["actors"])
         let epLabel = PluginOut.s(o["episodeLabel"], max: 40)
         let totalEps = max((o["totalEps"] as? NSNumber)?.intValue ?? 0, eps.count)
+        let defaultEpLabel: String = {
+            if isLive { return eps.count > 1 ? "共\(eps.count)个频道" : "直播" }
+            return eps.count > 1 ? "共\(eps.count)集" : "长视频"
+        }()
         var det = HGSeriesDetail(
             source: source, seriesId: s.seriesId, title: title,
             cover: cover.isEmpty ? s.cover : PluginMedia.ref(plugin: pluginID, url: cover, headers: PluginOut.headers(o["coverHeaders"]), transform: PluginOut.transform(o["coverTransform"])),
@@ -703,15 +878,17 @@ struct JSVideoProvider: SiteProvider {
             cast: cast,
             tags: tags,
             favoriteCount: (o["favoriteCount"] as? NSNumber)?.intValue ?? 0,
-            episodeLabel: epLabel.isEmpty ? (eps.count > 1 ? "共\(eps.count)集" : "长视频") : epLabel,
-            lines: playLines.count > 1 ? playLines : []
+            episodeLabel: epLabel.isEmpty ? defaultEpLabel : epLabel,
+            releaseTime: (o["releaseTime"] as? NSNumber)?.intValue ?? 0,
+            lines: playLines.count > 1 ? playLines : [],
+            isLive: isLive
         )
         det.rating = (o["rating"] as? NSNumber)?.doubleValue ?? 0
         det.ratingCount = PluginOut.s(o["ratingCount"], max: 40)
         det.hotText = PluginOut.s(o["hotText"], max: 40)
-        det.blocks = await parseDetailBlocks(o["blocks"])
-        if PluginOut.s(o["mode"], max: 20).lowercased() == "list" {
-            det.nestedItems = PluginOut.unique(((o["items"] as? [[String: Any]]) ?? []).prefix(2000).compactMap(series)) { $0.id }
+        det.blocks = parsedBlocks
+        if isListMode {
+            det.nestedItems = parsedNested
             let rawTotal = (o["total"] as? NSNumber)?.intValue
                 ?? (o["totalCount"] as? NSNumber)?.intValue
                 ?? Int(PluginOut.s(o["total"] ?? o["totalCount"], max: 20))
@@ -735,8 +912,21 @@ struct JSVideoProvider: SiteProvider {
 
     private func parseDetailBlocks(_ raw: Any?) async -> [HGDetailBlock] {
         guard let list = raw as? [[String: Any]], !list.isEmpty else { return [] }
-        let rec = PluginStore.snapshot(pluginID)
-        let policy = DomainPolicy((rec?.manifest.mediaDomains ?? []) + (rec?.manifest.httpDomains ?? []) + (rec?.extraDomains ?? []))
+        var rec = PluginStore.snapshot(pluginID)
+        var policy = DomainPolicy((rec?.manifest.mediaDomains ?? []) + (rec?.manifest.httpDomains ?? []) + (rec?.extraDomains ?? []))
+        func ensureHostAllowed(_ host: String) async -> Bool {
+            if policy.allows(host) { return true }
+            let granted = await PluginDomainAuthorizer.requestApprovalAsync(
+                pluginID: pluginID,
+                pluginName: rec?.manifest.name ?? pluginID,
+                host: host
+            )
+            if granted, let refreshed = PluginStore.snapshot(pluginID) {
+                rec = refreshed
+                policy = DomainPolicy(refreshed.manifest.mediaDomains + refreshed.manifest.httpDomains + refreshed.extraDomains)
+            }
+            return policy.allows(host)
+        }
         var out: [HGDetailBlock] = []
         for (idx, item) in list.prefix(80).enumerated() {
             let kind = PluginOut.s(item["type"], max: 20).lowercased()
@@ -749,23 +939,24 @@ struct JSVideoProvider: SiteProvider {
                 out.append(HGDetailBlock(id: "b\(idx)", kind: .text(text, heading: heading)))
             case "image":
                 let u = PluginOut.url(item["url"])
-                guard let url = URL(string: u), let host = url.host, url.scheme == "https" || url.scheme == "http",
-                      policy.allows(host), !NetGuard.isIPLiteral(host) else { continue }
+                guard let url = URL(string: u), let host = url.host?.lowercased(), url.scheme == "https" || url.scheme == "http",
+                      !NetGuard.isIPLiteral(host), await ensureHostAllowed(host) else { continue }
                 let caption = PluginOut.s(item["caption"], max: 300).nilIfEmpty
                 if let caption, ContentFilter.isBlocked([caption]) { continue }
                 let ref = PluginMedia.ref(plugin: pluginID, url: u, headers: PluginOut.headers(item["headers"]), transform: PluginOut.transform(item["transform"]))
                 out.append(HGDetailBlock(id: "b\(idx)", kind: .image(url: ref, caption: caption)))
-            case "video":
+            case "video", "audio":
+                let isAudio = kind == "audio"
                 let u = PluginOut.url(item["url"])
-                guard let url = URL(string: u), let host = url.host, url.scheme == "https",
+                guard let url = URL(string: u), let host = url.host?.lowercased(), url.scheme == "https",
                       url.user == nil, url.password == nil, (url.port == nil || url.port == 443),
-                      policy.allows(host), !NetGuard.isIPLiteral(host) else { continue }
+                      !NetGuard.isIPLiteral(host), await ensureHostAllowed(host) else { continue }
                 if PluginFixtures.responder == nil {
                     let blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
                     if blocked { continue }
                 }
                 let fmtRaw = PluginOut.s(item["format"], max: 16).lowercased()
-                let fmt = fmtRaw.isEmpty ? (u.lowercased().contains(".m3u8") ? "hls" : "mp4") : fmtRaw
+                let fmt = fmtRaw.isEmpty ? (u.lowercased().contains(".m3u8") ? "hls" : (isAudio ? "mp3" : "mp4")) : fmtRaw
                 let posterRaw = PluginOut.url(item["poster"])
                 let poster: String? = {
                     guard !posterRaw.isEmpty, let pu = URL(string: posterRaw), let ph = pu.host,
@@ -778,7 +969,11 @@ struct JSVideoProvider: SiteProvider {
                 if hdrs["User-Agent"] == nil { hdrs["User-Agent"] = rec?.learnedUA ?? PluginHostContext.defaultUA }
                 let caption = PluginOut.s(item["caption"], max: 300).nilIfEmpty
                 if let caption, ContentFilter.isBlocked([caption]) { continue }
-                out.append(HGDetailBlock(id: "b\(idx)", kind: .video(url: u, format: fmt, poster: poster, headers: hdrs, caption: caption)))
+                if isAudio {
+                    out.append(HGDetailBlock(id: "b\(idx)", kind: .audio(url: u, format: fmt, poster: poster, headers: hdrs, caption: caption)))
+                } else {
+                    out.append(HGDetailBlock(id: "b\(idx)", kind: .video(url: u, format: fmt, poster: poster, headers: hdrs, caption: caption)))
+                }
             default:
                 continue
             }
@@ -805,8 +1000,13 @@ struct JSVideoProvider: SiteProvider {
     func resolve(_ s: HGSeries, _ ep: HGEpisode) async throws -> HGResolvedVideo {
         let o = try await PluginRuntime.call(pluginID, "play", ["line": ep.page ?? "", "episodeId": ep.vid, "id": s.seriesId]) as? [String: Any] ?? [:]
         guard let rec = PluginStore.snapshot(pluginID) else { throw ProviderError.invalid("插件未安装") }
+        let rawStreams: [[String: Any]] = {
+            if let list = o["streams"] as? [[String: Any]], !list.isEmpty { return list }
+            if !PluginOut.url(o["url"]).isEmpty { return [o] }
+            return []
+        }()
         var streams: [HGStream] = []
-        for (i, st) in ((o["streams"] as? [[String: Any]]) ?? []).prefix(12).enumerated() {
+        for (i, st) in rawStreams.prefix(12).enumerated() {
             let u = PluginOut.url(st["url"])
             // Session-authorized playback URLs: allow any public HTTPS-443 CDN host (including public
             // IP-literal nodes with valid IP TLS certs) while enforcing strict scheme/port/credential/
@@ -823,7 +1023,9 @@ struct JSVideoProvider: SiteProvider {
                 blocked = await Task.detached { NetGuard.resolvesToBlocked(host) }.value
             }
             if blocked { PluginLog.add(pluginID,"✕ 丢弃解析到内网的媒体地址");continue }
-            let fmt = (st["format"] as? String) ?? (u.contains(".m3u8") ? "hls" : "mp4")
+            let rawFmt = PluginOut.s(st["format"], max: 32).lowercased()
+            let urlContainer = MediaContainer.from(url: url)
+            let fmt = rawFmt.isEmpty ? (urlContainer == .hls ? "hls" : (urlContainer == .mp4 ? "mp4" : "")) : rawFmt
             var key = PluginOut.s(st["key"], max: 64)
             var inlineManifest: String? = nil
             if let rawManifest = st["hlsManifest"] as? String, rawManifest.contains("#EXTM3U"), rawManifest.utf8.count <= (2 << 20) {
@@ -840,13 +1042,22 @@ struct JSVideoProvider: SiteProvider {
             }
             let kind: MediaKind = {
                 if fmt == "cenc" { return .mp4Cenc }
-                if fmt == "hls" || inlineManifest != nil { return key.isEmpty ? .hls : .hlsAES }
+                if fmt == "hls" || fmt == "m3u8" || inlineManifest != nil { return key.isEmpty ? .hls : .hlsAES }
                 return key.isEmpty ? .mp4Clear : .mp4Cenc
             }()
             var h = PluginOut.headers(st["headers"])
             if h["User-Agent"] == nil { h["User-Agent"] = rec.learnedUA ?? PluginHostContext.defaultUA }
+            let mimeHint: String? = {
+                if fmt == "hls" || fmt == "m3u8" || inlineManifest != nil { return "application/x-mpegURL" }
+                if fmt == "mp4" { return "video/mp4" }
+                if fmt == "flv" { return "video/x-flv" }
+                if fmt == "ts" || fmt == "mpegts" { return "video/mp2t" }
+                if fmt == "dash" || fmt == "mpd" { return "application/dash+xml" }
+                if !fmt.isEmpty && fmt != "cenc" { return fmt }
+                return nil
+            }()
             streams.append(HGStream(streamId: "p\(i)", quality: PluginOut.s(st["name"], max: 40).nonEmptyOr(host), url: u, key: key,
-                                    kind: kind, headers: h, hlsManifest: inlineManifest))
+                                    kind: kind, headers: h, format: mimeHint, hlsManifest: inlineManifest))
         }
         guard let first = streams.first else { throw ProviderError.upstream("插件没有返回可播放的公网 HTTPS 地址") }
         let danmakuURL = PluginDanmaku.capturePlayDanmaku(
@@ -973,6 +1184,19 @@ final class PluginAccountManager: ObservableObject {
         persistProfiles()
     }
 
+    func setFallbackProfile(_ pluginID: String, nickname: String, avatarUrl: String = "", subtitle: String = "已登录") {
+        let cleanNick = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanNick.isEmpty else { return }
+        let existing = profiles[pluginID]
+        profiles[pluginID] = PluginAccountProfile(
+            id: existing?.id ?? "",
+            nickname: cleanNick,
+            avatarUrl: avatarUrl.isEmpty ? (existing?.avatarUrl ?? "") : avatarUrl,
+            subtitle: subtitle
+        )
+        persistProfiles()
+    }
+
     func startQrLogin(_ pluginID: String) async throws -> PluginQrSession {
         let o = try await PluginRuntime.call(pluginID, "authQrStart", [:], timeout: 15, countWatchdog: false) as? [String: Any] ?? [:]
         let token = PluginOut.s(o["token"], max: 500)
@@ -1071,9 +1295,9 @@ final class PluginAccountManager: ObservableObject {
         if PluginRuntime.supportsCapability(pluginID, "accountHistory") || PluginRuntime.supportsCapability(pluginID, "account") {
             do {
                 let o = try await PluginRuntime.call(pluginID, "accountHistory", ["page": 1], timeout: 20, countWatchdog: false) as? [String: Any] ?? [:]
-                let rawItems = (o["items"] as? [[String: Any]]) ?? []
+                let rawItems = Array(((o["items"] as? [[String: Any]]) ?? []).prefix(200))
                 var cloudProgress: [WatchProgress] = []
-                for it in rawItems.prefix(200) {
+                for (idx, it) in rawItems.enumerated() {
                     let sid = PluginOut.s(it["seriesId"] ?? it["id"], max: 120)
                     let title = PluginOut.s(it["title"], max: 200)
                     guard !sid.isEmpty, !ContentFilter.isBlocked([title]) else { continue }
@@ -1084,15 +1308,13 @@ final class PluginAccountManager: ObservableObject {
                     let posMs = (it["positionMs"] as? NSNumber)?.doubleValue ?? 0
                     let durMs = (it["durationMs"] as? NSNumber)?.doubleValue ?? 0
                     let updMs = (it["updatedAtMs"] as? NSNumber)?.doubleValue ?? 0
-                    let updatedAt = updMs > 1_000_000_000_000 ? Date(timeIntervalSince1970: updMs / 1000.0)
-                        : (updMs > 1_000_000_000 ? Date(timeIntervalSince1970: updMs) : Date())
+                    let updatedAt = LibraryStore.cloudHistoryDate(rawUpdatedAtMs: updMs, index: idx, total: rawItems.count)
                     let series = HGSeries(source: src, seriesId: sid, title: title.isEmpty ? sid : title, cover: cover, episodeCount: epCount)
                     cloudProgress.append(WatchProgress(series: series, episodeIndex: max(0, ep - 1), episodeNumber: ep,
                                                        seconds: max(0, posMs / 1000.0), duration: max(0, durMs / 1000.0), updatedAt: updatedAt))
                 }
                 if !cloudProgress.isEmpty {
-                    LibraryStore.shared.mergeCloudWatchHistory(cloudProgress)
-                    syncedHist = cloudProgress.count
+                    syncedHist = LibraryStore.shared.mergeCloudWatchHistory(cloudProgress, restoreCleared: force)
                 }
             } catch {
                 firstErr = error.localizedDescription
@@ -1375,11 +1597,41 @@ struct JSMusicProvider: Sendable {
         return PluginOut.unique(arr.prefix(limit).compactMap(parseTrack)) { $0.id }
     }
 
-    func search(_ query: String, limit: Int = 20) async -> [MusicTrack] {
-        guard PluginRuntime.supportsCapability(pluginID, "search") else { return [] }
-        guard let raw = try? await PluginRuntime.call(pluginID, "search", ["keyword": query, "page": 1, "limit": limit], timeout: 15) else { return [] }
-        if let o = raw as? [String: Any] { return parseTracks(o["items"], limit: limit) }
-        return parseTracks(raw, limit: limit)
+    func searchPage(_ query: String, page: Int = 1, limit: Int = 50) async -> (tracks: [MusicTrack], hasMore: Bool) {
+        guard PluginRuntime.supportsCapability(pluginID, "search") else { return ([], false) }
+        let effectivePage = max(1, page)
+        let effectiveLimit = max(1, limit)
+        guard let raw = try? await PluginRuntime.call(
+            pluginID,
+            "search",
+            ["keyword": query, "page": effectivePage, "limit": effectiveLimit],
+            timeout: 18
+        ) else { return ([], false) }
+        if let o = raw as? [String: Any] {
+            let rawItems: Any? = o["items"] ?? o["songs"] ?? o["list"] ?? {
+                if let arr = o["data"] as? [[String: Any]] { return arr }
+                if let nested = o["data"] as? [String: Any] {
+                    return nested["items"] ?? nested["songs"] ?? nested["list"]
+                }
+                return o["data"]
+            }()
+            let tracks = parseTracks(rawItems, limit: effectiveLimit)
+            let hasMore: Bool
+            if let explicit = o["hasMore"] as? Bool {
+                hasMore = explicit
+            } else if let isEnd = o["isEnd"] as? Bool {
+                hasMore = !isEnd
+            } else {
+                hasMore = tracks.count >= min(effectiveLimit, 15)
+            }
+            return (tracks, hasMore && !tracks.isEmpty)
+        }
+        let tracks = parseTracks(raw, limit: effectiveLimit)
+        return (tracks, tracks.count >= min(effectiveLimit, 15))
+    }
+
+    func search(_ query: String, limit: Int = 50) async -> [MusicTrack] {
+        await searchPage(query, page: 1, limit: limit).tracks
     }
 
     func charts(limit: Int = 10) async -> [MusicChart] {
@@ -1412,12 +1664,8 @@ struct JSMusicProvider: Sendable {
         }
     }
 
-    func playlists(limit: Int = 12) async -> (playlists: [MusicPlaylist], personalized: Bool) {
-        guard PluginRuntime.supportsCapability(pluginID, "playlists") else { return ([], false) }
-        guard let o = try? await PluginRuntime.call(pluginID, "playlists", ["limit": limit], timeout: 20) as? [String: Any] else { return ([], false) }
-        let personalized = (o["personalized"] as? Bool) ?? false
-        let arr = (o["items"] as? [[String: Any]]) ?? []
-        let list = arr.prefix(limit).compactMap { item -> MusicPlaylist? in
+    private func parsePlaylistItems(_ arr: [[String: Any]], limit: Int) -> [MusicPlaylist] {
+        arr.prefix(limit).compactMap { item -> MusicPlaylist? in
             let rid = PluginOut.s(item["id"], max: 120)
             let name = PluginOut.s(item["name"], max: 160)
             guard !rid.isEmpty, !name.isEmpty else { return nil }
@@ -1439,7 +1687,27 @@ struct JSMusicProvider: Sendable {
                 pluginId: pluginID
             )
         }
-        return (list, personalized)
+    }
+
+    func playlists(limit: Int = 12) async -> (playlists: [MusicPlaylist], personalized: Bool) {
+        guard PluginRuntime.supportsCapability(pluginID, "playlists") else { return ([], false) }
+        guard let o = try? await PluginRuntime.call(pluginID, "playlists", ["limit": limit], timeout: 20) as? [String: Any] else { return ([], false) }
+        let personalized = (o["personalized"] as? Bool) ?? false
+        let arr = (o["items"] as? [[String: Any]]) ?? []
+        return (parsePlaylistItems(arr, limit: limit), personalized)
+    }
+
+    func searchPlaylists(_ keyword: String, page: Int = 1, limit: Int = 16) async -> [MusicPlaylist] {
+        let q = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, PluginRuntime.supportsCapability(pluginID, "searchPlaylists") else { return [] }
+        guard let raw = try? await PluginRuntime.call(
+            pluginID,
+            "searchPlaylists",
+            ["keyword": q, "page": page, "limit": limit],
+            timeout: 18
+        ) else { return [] }
+        let arr = (raw as? [String: Any])?["items"] as? [[String: Any]] ?? (raw as? [[String: Any]]) ?? []
+        return parsePlaylistItems(arr, limit: limit)
     }
 
     func playlistDetail(id: String) async -> [MusicTrack] {

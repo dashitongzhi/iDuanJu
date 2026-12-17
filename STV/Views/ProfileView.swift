@@ -1,13 +1,16 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct ProfileView: View {
     @State private var message: String?
     @State private var loginPluginID: String?
     @State private var backupBusy: String?
     @State private var refreshTick = 0
+    @State private var showUpdateMirror = false
+    @State private var showReleaseList = false
 
     @ObservedObject private var webdav = WebDAVSync.shared
+    @ObservedObject private var theme = AppThemeStore.shared
+    @ObservedObject private var updater = AppUpdater.shared
     @Environment(\.layoutMetrics) private var layout
 
     var body: some View {
@@ -28,17 +31,19 @@ struct ProfileView: View {
                 .padding(.horizontal, layout.tier == .compact ? 20 : layout.pagePadding)
 
                 if layout.tier == .expanded {
-                    HStack(alignment: .top, spacing: 24) {
+                    HStack(alignment: .top, spacing: 20) {
                         VStack(alignment: .leading, spacing: 22) {
                             PluginAccountsSection(message: $message, loginPluginID: $loginPluginID)
                             ProfileLibrary(compactGrid: true)
+                            ProfileLinks(refreshTick: refreshTick)
+                            versionFooter
                         }
-                        .frame(minWidth: 330, idealWidth: 390, maxWidth: 430)
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
                         VStack(alignment: .leading, spacing: 22) {
-                            ProfileLinks(refreshTick: refreshTick)
+                            ProfileAppearanceSection()
+                            updateSection
                             backupAndMaintenance
-                            versionFooter
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -49,7 +54,9 @@ struct ProfileView: View {
                     VStack(alignment: .leading, spacing: 24) {
                         PluginAccountsSection(message: $message, loginPluginID: $loginPluginID)
                         ProfileLibrary()
+                        ProfileAppearanceSection()
                         ProfileLinks(refreshTick: refreshTick)
+                        updateSection
                         backupAndMaintenance
                         versionFooter
                     }
@@ -74,10 +81,41 @@ struct ProfileView: View {
                 }
             }
         }
+        .sheet(isPresented: $showUpdateMirror) {
+            AppUpdateMirrorSheet(updater: updater) { toast in
+                message = toast
+            }
+        }
+        .sheet(isPresented: $showReleaseList) {
+            AppReleaseListSheet(updater: updater)
+        }
         .dsToast($message, icon: "checkmark.circle.fill", bottom: 16)
     }
 
     private struct LoginTarget: Identifiable { let id: String }
+
+    @ViewBuilder private var updateSection: some View {
+        DSSection("版本列表", separatorInset: 58) {
+            DSRow(
+                "iOS 版本列表",
+                icon: "clock.arrow.circlepath",
+                subtitle: "查看全部 iOS 历史版本，可按需手动下载 IPA 升级或回退",
+                value: updater.currentVersionString,
+                chevron: true
+            ) {
+                showReleaseList = true
+            }
+            DSRow(
+                "下载加速镜像",
+                icon: "network",
+                subtitle: "国内网络可配置 GitHub 加速前缀",
+                value: updater.mirrorLabel,
+                chevron: true
+            ) {
+                showUpdateMirror = true
+            }
+        }
+    }
 
     @ViewBuilder private var backupAndMaintenance: some View {
         DSSection(
@@ -98,10 +136,6 @@ struct ProfileView: View {
             ) { Task { await importBackup() } }
         }
         DSSection("维护", separatorInset: 58) {
-            maintenance("重置红果设备注册", "iphone.radiowaves.left.and.right") {
-                await HongguoClient.shared.resetDevice()
-                message = "已重置红果设备"
-            }
             maintenance("重启插件运行时", "arrow.counterclockwise") {
                 PluginRuntime.unloadAll()
                 message = "已重载所有插件运行时"
@@ -156,7 +190,7 @@ struct ProfileView: View {
         } catch CocoaError.fileReadTooLarge {
             message = "备份文件过大（超过 128 MB）"
         } catch {
-            message = "恢复失败：\(error.localizedDescription)"
+            message = error.localizedDescription
         }
     }
 }
@@ -317,47 +351,172 @@ private struct ProfileLibrary: View {
     }
 }
 
+private struct ProfileAppearanceSection: View {
+    @ObservedObject private var theme = AppThemeStore.shared
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("外观与主题")
+                .dsFont(13, .semibold, relativeTo: .footnote)
+                .foregroundStyle(STVTheme.secondary)
+                .padding(.horizontal, 20)
+
+            VStack(spacing: 14) {
+                HStack(spacing: 10) {
+                    ForEach(AppVisualTheme.allCases) { option in
+                        themeTile(option)
+                    }
+                }
+
+                SegmentedTabs(
+                    items: AppAppearanceMode.allCases,
+                    selection: $theme.appearance,
+                    label: \.title,
+                    idPrefix: "profile.appearance"
+                )
+            }
+            .padding(14)
+            .dsCard(20)
+            .padding(.horizontal, 16)
+        }
+    }
+
+    private func themeTile(_ option: AppVisualTheme) -> some View {
+        let on = theme.visualTheme == option
+        let isGlass = option == .liquidGlass
+        let previewAccent: Color = STVTheme.accent
+        let previewBg: Color = scheme == .dark
+            ? Color(red: 0.08, green: 0.08, blue: 0.095)
+            : Color(red: 0.965, green: 0.955, blue: 0.925)
+
+        return Button {
+            guard !on else { return }
+            DS.tick()
+            withAnimation(DS.motion(DS.select, reduce: reduceMotion)) {
+                theme.visualTheme = option
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                ZStack(alignment: .bottomLeading) {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(previewBg)
+                        .frame(height: 52)
+                        .overlay(alignment: .topTrailing) {
+                            Circle()
+                                .fill(previewAccent.opacity(isGlass ? 0.30 : 0.20))
+                                .frame(width: 34, height: 34)
+                                .blur(radius: 8)
+                                .offset(x: 6, y: -6)
+                        }
+                        .overlay {
+                            if isGlass {
+                                HStack(spacing: 6) {
+                                    Capsule()
+                                        .fill(
+                                            LinearGradient(
+                                                colors: scheme == .dark
+                                                    ? [Color.white.opacity(0.24), Color.white.opacity(0.08)]
+                                                    : [Color.white.opacity(0.88), Color.white.opacity(0.45)],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                        )
+                                        .overlay(Capsule().strokeBorder(Color.white.opacity(scheme == .dark ? 0.36 : 0.80), lineWidth: 0.9))
+                                        .frame(width: 44, height: 18)
+                                    YMDoodleSparkle()
+                                        .fill(previewAccent)
+                                        .frame(width: 14, height: 14)
+                                }
+                                .padding(.horizontal, 10)
+                            } else {
+                                HStack(spacing: 6) {
+                                    Capsule()
+                                        .fill(scheme == .dark ? Color.white.opacity(0.10) : Color.white.opacity(0.92))
+                                        .overlay(
+                                            Capsule().strokeBorder(
+                                                scheme == .dark ? Color.white.opacity(0.28) : Color.black.opacity(0.20),
+                                                style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [4, 3])
+                                            )
+                                        )
+                                        .frame(width: 44, height: 18)
+                                    YMDoodleSparkle()
+                                        .fill(previewAccent)
+                                        .frame(width: 14, height: 14)
+                                }
+                                .padding(.horizontal, 10)
+                            }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+
+                HStack(spacing: 4) {
+                    Text(option.title)
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(on ? STVTheme.accent : STVTheme.text)
+                    Spacer(minLength: 0)
+                    Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(on ? STVTheme.accent : STVTheme.tertiary)
+                }
+
+                Text(option.subtitle)
+                    .font(.system(size: 11))
+                    .foregroundStyle(STVTheme.secondary)
+                    .lineLimit(1)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(on ? STVTheme.accentSoft : STVTheme.glass)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .strokeBorder(on ? STVTheme.accentLine : STVTheme.hairline, lineWidth: on ? 1.4 : 0.8)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        }
+        .buttonStyle(PressScale(scale: 0.97))
+        .accessibilityIdentifier("profile.theme.\(option.rawValue)")
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
 private struct ProfileLinks: View {
     var refreshTick: Int = 0
     @ObservedObject private var gate = SourceGate.shared
-    @ObservedObject private var plugins = PluginStore.shared
     /// Counts of stores that load from disk: read after the first frame instead of while 我的 is being built.
     @State private var counts = Counts()
     private struct Counts: Equatable { var channels: String?; var manga: String?; var music: String?; var downloads: String?; var plugins: String? }
 
     var body: some View {
-        let totalExt = plugins.visiblePlugins.count
-        let enabledExt = plugins.visiblePlugins.filter(\.enabled).count
-        let pluginsBadge = totalExt > 0 ? "已启用 \(enabledExt) / \(totalExt)" : nil
-        let sourcesBadge = gate.lockEnabled && !gate.unlocked
-            ? "已锁定"
-            : (gate.enabledCount > 0 ? "18+ 已开 \(gate.enabledCount) 个" : "仅内置常规")
         Group {
-            DSSection("阅读与频道", separatorInset: 58) {
+            DSSection(separatorInset: 58) {
                 DSLinkRow("Telegram 频道", route: Route.channels, icon: "paperplane", value: counts.channels)
                 DSLinkRow("漫画", route: Route.mangaHome, icon: "book", value: counts.manga)
-                DSLinkRow("小说", route: Route.novel, icon: "text.book.closed")
                 DSLinkRow("音乐与音源设置", route: Route.musicSettings, icon: "music.note.list", value: counts.music)
                 DSLinkRow("下载管理", route: Route.downloads, icon: "arrow.down.circle", value: counts.downloads)
             }
-            DSSection("扩展与片源", separatorInset: 58) {
+            DSSection(separatorInset: 58) {
                 DSLinkRow("红果账号同步", route: Route.hongguoAccount, icon: "arrow.triangle.2.circlepath", value: HGAccountSync.shared.active ? "已登录" : nil)
-                DSLinkRow("片源管理", route: Route.sources, icon: "square.stack.3d.down.right", value: sourcesBadge)
-                DSLinkRow("插件", route: Route.plugins, icon: "puzzlepiece.extension", value: pluginsBadge ?? counts.plugins)
+                    DSLinkRow("片源管理", route: Route.sources, icon: "square.stack.3d.down.right", value: counts.plugins ?? "插件驱动")
+                DSLinkRow("插件", route: Route.plugins, icon: "puzzlepiece.extension", value: counts.plugins)
                 DSLinkRow("内容过滤词表", route: Route.contentFilter, icon: "line.3.horizontal.decrease.circle", value: ContentFilterStore.shared.isDefault ? nil : "已自定义")
                 DSLinkRow("开源许可", route: Route.licenses, icon: "doc.text")
             }
         }
-        .task(id: "\(plugins.revision)|\(gate.revision)|\(gate.unlocked)|\(gate.adultManga)|\(gate.adultChannels)|\(refreshTick)") {
+        .task(id: refreshTick) {
             await Task.yield()
-            let extCount = PluginStore.shared.visiblePlugins.count
+            let plugins = PluginStore.shared.visiblePlugins.count
             let loggedInCount = MusicStore.shared.sourcePrefs.filter { $0.customCookie?.isEmpty == false }.count
             let musicSrc = MusicStore.shared.enabledOnlineSources.count + MusicStore.shared.nasConfigs.count
-            counts = Counts(channels: TGStore.shared.visibleChannels.isEmpty ? nil : "\(TGStore.shared.visibleChannels.count) 个",
+            counts = Counts(channels: "\(TGStore.shared.visibleChannels.count) 个",
                             manga: MangaStore.shared.favorites.isEmpty ? nil : "收藏 \(MangaStore.shared.favorites.count)",
                             music: loggedInCount > 0 ? "已登录 \(loggedInCount) · \(musicSrc) 源" : "\(musicSrc) 源",
                             downloads: TGDownloads.shared.visible.isEmpty ? nil : "\(TGDownloads.shared.visible.count)",
-                            plugins: extCount > 0 ? "\(extCount) 个" : nil)
+                            plugins: plugins > 0 ? "\(plugins) 个" : nil)
         }
     }
 }

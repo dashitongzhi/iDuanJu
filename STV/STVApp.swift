@@ -3,12 +3,12 @@ import SwiftUI
 @main
 struct STVApp: App {
     @UIApplicationDelegateAdaptor(OrientationGate.self) private var orientation
+    @ObservedObject private var theme = AppThemeStore.shared
     @ObservedObject private var statusBar = StatusBarGate.shared
     init() {
         CFSolver.install()
-        SiteNetworkMonitor.shared.start()
-        // Load plugin index before anything reads `Sites.all` or `SourceGate`.
-        MainActor.assumeIsolated { _ = PluginStore.shared }
+        // Load plugin indexes & theme before anything reads `Sites.all`, `SourceGate`, or `STVTheme`.
+        MainActor.assumeIsolated { _ = AppThemeStore.shared; _ = PluginStore.shared }
     }
     private var shotMode: Bool {
         ProcessInfo.processInfo.environment["STV_SHOTS"] == "1"
@@ -28,7 +28,7 @@ struct STVApp: App {
     private var actorShot: String { ProcessInfo.processInfo.environment["STV_ACTOR"] ?? "" }
     var body: some Scene {
         WindowGroup {
-            StatusBarContainer {
+            StatusBarContainer(appearance: theme.appearance) {
                 Group {
                     if let r = DebugRoute.current {
                         DebugRouteHost(route: r)
@@ -49,6 +49,7 @@ struct STVApp: App {
                     }
                 }
                 .tint(STVTheme.accent)
+                .environment(\.appVisualTheme, theme.visualTheme)
                 .task {
                     await CFCookies.restoreFromWebKit()
                     try? await Task.sleep(nanoseconds: 1_500_000_000)

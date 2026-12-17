@@ -82,53 +82,6 @@ final class PrefetchTests: XCTestCase {
         try? FileManager.default.removeItem(at: dir)
     }
 
-    func testPrefetcherDeduplicatesConcurrentOnDemandFetch() async throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pf-dedup-\(UUID().uuidString)")
-        let store = PrefetchStore(root: dir)
-        defer { try? FileManager.default.removeItem(at: dir) }
-
-        let lock = NSLock()
-        var fetchCount = 0
-        let payload = Data("ts-segment-bytes".utf8)
-        let unit = PrefetchUnit(key: "seg0", url: URL(string: "https://cdn.example/seg0.ts")!, range: nil, start: 0, duration: 6)
-        let pf = Prefetcher(token: "tok", budget: 0, headers: [:], store: store) { _, _ in
-            lock.withLock { fetchCount += 1 }
-            try await Task.sleep(for: .milliseconds(60))
-            return payload
-        }
-        pf.setUnits([unit])
-
-        async let first = pf.data(for: unit.key, fallback: unit)
-        async let second = pf.data(for: unit.key, fallback: unit)
-        let (a, b) = try await (first, second)
-
-        XCTAssertEqual(a, payload)
-        XCTAssertEqual(b, payload)
-        XCTAssertEqual(lock.withLock { fetchCount }, 1)
-    }
-
-    func testAdaptiveEffectiveBudgetAndCacheCap() {
-        let gb = Int64(1_073_741_824)
-        let mb = Int64(1_048_576)
-        XCTAssertEqual(BufferSettings.effectiveBudget(configuredMB: 0, freeBytes: 20 * gb), 0)
-
-        let lowFree = 900 * mb
-        XCTAssertEqual(BufferSettings.effectiveBudget(configuredMB: 500, freeBytes: lowFree), 0)
-        XCTAssertEqual(BufferSettings.effectiveCacheCap(freeBytes: lowFree), 0)
-
-        let tightFree = BufferSettings.lowStorage + 800 * mb
-        XCTAssertEqual(BufferSettings.effectiveBudget(configuredMB: 500, freeBytes: tightFree), Int(200 * mb))
-        XCTAssertEqual(BufferSettings.effectiveCacheCap(freeBytes: tightFree), 400 * mb)
-
-        let minimalFree = BufferSettings.lowStorage + 100 * mb
-        XCTAssertEqual(BufferSettings.effectiveBudget(configuredMB: 500, freeBytes: minimalFree), Int(64 * mb))
-        XCTAssertEqual(BufferSettings.effectiveCacheCap(freeBytes: minimalFree), 256 * mb)
-
-        let ampleFree = 20 * gb
-        XCTAssertEqual(BufferSettings.effectiveBudget(configuredMB: 500, freeBytes: ampleFree), Int(500 * mb))
-        XCTAssertEqual(BufferSettings.effectiveCacheCap(freeBytes: ampleFree), BufferSettings.cacheCap)
-    }
-
     /// Real network: Apple's public bipbop HLS through the loopback proxy, prefetch until the byte budget,
     /// then a seek re-targets the prefetch. Budget = TEST_RUNNER_STV_LIVE_PREFETCH_MB (default 40).
     func testLiveAppleHLSPrefetchReachesBudget() async throws {

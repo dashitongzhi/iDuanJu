@@ -35,24 +35,58 @@ final class PluginThread: Thread, @unchecked Sendable {
 
 /// What a plugin's host calls can touch: its own manifest, its own cookie jar / storage / settings / log.
 final class PluginHostContext: @unchecked Sendable {
+    final class PolicyBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private let baseDomains: [String]
+        private var extraDomains: [String]
+        private var cached: DomainPolicy
+
+        init(baseDomains: [String], extraDomains: [String]) {
+            self.baseDomains = baseDomains
+            self.extraDomains = extraDomains
+            self.cached = DomainPolicy(baseDomains + extraDomains)
+        }
+
+        func policy() -> DomainPolicy {
+            lock.lock(); defer { lock.unlock() }
+            return cached
+        }
+
+        func domains() -> [String] {
+            lock.lock(); defer { lock.unlock() }
+            return baseDomains + extraDomains
+        }
+
+        func add(_ ruleText: String) {
+            lock.lock()
+            if !extraDomains.contains(ruleText) {
+                extraDomains.append(ruleText)
+                cached = DomainPolicy(baseDomains + extraDomains)
+            }
+            lock.unlock()
+        }
+    }
+
     let id: String
     let manifest: PluginManifest
     let dir: URL
     let net: PluginNet
     let html = HTMLSession()
+    private let policyBox: PolicyBox
     private var settings: [String: String]
     private let lock = NSLock()
     private var kv: [String: Any]
     private var requestsThisCall = 0
     static let maxRequestsPerCall = 60
     static let storageLimit = 1 << 20
-    private let uaLock = NSLock()
     private var _learnedUA: String?
     var learnedUA: String? {
-        get { uaLock.lock(); defer { uaLock.unlock() }; return _learnedUA }
-        set { uaLock.lock(); _learnedUA = newValue; uaLock.unlock() }
+        get { lock.lock(); defer { lock.unlock() }; return _learnedUA }
+        set { lock.lock(); _learnedUA = newValue; lock.unlock() }
     }
-    let allowedDomains: [String]
+
+    var domainPolicy: DomainPolicy { policyBox.policy() }
+    var allowedDomains: [String] { policyBox.domains() }
 
     init(manifest: PluginManifest, dir: URL, settings: [String: String], extraDomains: [String], learnedUA: String?) {
         id = manifest.id
@@ -60,14 +94,34 @@ final class PluginHostContext: @unchecked Sendable {
         self.dir = dir
         self.settings = settings
         self._learnedUA = learnedUA
-        self.allowedDomains = manifest.httpDomains + extraDomains
         let jar = PluginCookieJar(file: dir.appendingPathComponent("cookies.plist"), persistSessionCookies: manifest.allowsLogin)
-        let policy = DomainPolicy(manifest.httpDomains + extraDomains)
+        let box = PolicyBox(baseDomains: manifest.httpDomains, extraDomains: extraDomains)
+        self.policyBox = box
         let rules = manifest.cookieShareRules
         let pid = manifest.id
-        net = PluginNet(pluginID: pid, jar: jar, policy: { policy }, shareRules: { rules }, log: { PluginLog.add(pid, $0) })
+        let pname = manifest.name
+        net = PluginNet(
+            pluginID: pid,
+            jar: jar,
+            policy: { box.policy() },
+            shareRules: { rules },
+            onUnauthorizedDomain: { host in
+                PluginDomainAuthorizer.requestApprovalBlocking(
+                    pluginID: pid,
+                    pluginName: pname,
+                    host: host,
+                    isAlreadyAllowed: { box.policy().allows(host) },
+                    onGrant: { box.add($0) }
+                )
+            },
+            log: { PluginLog.add(pid, $0) }
+        )
         let f = dir.appendingPathComponent("storage.json")
         kv = (try? Data(contentsOf: f)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+    }
+
+    func addExtraDomain(_ ruleText: String) {
+        policyBox.add(ruleText)
     }
 
     func beginCall() { requestsThisCall = 0 }
@@ -160,10 +214,7 @@ final class PluginHostContext: @unchecked Sendable {
                 return .success(nil)
             case "settings.all":
                 var visible = settings
-                for s in manifest.settings ?? [] where s.type == "secret" {
-                    let hasVal = !(PluginSecrets.get(id, s.key) ?? "").isEmpty
-                    visible[s.key] = hasVal ? "@@secret:\(s.key)@@" : ""
-                }
+                for s in manifest.settings ?? [] where s.type == "secret" { visible[s.key] = (PluginSecrets.get(id, s.key) ?? "").isEmpty ? "" : "@@secret:\(s.key)@@" }
                 for s in manifest.settings ?? [] where visible[s.key] == nil { visible[s.key] = s.default ?? "" }
                 return .success(try out(visible))
             case "log":
@@ -382,7 +433,7 @@ final class PluginInstance: @unchecked Sendable {
                 exported = Set([
                     "init", "home", "category", "search", "detail", "play", "pages", "danmaku",
                     "filterPanel", "peopleRank", "person", "suggestions",
-                    "charts", "playlists", "playlistDetail", "daily", "fm", "lyrics", "artist", "album", "accountPlaylists",
+                    "charts", "playlists", "searchPlaylists", "playlistDetail", "daily", "fm", "lyrics", "artist", "album", "accountPlaylists",
                     "authQrStart", "authQrPoll",
                     "accountProfile", "accountLogout", "accountHistory", "accountReportProgress",
                     "accountFavorites", "accountSetFavorite",
@@ -522,6 +573,9 @@ enum PluginLog {
         pendingPersist.remove(id)
         lock.unlock()
         queue.async { try? "".write(to: file(id), atomically: true, encoding: .utf8) }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Self.changed, object: id)
+        }
     }
 
     private static func file(_ id: String) -> URL { PluginPaths.dir(id).appendingPathComponent("log.txt") }

@@ -10,9 +10,8 @@ enum EpisodePlaybackLoader {
     }
 
     private static func fileURL(vid: String, stream: HGStream) -> URL {
-        let safeVid = vid.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
         let safeId = (stream.streamId ?? stream.quality ?? "default").filter { $0.isLetter || $0.isNumber || $0 == "_" }
-        return cacheDir.appendingPathComponent("\(safeVid)-\(safeId).mp4")
+        return cacheDir.appendingPathComponent("\(vid)-\(safeId).mp4")
     }
 
     private actor Inflight {
@@ -27,10 +26,15 @@ enum EpisodePlaybackLoader {
     }
     private static let inflight = Inflight()
 
-    /// Previously decrypted copy of this stream, if still on disk.
+    /// Previously decrypted copy of this stream, if still on disk and non-empty.
     static func cachedFile(vid: String, stream: HGStream) -> URL? {
         let out = fileURL(vid: vid, stream: stream)
         guard FileManager.default.fileExists(atPath: out.path) else { return nil }
+        let size = (try? FileManager.default.attributesOfItem(atPath: out.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else {
+            try? FileManager.default.removeItem(at: out)
+            return nil
+        }
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: out.path)
         return out
     }
@@ -48,13 +52,12 @@ enum EpisodePlaybackLoader {
     }()
 
     static func playableFile(vid: String, stream: HGStream, direct: Bool = false) async throws -> URL {
-        let out = fileURL(vid: vid, stream: stream)
-        if FileManager.default.fileExists(atPath: out.path) {
-            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: out.path)
-            return out
+        if let existing = cachedFile(vid: vid, stream: stream) {
+            return existing
         }
+        let out = fileURL(vid: vid, stream: stream)
         return try await inflight.run(key: out.lastPathComponent) {
-            if FileManager.default.fileExists(atPath: out.path) { return out }
+            if let existing = cachedFile(vid: vid, stream: stream) { return existing }
             guard let src = URL(string: stream.url) else { throw URLError(.badURL) }
 
             let tmp: URL
@@ -103,20 +106,5 @@ enum EpisodePlaybackLoader {
             return a > b
         }
         for f in sorted.dropFirst(keep) { try? fm.removeItem(at: f) }
-    }
-
-    static func diskBytes() -> Int64 {
-        let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else { return 0 }
-        return files.reduce(Int64(0)) { acc, u in
-            let v = try? u.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-            return acc + (v?.isRegularFile == true ? Int64(v?.fileSize ?? 0) : 0)
-        }
-    }
-
-    static func clearAll() {
-        let fm = FileManager.default
-        try? fm.removeItem(at: cacheDir)
-        try? fm.createDirectory(at: cacheDir, withIntermediateDirectories: true)
     }
 }

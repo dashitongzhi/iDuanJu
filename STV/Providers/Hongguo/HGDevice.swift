@@ -45,30 +45,7 @@ struct HGDevice: Codable {
         var s = String(Int.random(in: 1...9)); while s.count < n { s += String(Int.random(in: 0...9)) }; return s
     }
 
-    /// Verified fallback device from `HGProtocol` (or built-in `HGPlayerIdentity.fallbackVerified`).
-    /// Used when `device_register` hosts (`log.snssdk.com`, `log5-applog-*.fqnovel.com`) are blocked by DNS/ad-blockers.
-    static func fallback() -> HGDevice {
-        let fb = HGProtocol.shared.current.fallbackIdentity ?? HGPlayerIdentity.fallbackVerified
-        return HGDevice(
-            deviceId: fb.deviceId,
-            iid: fb.iid,
-            cdid: fb.cdid,
-            openudid: fb.openudid,
-            sessionEntropy: Bytes.hex(Bytes.random(20)),
-            registeredAt: 0
-        )
-    }
-
-    private static func isHostBlocked(_ error: Error) -> Bool {
-        let ns = error as NSError
-        guard ns.domain == NSURLErrorDomain else { return false }
-        return ns.code == NSURLErrorCannotFindHost
-            || ns.code == NSURLErrorDNSLookupFailed
-            || ns.code == NSURLErrorCannotConnectToHost
-            || ns.code == NSURLErrorSecureConnectionFailed
-    }
-
-    private static func registerOnce(session: URLSession) async throws -> HGDevice {
+    static func register(session: URLSession, persist: Bool = true) async throws -> HGDevice {
         var dev = HGDevice(deviceId: randomDigits(19), iid: randomDigits(19), cdid: uuid4(),
                            openudid: Bytes.hex(Bytes.random(8)), sessionEntropy: Bytes.hex(Bytes.random(20)), registeredAt: nil)
         let query = "aid=8662&app_name=novelread&version_code=\(versionCode)&version_name=\(appVersion)" +
@@ -87,7 +64,7 @@ struct HGDevice: Codable {
             "cdid": dev.cdid, "openudid": dev.openudid, "clientudid": uuid4(), "google_aid": "", "req_id": uuid4()
         ]
         let body = J.encodeSorted(["magic_tag": "ss_app_log", "header": header, "_gen_time": Int(Date().timeIntervalSince1970)])
-        var req = URLRequest(url: URL(string: "https://log.snssdk.com/service/2/device_register/?" + query)!, timeoutInterval: 10)
+        var req = URLRequest(url: URL(string: "https://log.snssdk.com/service/2/device_register/?" + query)!, timeoutInterval: 15)
         req.httpMethod = "POST"
         req.httpBody = body
         for (k, v) in HGSign.basicHeaders(params: query, body: Array(body)) { req.setValue(v, forHTTPHeaderField: k) }
@@ -104,42 +81,8 @@ struct HGDevice: Codable {
         }
         dev.deviceId = did; dev.iid = iid
         dev.registeredAt = Date().timeIntervalSince1970
+        if persist { dev.save() }
         return dev
-    }
-
-    static func register(session: URLSession, persist: Bool = true) async throws -> HGDevice {
-        // 1. Primary legacy device_register on log.snssdk.com (retry once only on invalid device_id, not DNS block).
-        do {
-            let dev = try await registerOnce(session: session)
-            if persist { dev.save() }
-            return dev
-        } catch let firstError {
-            if !isHostBlocked(firstError) {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if let dev = try? await registerOnce(session: session) {
-                    if persist { dev.save() }
-                    return dev
-                }
-            }
-            NSLog("[HG] log.snssdk.com device_register failed (%@), trying V5 fqnovel applog", firstError.localizedDescription)
-        }
-        // 2. V5 encrypted device_register on fqnovel.com (avoids ad-blockers that block *.snssdk.com).
-        if let v5 = await HGPlayerIdentity.registerV5(session: session, persist: false) {
-            let dev = HGDevice(
-                deviceId: v5.deviceId,
-                iid: v5.iid,
-                cdid: v5.cdid,
-                openudid: v5.openudid,
-                sessionEntropy: Bytes.hex(Bytes.random(20)),
-                registeredAt: v5.registeredAt
-            )
-            if persist { dev.save() }
-            return dev
-        }
-        // 3. Guaranteed fallback identity when all applog hosts are blocked by DNS/ad-blockers.
-        // Do not persist to disk so future launches can still register a fresh device once unblocked.
-        NSLog("[HG] all device_register hosts unavailable, using fallback identity")
-        return fallback()
     }
 }
 
@@ -228,7 +171,7 @@ struct HGPlayerIdentity: Codable {
         return wire
     }
 
-    static func registerV5(session: URLSession, persist: Bool = true) async -> HGPlayerIdentity? {
+    static func register(session: URLSession) async throws -> HGPlayerIdentity {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let cdid = HGDevice.uuid4(), openudid = Bytes.hex(Bytes.random(8))
         let header: [String: Any] = [
@@ -249,46 +192,40 @@ struct HGPlayerIdentity: Codable {
             "pre_installed_channel": "", "apk_first_install_time": nowMs, "is_system_app": 0, "sdk_flavor": "china", "guest_mode": 0,
         ]
         let payload = J.encodeSorted(["magic_tag": "ss_app_log", "header": header, "_gen_time": nowMs] as [String: Any])
-        guard let wire = try? ttEncrypt(payload) else { return nil }
-        let stub = Bytes.hex(Bytes.md5(Array(wire))).uppercased()
-        for rawURL in registerURLs {
-            guard let url = URL(string: rawURL) else { continue }
-            var req = URLRequest(url: url, timeoutInterval: 10)
-            req.httpMethod = "POST"
-            req.httpBody = wire
-            req.setValue(v5RegisterUA, forHTTPHeaderField: "User-Agent")
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
-            req.setValue("application/octet-stream;tt-data=a", forHTTPHeaderField: "Content-Type")
-            req.setValue("gzip", forHTTPHeaderField: "log-encode-type")
-            req.setValue("8662", forHTTPHeaderField: "x-ss-dp")
-            req.setValue(String(nowMs), forHTTPHeaderField: "x-ss-req-ticket")
-            req.setValue("4.0.3.cn", forHTTPHeaderField: "x-vc-bdturing-sdk-version")
-            req.setValue("101", forHTTPHeaderField: "lc")
-            req.setValue("2", forHTTPHeaderField: "sdk-version")
-            req.setValue("5051452", forHTTPHeaderField: "passport-sdk-version")
-            req.setValue("-8|50:51:59:30:40:47:49:39", forHTTPHeaderField: "x-neptune")
-            req.setValue(stub, forHTTPHeaderField: "x-ss-stub")
-            guard let (data, resp) = try? await session.data(for: req),
-                  (resp as? HTTPURLResponse)?.statusCode == 200,
-                  !data.isEmpty,
-                  let j = try? J.parse(data),
-                  J.int(j["code"] ?? j["Code"]) == 0 else { continue }
-            let did = J.firstNonEmpty(J.str(j["device_id_str"]), J.str(j["device_id"]))
-            var iid = J.firstNonEmpty(J.str(j["install_id_str"]), J.str(j["install_id"]))
-            if iid.isEmpty || iid == "0" { iid = J.str(j["iid"]) }
-            if !did.isEmpty, did != "0", did.allSatisfy(\.isNumber),
-               !iid.isEmpty, iid != "0", iid.allSatisfy(\.isNumber) {
-                let id = HGPlayerIdentity(deviceId: did, iid: iid, cdid: cdid, openudid: openudid, registeredAt: Date().timeIntervalSince1970)
-                if persist { id.save() }
-                return id
+        if let wire = try? ttEncrypt(payload) {
+            let stub = Bytes.hex(Bytes.md5(Array(wire))).uppercased()
+            for rawURL in registerURLs {
+                guard let url = URL(string: rawURL) else { continue }
+                var req = URLRequest(url: url, timeoutInterval: 10)
+                req.httpMethod = "POST"
+                req.httpBody = wire
+                req.setValue(v5RegisterUA, forHTTPHeaderField: "User-Agent")
+                req.setValue("application/json", forHTTPHeaderField: "Accept")
+                req.setValue("application/octet-stream;tt-data=a", forHTTPHeaderField: "Content-Type")
+                req.setValue("gzip", forHTTPHeaderField: "log-encode-type")
+                req.setValue("8662", forHTTPHeaderField: "x-ss-dp")
+                req.setValue(String(nowMs), forHTTPHeaderField: "x-ss-req-ticket")
+                req.setValue("4.0.3.cn", forHTTPHeaderField: "x-vc-bdturing-sdk-version")
+                req.setValue("101", forHTTPHeaderField: "lc")
+                req.setValue("2", forHTTPHeaderField: "sdk-version")
+                req.setValue("5051452", forHTTPHeaderField: "passport-sdk-version")
+                req.setValue("-8|50:51:59:30:40:47:49:39", forHTTPHeaderField: "x-neptune")
+                req.setValue(stub, forHTTPHeaderField: "x-ss-stub")
+                guard let (data, resp) = try? await session.data(for: req),
+                      (resp as? HTTPURLResponse)?.statusCode == 200,
+                      !data.isEmpty,
+                      let j = try? J.parse(data),
+                      J.int(j["code"] ?? j["Code"]) == 0 else { continue }
+                let did = J.firstNonEmpty(J.str(j["device_id_str"]), J.str(j["device_id"]))
+                var iid = J.firstNonEmpty(J.str(j["install_id_str"]), J.str(j["install_id"]))
+                if iid.isEmpty || iid == "0" { iid = J.str(j["iid"]) }
+                if !did.isEmpty, did != "0", did.allSatisfy(\.isNumber),
+                   !iid.isEmpty, iid != "0", iid.allSatisfy(\.isNumber) {
+                    let id = HGPlayerIdentity(deviceId: did, iid: iid, cdid: cdid, openudid: openudid, registeredAt: Date().timeIntervalSince1970)
+                    id.save()
+                    return id
+                }
             }
-        }
-        return nil
-    }
-
-    static func register(session: URLSession) async throws -> HGPlayerIdentity {
-        if let id = await registerV5(session: session, persist: true) {
-            return id
         }
         return try await registerLegacy(session: session)
     }

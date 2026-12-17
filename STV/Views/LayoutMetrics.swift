@@ -18,6 +18,9 @@ struct LayoutMetrics: Equatable {
     }
 
     var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+    /// Tablet-class canvas: iPad, or an unfolded foldable display (e.g. iPhone Duo inner screen 669×951 / 951×669)
+    /// whose shorter side is >= 600 pt. Folded Duo outer screen (466×678) and standard iPhones stay `false`.
+    var isTabletCanvas: Bool { isPad || min(width, height) >= 600 }
     var isLandscape: Bool { width > height }
 
     /// Resolves the responsive layout viewport size without letting the software keyboard shrink `height`
@@ -110,18 +113,6 @@ struct LayoutMetrics: Equatable {
 
     func episodeGridItems(spacing: CGFloat = 8) -> [GridItem] {
         Array(repeating: GridItem(.flexible(), spacing: spacing), count: episodeCols)
-    }
-
-    /// Minimum cell width tailored for 1-2, 3, or 4+ digit episode numbers.
-    static func episodeMinCellWidth(for maxEpisodeNumber: Int) -> CGFloat {
-        if maxEpisodeNumber >= 1000 { return 68 }
-        if maxEpisodeNumber >= 100 { return 58 }
-        return 48
-    }
-
-    /// Adaptive episode grid that respects container width (e.g. narrow landscape drawer vs portrait sheet).
-    static func episodeGridItems(maxEpisodeNumber: Int, spacing: CGFloat = 8) -> [GridItem] {
-        [GridItem(.adaptive(minimum: episodeMinCellWidth(for: maxEpisodeNumber)), spacing: spacing)]
     }
 }
 

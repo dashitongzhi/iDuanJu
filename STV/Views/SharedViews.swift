@@ -88,13 +88,13 @@ enum Route: Hashable {
     case actorRank
     case favorites
     case history
-    case hongguoAccount
     case sources
     case licenses
     case channels
     case tgManage
     case tgRules
     case tgSearch(String?)
+    case tgChannel(String, Int?)
     case downloads
     case tdlib
     case mangaHome
@@ -109,8 +109,8 @@ enum Route: Hashable {
     case mangaLibrary
     case tdChat(Int64, String)
     case plugins
+    case hongguoAccount
     case contentFilter
-    case novel
     case webdav
 }
 
@@ -129,56 +129,65 @@ extension View {
     }
     func routes() -> some View {
         navigationDestination(for: Route.self) { r in
-            switch r {
-            case .series(let s): DramaDetailView(series: s)
-            case .board(let b): BoardListView(board: b)
-            case .play(let s, let i): VerticalPlayerView(series: s, startIndex: i)
-            case .actor(let a): ActorView(actor: a)
-            case .search: SearchView(pushed: true)
-            case .searchFromSource(let source): SearchView(pushed: true, initialSource: source)
-            case .searchInFolder(let fid): SearchView(pushed: true, initialFolderID: fid)
-            case .searchFor(let q, let src): SearchView(pushed: true, initialQuery: q, initialSource: src)
-            case .actorRank: ActorRankView()
-            case .favorites: LibraryListView(kind: .favorites)
-            case .history: LibraryListView(kind: .history)
-            case .hongguoAccount: HGAccountSyncView()
-            case .sources: SourcesView()
-            case .licenses: LicensesView()
-            case .channels: ChannelFeedView()
-            case .tgManage: TGManageView()
-            case .tgRules: TGRulesView()
-            case .tgSearch(let c): TGSearchView(channel: c)
-            case .downloads: DownloadsView()
-            case .tdlib: TDLibSettingsView()
-            case .mangaHome: MangaHomeView()
-            case .musicHome: MusicHomeView(isRootTab: false)
-            case .musicSettings: MusicSettingsView()
-            case .musicArtist(let ref): MusicArtistDetailView(ref: ref)
-            case .musicAlbum(let ref): MusicAlbumDetailView(ref: ref)
-            case .musicChart(let c):
-                MusicTrackListView(title: c.name, subtitle: c.updatedLabel, sourceLabel: c.displaySourceLabel, tracks: c.tracks, canClone: true)
-            case .musicPlaylist(let p):
-                MusicTrackListView(
-                    title: p.name,
-                    subtitle: p.subtitle,
-                    sourceLabel: p.pluginId.flatMap { PluginStore.snapshot($0)?.manifest.name } ?? p.source?.label ?? "本地歌单",
-                    tracks: p.tracks,
-                    canClone: p.isCloud,
-                    remoteSource: p.source,
-                    remotePlaylistId: p.remoteId,
-                    remotePluginId: p.pluginId,
-                    playlistId: p.id
-                )
-            case .musicDailyRec(let list):
-                MusicDailyRecView(initialTracks: list)
-            case .manga(let m): MangaDetailView(item: m)
-            case .mangaLibrary: MangaLibraryView()
-            case .tdChat(let id, let t): TDChatView(chatId: id, title: t)
-            case .plugins: PluginsView()
-            case .contentFilter: ContentFilterSettingsView()
-            case .novel: NovelHomeView()
-            case .webdav: WebDAVSyncView()
+            ZStack {
+                switch r {
+                case .series(let s):
+                    if s.source.prefersDirectLivePlay {
+                        VerticalPlayerView(series: s, startIndex: 0)
+                    } else {
+                        DramaDetailView(series: s)
+                    }
+                case .board(let b): BoardListView(board: b)
+                case .play(let s, let i): VerticalPlayerView(series: s, startIndex: i)
+                case .actor(let a): ActorView(actor: a)
+                case .search: SearchView(pushed: true)
+                case .searchFromSource(let source): SearchView(pushed: true, initialSource: source)
+                case .searchInFolder(let fid): SearchView(pushed: true, initialFolderID: fid)
+                case .searchFor(let q, let src): SearchView(pushed: true, initialQuery: q, initialSource: src)
+                case .actorRank: ActorRankView()
+                case .favorites: LibraryListView(kind: .favorites)
+                case .history: LibraryListView(kind: .history)
+                case .sources: SourcesView()
+                case .licenses: LicensesView()
+                case .channels: ChannelFeedView()
+                case .tgManage: TGManageView()
+                case .tgRules: TGRulesView()
+                case .tgSearch(let c): TGSearchView(channel: c)
+                case .tgChannel(let u, let mid): TGChannelPreviewView(username: u, focusMsgId: mid)
+                case .downloads: DownloadsView()
+                case .tdlib: TDLibSettingsView()
+                case .mangaHome: MangaHomeView()
+                case .musicHome: MusicHomeView(isRootTab: false)
+                case .musicSettings: MusicSettingsView()
+                case .musicArtist(let ref): MusicArtistDetailView(ref: ref)
+                case .musicAlbum(let ref): MusicAlbumDetailView(ref: ref)
+                case .musicChart(let c):
+                    MusicTrackListView(title: c.name, subtitle: c.updatedLabel, sourceLabel: c.displaySourceLabel, tracks: c.tracks, canClone: true)
+                case .musicPlaylist(let p):
+                    MusicTrackListView(
+                        title: p.name,
+                        subtitle: p.subtitle,
+                        sourceLabel: p.pluginId.flatMap { PluginStore.snapshot($0)?.manifest.name } ?? p.source?.label ?? "本地歌单",
+                        tracks: p.tracks,
+                        canClone: p.isCloud,
+                        remoteSource: p.source,
+                        remotePlaylistId: p.remoteId,
+                        remotePluginId: p.pluginId,
+                        playlistId: p.id,
+                        isLocalPlaylist: !p.isCloud
+                    )
+                case .musicDailyRec(let list):
+                    MusicDailyRecView(initialTracks: list)
+                case .manga(let m): MangaDetailView(item: m)
+                case .mangaLibrary: MangaLibraryView()
+                case .tdChat(let id, let t): TDChatView(chatId: id, title: t)
+                case .plugins: PluginsView()
+                case .hongguoAccount: HGAccountSyncView()
+                case .contentFilter: ContentFilterSettingsView()
+                case .webdav: WebDAVSyncView()
+                }
             }
+            .toolbar(.hidden, for: .tabBar)
         }
     }
 }
@@ -192,15 +201,25 @@ extension UINavigationController: @retroactive UIGestureRecognizerDelegate {
         interactivePopGestureRecognizer?.delegate = self
     }
 
+    private var topUsesCustomTransition: Bool {
+        if #available(iOS 18.0, *) {
+            return topViewController?.preferredTransition != nil
+        }
+        return false
+    }
+
     public func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
-        guard viewControllers.count > 1 else { return false }
+        guard viewControllers.count > 1, transitionCoordinator == nil else { return false }
         guard g == interactivePopGestureRecognizer,
               let pan = g as? UIPanGestureRecognizer else {
             return viewControllers.count > 1
         }
-        // Prefer horizontal rightward edge pans; ignore mostly-vertical flicks (episode paging).
+        // Let iOS 18+ `.navigationTransition(.zoom(...))` own its native interactive dismiss gesture
+        // so dual pop gestures never desync SwiftUI's NavigationStack path.
+        if topUsesCustomTransition { return false }
+        // Prefer horizontal rightward edge pans; ignore leftward or mostly-vertical flicks (episode paging).
         let v = pan.velocity(in: view)
-        if abs(v.y) > abs(v.x) * 1.35 { return false }
+        if v.x <= 0 || abs(v.y) > abs(v.x) * 1.35 { return false }
         return true
     }
 
@@ -216,8 +235,10 @@ extension UINavigationController: @retroactive UIGestureRecognizerDelegate {
         _ gestureRecognizer: UIGestureRecognizer,
         shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
-        // Other pans wait for edge-pop to fail first (edge-back wins over page swipe / speed).
-        gestureRecognizer == interactivePopGestureRecognizer
+        // Other pans wait for edge-pop to fail first (edge-back wins over page swipe / speed),
+        // except when iOS 18+ zoom transition owns interactive dismissal.
+        guard !topUsesCustomTransition else { return false }
+        return gestureRecognizer == interactivePopGestureRecognizer
     }
 
     public func gestureRecognizer(
@@ -309,34 +330,55 @@ struct ErrorStateView: View {
 
 enum Catalog {
     @MainActor private static var details: [String: HGSeriesDetail] = [:]
-    @MainActor static func detail(_ raw: HGSeries) async throws -> HGSeriesDetail {
-        var s = raw
-        s.source = s.source.canonical
+
+    nonisolated static func effectiveSource(for source: DramaSource) -> DramaSource { source }
+
+    /// Invalidates cached series details for a plugin (called on install / update / uninstall / toggle / clearData).
+    @MainActor static func invalidate(pluginID: String) {
+        let prefix = "p.\(pluginID):"
+        details = details.filter { key, _ in
+            if key.hasPrefix(prefix) { return false }
+            if pluginID == "com.iduanju.hongguo", key.hasPrefix("hongguo:") { return false }
+            return true
+        }
+        if pluginID == "com.iduanju.hongguo" {
+            Task { await HongguoClient.shared.clearResolveCache() }
+        }
+    }
+
+    @MainActor static func invalidate(seriesID: String) {
+        details.removeValue(forKey: seriesID)
+    }
+
+    @MainActor static func detail(_ s: HGSeries) async throws -> HGSeriesDetail {
         if let d = details[s.id] { return d }
-        var d: HGSeriesDetail
-        switch s.source {
+        let eff = effectiveSource(for: s.source)
+        let d: HGSeriesDetail
+        switch eff {
         case .hongguo: d = try await HongguoClient.shared.detail(seriesId: s.seriesId, web: false)
         case .huangguo: d = try await HuangguoClient.shared.detail(s)
         default:
-            guard let p = Sites.provider(s.source) else { throw ProviderError.unsupported(s.source.label) }
-            d = try await p.detail(s)
+            guard let p = Sites.provider(eff) else { throw ProviderError.unsupported(eff.label) }
+            var routed = s
+            routed.source = eff
+            d = try await p.detail(routed)
         }
-        d.source = s.source
         details[s.id] = d
         return d
     }
 
     /// Loads the next page for plugin `detail({ mode: "list" })`, deduplicating and updating the detail cache.
-    @MainActor static func detailNextPage(_ raw: HGSeries, current: HGSeriesDetail) async throws -> HGSeriesDetail {
-        var s = raw
-        s.source = s.source.canonical
-        guard s.source.pluginID != nil else {
+    @MainActor static func detailNextPage(_ s: HGSeries, current: HGSeriesDetail) async throws -> HGSeriesDetail {
+        let eff = effectiveSource(for: s.source)
+        guard eff.pluginID != nil else {
             var done = current
             done.nestedHasMore = false
             return done
         }
+        var routed = s
+        routed.source = eff
         let nextPage = max(2, current.nestedNextPage)
-        let incoming = try await JSVideoProvider(source: s.source).detail(s, page: nextPage, cursor: current.nestedNextCursor)
+        let incoming = try await JSVideoProvider(source: eff).detail(routed, page: nextPage, cursor: current.nestedNextCursor)
         var merged = current
         var seen = Set(merged.nestedItems.map(\.id))
         var added = 0
@@ -353,24 +395,23 @@ enum Catalog {
     }
 
     /// 红果 second pass: cast / tags / rating from the official site, merged into the cached detail.
-    @MainActor static func enriched(_ raw: HGSeries, _ d: HGSeriesDetail) async -> HGSeriesDetail? {
-        var s = raw
-        s.source = s.source.canonical
-        guard s.source == .hongguo, d.cast.isEmpty, d.tags.isEmpty,
+    @MainActor static func enriched(_ s: HGSeries, _ d: HGSeriesDetail) async -> HGSeriesDetail? {
+        guard effectiveSource(for: s.source) == .hongguo, d.cast.isEmpty, d.tags.isEmpty,
               let w = try? await HongguoClient.shared.webDetail(seriesId: s.seriesId) else { return nil }
         let out = HongguoClient.enrich(details[s.id] ?? d, with: w)
         details[s.id] = out
         return out
     }
-    static func resolve(_ raw: HGSeries, _ ep: HGEpisode) async throws -> HGResolvedVideo {
-        var s = raw
-        s.source = s.source.canonical
-        switch s.source {
-        case .hongguo: return try await HongguoClient.shared.resolve(seriesId: s.seriesId, vid: ep.vid, ep: ep.ep)
+    static func resolve(_ s: HGSeries, _ ep: HGEpisode) async throws -> HGResolvedVideo {
+        let eff = effectiveSource(for: s.source)
+        switch eff {
+        case .hongguo: return try await HongguoClient.shared.resolve(seriesId: s.seriesId, vid: ep.vid)
         case .huangguo: return try await HuangguoClient.shared.resolve(seriesId: s.seriesId, episode: ep)
         default:
-            guard let p = Sites.provider(s.source) else { throw ProviderError.unsupported(s.source.label) }
-            return try await p.resolve(s, ep)
+            guard let p = Sites.provider(eff) else { throw ProviderError.unsupported(eff.label) }
+            var routed = s
+            routed.source = eff
+            return try await p.resolve(routed, ep)
         }
     }
 }

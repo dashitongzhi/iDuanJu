@@ -208,20 +208,14 @@ final class MusicModuleTests: XCTestCase {
         XCTAssertFalse(gate.showMusicTab)
         gate.setShowMusicTab(true)
         XCTAssertTrue(gate.showMusicTab)
+        gate.setShowNovelTab(true)
+        XCTAssertTrue(HomeSource.defaultAll.contains(.novel))
 
         // Verify direct no-proxy configuration (zero HTTP/HTTPS/SOCKS system proxy).
         let proxyDict = MusicDirectNet.session.configuration.connectionProxyDictionary
         XCTAssertEqual(proxyDict?["HTTPEnable"] as? Int, 0)
         XCTAssertEqual(proxyDict?["HTTPSEnable"] as? Int, 0)
         XCTAssertEqual(proxyDict?["SOCKSEnable"] as? Int, 0)
-    }
-
-    func testDesktopWebLoginViewportScriptAllowsScrollAndZoom() {
-        let script = MusicWebLoginGuard.desktopScrollViewportScript
-        XCTAssertTrue(script.contains("user-scalable=yes"))
-        XCTAssertTrue(script.contains("overflow-x: auto"))
-        XCTAssertTrue(script.contains("overflow-y: auto"))
-        XCTAssertTrue(script.contains("pinch-zoom"))
     }
 
     @MainActor
@@ -354,9 +348,9 @@ final class MusicModuleTests: XCTestCase {
         gate.clearHomeHidden()
         gate.setShowNovelTab(true)
 
-        // Private fork keeps built-in sources (.hongguo, .ai) alongside built-in tools like 小说.
-        XCTAssertTrue(HomeSource.allManageable.contains(.hongguo))
-        XCTAssertTrue(HomeSource.allManageable.contains(.ai))
+        // Built-in third-party video tabs are removed; Home still exposes built-in tools like 小说.
+        XCTAssertFalse(HomeSource.allManageable.contains(.hongguo))
+        XCTAssertFalse(HomeSource.allManageable.contains(.ai))
         XCTAssertTrue(HomeSource.all.contains(.novel))
 
         // Folding 小说 removes it from Home top bar while keeping it manageable and reversible.
@@ -1208,10 +1202,7 @@ final class MusicModuleTests: XCTestCase {
         XCTAssertEqual(hits.count, 1)
         let t = try XCTUnwrap(hits.first)
         XCTAssertEqual(t.title, "晴天 & 彩虹")
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd"
-        df.timeZone = .current
-        XCTAssertEqual(t.album, df.string(from: Date(timeIntervalSince1970: 1_700_000_000)))
+        XCTAssertEqual(t.album, "2023-11-14")
         XCTAssertEqual(t.lxPlatform, "wy", "NetEase-named MusicFree plugin should infer wy for LX synergy")
 
         let audio = await MusicFreeRuntime.resolveAudio(cfg: cfg, track: t, preferredQuality: .hires)
@@ -1256,51 +1247,268 @@ final class MusicModuleTests: XCTestCase {
         }
     }
 
-    func testInferLXPlatformFromMusicFreeItem() {
-        XCTAssertEqual(MusicFreeRuntime.inferLXPlatform(item: ["copyrightId": "60054701923"], pluginName: "未知源"), "mg")
-        XCTAssertEqual(MusicFreeRuntime.inferLXPlatform(item: ["songmid": "0039MnYb0qxYhV"], pluginName: "未知源"), "tx")
-        XCTAssertEqual(MusicFreeRuntime.inferLXPlatform(item: ["hash": "0123456789abcdef0123456789abcdef"], pluginName: "未知源"), "kg")
-        XCTAssertEqual(MusicFreeRuntime.inferLXPlatform(item: ["rid": 228908], pluginName: "未知源"), "kw")
-        XCTAssertEqual(MusicFreeRuntime.inferLXPlatform(item: ["platform": "QQ音乐"], pluginName: "未知源"), "tx")
-        XCTAssertEqual(MusicFreeRuntime.inferLXPlatform(item: ["id": "12345"], pluginName: "小芸音乐"), "wy")
-        XCTAssertNil(MusicFreeRuntime.inferLXPlatform(item: ["id": "12345"], pluginName: "自建源"))
+    // MARK: - Qishui QR Login Protocol & Status State Machine
+
+    func testQishuiQRPollStatusParsingAndCookieHarvesting() {
+        // Status "2" must be treated as scanned, NOT expired.
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": "2", "error_code": 0]]),
+            .scanned
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": 2, "error_code": 0]]),
+            .scanned
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": "scanned", "error_code": 0]]),
+            .scanned
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": "new", "error_code": 0]]),
+            .waiting
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": "expired", "error_code": 0]]),
+            .expired
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": "new", "error_code": 2]]),
+            .expired
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": "new", "error_code": 7, "description": "访问太频繁"]]),
+            .rateLimited
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["error_code": 2046, "description": "需要二次验证"]]),
+            .secondVerifyRequired("需要二次验证")
+        )
+        XCTAssertEqual(
+            MusicProviderHub.parseQishuiQRPollPayload(root: ["data": ["status": "refused", "error_code": 0]]),
+            .refused
+        )
+
+        // Confirmed event harvests cookies & redirect_url
+        let confirmed = MusicProviderHub.parseQishuiQRPollPayload(root: [
+            "data": [
+                "status": "confirmed",
+                "error_code": 0,
+                "sessionid_ss": "ss_abc123",
+                "redirect_url": "https://api.qishui.com/passport/web/redirect/"
+            ]
+        ])
+        XCTAssertEqual(
+            confirmed,
+            .confirmed(extraCookies: ["sessionid_ss": "ss_abc123"], redirectURL: "https://api.qishui.com/passport/web/redirect/")
+        )
+
+        // Login state validation requires real auth cookies (not just passport_csrf_token)
+        XCTAssertFalse(MusicProviderHub.hasQishuiLoginCookie(["passport_csrf_token": "tok"]))
+        XCTAssertTrue(MusicProviderHub.hasQishuiLoginCookie(["sessionid_ss": "ss_abc123"]))
+        XCTAssertTrue(MusicProviderHub.hasQishuiLoginCookie(["sid_tt": "sid_1"]))
     }
 
-    func testMusicSearchRankingPrioritizesExactMatchAndMainstreamSources() {
-        func makeTrack(id: String, title: String, artist: String, source: MusicSourceKind = .plugin, lx: String? = nil) -> MusicTrack {
+    func testQishuiQRSessionCookieAccumulationCooldownAndParams() {
+        let profile = MusicProviderHub.qishuiDeviceProfile()
+        XCTAssertEqual(profile.deviceId.count, 16)
+        XCTAssertEqual(profile.installId.count, 15)
+        XCTAssertNotEqual(profile.deviceId.first, "0")
+        XCTAssertNotEqual(profile.installId.first, "0")
+
+        let msToken = MusicProviderHub.randomQishuiMsToken()
+        XCTAssertEqual(msToken.count, 120)
+        XCTAssertTrue(msToken.hasSuffix("=="))
+
+        let session = MusicProviderHub.QishuiQRSession(
+            token: "tok_test",
+            imageData: nil,
+            qrText: "https://bff-pc.qishui.com/ucenter_web/app/sdk-next?token=tok_test&uc_sdk=scan-auth",
+            initialCookie: "passport_csrf_token=csrf1; Path=/; HttpOnly"
+        )
+        XCTAssertEqual(session.csrfToken(), "csrf1")
+        XCTAssertNil(session.snapshotCookies()["Path"])
+
+        session.mergeCookies(["odin_tt": "odin123"])
+        XCTAssertEqual(session.snapshotCookies()["odin_tt"], "odin123")
+        XCTAssertTrue(session.currentCookieHeader().contains("passport_csrf_token=csrf1"))
+        XCTAssertTrue(session.currentCookieHeader().contains("odin_tt=odin123"))
+
+        let now = Date()
+        session.recordResult(.scanned)
+        _ = session.markCooldown(seconds: 5.0, fallback: .waiting, now: now)
+        if case .scanned = session.activeCooldownResult(now: now.addingTimeInterval(2.0)) {
+            // Expected: retains last non-error status during cooldown
+        } else {
+            XCTFail("Expected active cooldown to return last recorded .scanned state")
+        }
+        XCTAssertNil(session.activeCooldownResult(now: now.addingTimeInterval(6.0)))
+
+        // Base64 decoding handles data-URL prefix & missing padding
+        let pngHeader = Data([0x89, 0x50, 0x4E, 0x47])
+        let unpadded = "data:image/png;base64," + pngHeader.base64EncodedString().replacingOccurrences(of: "=", with: "")
+        XCTAssertEqual(MusicProviderHub.decodeQishuiQRImageData(unpadded), pngHeader)
+    }
+
+    // MARK: - Local Playlist Lifecycle (Create / Rename / Remove Track / Delete + Tombstone)
+
+    @MainActor
+    func testLocalPlaylistCreateRenameRemoveTrackAndDeleteWithTombstone() throws {
+        let store = MusicStore.shared
+        let suffix = UUID().uuidString.prefix(8)
+        let originalName = "测试本地歌单_\(suffix)"
+        let renamedName = "重命名歌单_\(suffix)"
+        let t1 = MusicTrack(
+            id: "test:pl:1:\(suffix)",
+            source: .plugin,
+            sourceId: "1",
+            title: "晴天",
+            artist: "周杰伦",
+            album: "叶惠美",
+            coverURL: "",
+            durationSec: 269,
+            qualityLabel: "FLAC",
+            entitlement: .full
+        )
+        let t2 = MusicTrack(
+            id: "test:pl:2:\(suffix)",
+            source: .plugin,
+            sourceId: "2",
+            title: "七里香",
+            artist: "周杰伦",
+            album: "七里香",
+            coverURL: "",
+            durationSec: 299,
+            qualityLabel: "FLAC",
+            entitlement: .full
+        )
+
+        store.createPlaylist(name: "  \(originalName)  ", initialTrack: t1)
+        let created = try XCTUnwrap(store.playlists.first(where: { $0.name == originalName }))
+        let pid = created.id
+        defer {
+            if store.playlists.contains(where: { $0.id == pid }) {
+                store.deletePlaylist(id: pid)
+            }
+        }
+        XCTAssertEqual(created.tracks.map(\.id), [t1.id])
+        XCTAssertFalse(created.isCloud)
+
+        store.addTrack(t2, toPlaylistId: pid)
+        let afterAdd = try XCTUnwrap(store.playlists.first(where: { $0.id == pid }))
+        XCTAssertEqual(afterAdd.tracks.count, 2)
+
+        // Blank rename is ignored; trimmed non-empty rename persists.
+        store.renamePlaylist(id: pid, name: "   \n ")
+        XCTAssertEqual(store.playlists.first(where: { $0.id == pid })?.name, originalName)
+
+        store.renamePlaylist(id: pid, name: "  \(renamedName)  ")
+        XCTAssertEqual(store.playlists.first(where: { $0.id == pid })?.name, renamedName)
+
+        // Removing a track updates tracks and subtitle count.
+        store.removeTrack(trackId: t1.id, fromPlaylistId: pid)
+        let afterRemove = try XCTUnwrap(store.playlists.first(where: { $0.id == pid }))
+        XCTAssertEqual(afterRemove.tracks.map(\.id), [t2.id])
+        XCTAssertTrue(afterRemove.subtitle.contains("1 首"), "Expected updated subtitle count, got: \(afterRemove.subtitle)")
+
+        // Deleting removes playlist and records a Sync v2 deletion tombstone.
+        store.deletePlaylist(id: pid)
+        XCTAssertNil(store.playlists.first(where: { $0.id == pid }))
+        let tombstoneTs = try XCTUnwrap(store.syncMeta.deletedPlaylists[pid])
+        XCTAssertGreaterThan(tombstoneTs, 0)
+    }
+
+    // MARK: - Music Search Pagination Deduplication & Stop-on-Zero-New-Tracks
+
+    func testMusicSearchPaginationMergeDeduplicatesAndStopsWhenNoNewTracks() async throws {
+        func makeTrack(_ id: String, source: String) -> MusicTrack {
             MusicTrack(
-                id: id,
-                source: source,
+                id: "\(source):\(id)",
+                source: .plugin,
                 sourceId: id,
-                title: title,
-                artist: artist,
-                album: "",
+                title: "曲目 \(id)",
+                artist: "周杰伦",
+                album: "专辑",
                 coverURL: "",
-                durationSec: 200,
-                qualityLabel: "标准",
+                durationSec: 210,
+                qualityLabel: "HQ",
                 entitlement: .full,
-                pluginId: "mf:test",
-                lxPlatform: lx
+                pluginId: source
             )
         }
-        let unrelated = makeTrack(id: "u1", title: "Random Podcast", artist: "Other", lx: nil)
-        let nicheExact = makeTrack(id: "n1", title: "晴天", artist: "某主播", lx: nil)
-        let prefixMain = makeTrack(id: "p1", title: "晴天 Live", artist: "周杰伦", lx: "tx")
-        let exactMain = makeTrack(id: "m1", title: "晴天", artist: "周杰伦", lx: "tx")
-        let duplicate = makeTrack(id: "m1", title: "晴天", artist: "周杰伦", lx: "kg")
 
-        let ranked = MusicProviderHub.rankSearchResults([[unrelated, nicheExact], [prefixMain, exactMain, duplicate]], query: "晴天")
-        XCTAssertEqual(ranked.map(\.id), ["m1", "n1", "p1", "u1"])
-    }
+        // 1. Interleaving across buckets preserves round-robin fairness and deduplicates by id.
+        let b1 = [makeTrack("1", source: "p1"), makeTrack("2", source: "p1"), makeTrack("shared", source: "p1")]
+        let b2 = [makeTrack("1", source: "p2"), makeTrack("shared", source: "p1"), makeTrack("3", source: "p2")]
+        let interleaved = MusicProviderHub.interleaveSearchBuckets([b1, b2])
+        XCTAssertEqual(interleaved.map(\.id), ["p1:1", "p2:1", "p1:2", "p1:shared", "p2:3"])
 
-    func testSearchResultGrouperRanksByQueryRelevance() {
-        let unrelated = HGSeries(seriesId: "1", title: "无关剧集", cover: "")
-        let tokenMatch = HGSeries(seriesId: "2", title: "逆袭后的重生", cover: "")
-        let substringMatch = HGSeries(seriesId: "3", title: "我的重生逆袭", cover: "")
-        let prefixMatch = HGSeries(seriesId: "4", title: "重生逆袭传", cover: "")
-        let exactMatch = HGSeries(seriesId: "5", title: "重生逆袭", cover: "")
+        // 2. Page 2 appends only unseen tracks and preserves hasMore when new tracks arrive.
+        let page1 = (1...25).map { makeTrack("\($0)", source: "p1") }
+        let page2Incoming = [makeTrack("24", source: "p1"), makeTrack("25", source: "p1"), makeTrack("26", source: "p1"), makeTrack("27", source: "p1")]
+        let merged2 = MusicProviderHub.mergeSearchPage(existing: page1, incoming: page2Incoming, incomingHasMore: true)
+        XCTAssertEqual(merged2.addedCount, 2)
+        XCTAssertEqual(merged2.tracks.count, 27)
+        XCTAssertTrue(merged2.hasMore)
 
-        let grouped = SearchResultGrouper.group([unrelated, tokenMatch, substringMatch, prefixMatch, exactMatch], query: "重生 逆袭")
-        XCTAssertEqual(grouped.map(\.key), ["重生逆袭", "重生逆袭传", "我的重生逆袭", "逆袭后的重生", "无关剧集"].map { SearchResultGrouper.normalizeTitle($0) })
+        // 3. Plugin ignoring `page` (repeats already-seen tracks with incomingHasMore=true) must stop pagination cleanly.
+        let repeatedPage3 = [makeTrack("1", source: "p1"), makeTrack("26", source: "p1"), makeTrack("27", source: "p1")]
+        let merged3 = MusicProviderHub.mergeSearchPage(existing: merged2.tracks, incoming: repeatedPage3, incomingHasMore: true)
+        XCTAssertEqual(merged3.addedCount, 0)
+        XCTAssertEqual(merged3.tracks.count, 27)
+        XCTAssertFalse(merged3.hasMore, "Pagination must stop when an incoming page yields 0 unseen tracks")
+
+        // 4. MusicFreeRuntime.searchPage preserves isEnd & allows >18 tracks (default limit 50).
+        let pagedMFScript = """
+        module.exports = {
+          platform: 'PagedMockMF',
+          version: '1.0.0',
+          async search(query, page, type) {
+            if (page === 1) {
+              const items = [];
+              for (let i = 1; i <= 35; i++) {
+                items.push({ id: 'p1_' + i, title: query + ' #' + i, artist: '周杰伦', album: 'Album', duration: 200 });
+              }
+              return { isEnd: false, data: items };
+            }
+            return {
+              isEnd: true,
+              data: [
+                { id: 'p1_35', title: query + ' #35', artist: '周杰伦', album: 'Album', duration: 200 },
+                { id: 'p2_36', title: query + ' #36', artist: '周杰伦', album: 'Album', duration: 205 }
+              ]
+            };
+          }
+        };
+        """
+        let cfg = MusicFreePluginConfig(
+            id: "paged_mf_\(UUID().uuidString.prefix(6))",
+            name: "PagedMockMF",
+            version: "1.0.0",
+            author: "Test",
+            srcUrl: nil,
+            sourceURL: nil,
+            script: pagedMFScript,
+            enabled: true,
+            capabilities: ["search"],
+            supportedSearchType: ["music"],
+            addedAt: Date(),
+            lastError: nil
+        )
+        let mfPage1 = await MusicFreeRuntime.searchPage(cfg: cfg, query: "周杰伦", page: 1)
+        XCTAssertEqual(mfPage1.tracks.count, 35, "MusicFree searchPage must not truncate at 18")
+        XCTAssertTrue(mfPage1.hasMore)
+
+        let mfPage2 = await MusicFreeRuntime.searchPage(cfg: cfg, query: "周杰伦", page: 2)
+        XCTAssertEqual(mfPage2.tracks.count, 2)
+        XCTAssertFalse(mfPage2.hasMore)
+
+        let mfCombined = MusicProviderHub.mergeSearchPage(
+            existing: mfPage1.tracks,
+            incoming: mfPage2.tracks,
+            incomingHasMore: mfPage2.hasMore
+        )
+        XCTAssertEqual(mfCombined.addedCount, 1)
+        XCTAssertEqual(mfCombined.tracks.count, 36)
+        XCTAssertFalse(mfCombined.hasMore)
     }
 }

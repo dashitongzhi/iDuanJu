@@ -19,13 +19,7 @@ extension HongguoClient {
     private static let webPlayerUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Version/17.0 Mobile/15E148 Safari/604.1"
     private static let webSession: URLSession = URLSession(configuration: .ephemeral)
 
-    func resolve(seriesId: String, vid: String, ep: Int? = nil) async throws -> HGResolvedVideo {
-        if Self.looksWebVID(vid) {
-            if let hit = cachedResolve(vid) { return hit }
-            let web = try await resolveWeb(seriesId: seriesId, vid: vid, ep: ep)
-            resolveCache[vid] = (web, Date())
-            return web
-        }
+    func resolve(seriesId: String, vid: String) async throws -> HGResolvedVideo {
         if let hit = cachedResolve(vid), hit.note != "web" { return hit }
         if cachedResolve(vid)?.note == "web" { resolveCache[vid] = nil }
         var lastError: Error?
@@ -39,40 +33,19 @@ extension HongguoClient {
             lastError = error
             NSLog("[HG] signed resolve unavailable, using web fallback vid=%@ error=%@", vid, String(describing: error))
         }
-        if let web = try? await resolveWeb(seriesId: seriesId, vid: vid, ep: ep) {
+        if let web = try? await resolveWeb(seriesId: seriesId, vid: vid) {
             resolveCache[vid] = (web, Date())
             return web
         }
         throw lastError ?? ProviderError.upstream("没有可用播放流")
     }
 
-    private func webToken(seriesId: String, ep: Int?) async -> String? {
-        guard Self.looksSID(seriesId) else { return nil }
-        let idx = max(0, (ep ?? 1) - 1)
-        if let cached = webVidCache[seriesId], Date().timeIntervalSince(cached.at) < 600 {
-            return cached.vids.indices.contains(idx) ? cached.vids[idx] : nil
-        }
-        _ = try? await webDetail(seriesId: seriesId)
-        guard let list = webVidCache[seriesId]?.vids else { return nil }
-        return list.indices.contains(idx) ? list[idx] : nil
-    }
-
-    private func resolveWeb(seriesId: String, vid: String, ep: Int? = nil) async throws -> HGResolvedVideo {
-        let targetVid: String
-        if Self.looksWebVID(vid) {
-            targetVid = vid
-        } else if Self.looksSID(vid) {
-            guard let mapped = await webToken(seriesId: seriesId, ep: ep) else {
-                throw ProviderError.upstream("官网未公开该集试看流")
-            }
-            targetVid = mapped
-        } else {
-            throw ProviderError.invalid("红果分集编号无效")
-        }
-        if let api = try? await resolveWebFallbackAPI(vid: targetVid, resultVid: vid), !api.streams.isEmpty {
+    private func resolveWeb(seriesId: String, vid: String) async throws -> HGResolvedVideo {
+        guard Self.looksSID(vid) else { throw ProviderError.invalid("红果分集编号") }
+        if let api = try? await resolveWebFallbackAPI(vid: vid), !api.streams.isEmpty {
             return api
         }
-        guard Self.looksSID(seriesId), let pageURL = URL(string: Self.webPlayerOrigin + seriesId + "/" + targetVid) else {
+        guard Self.looksSID(seriesId), let pageURL = URL(string: Self.webPlayerOrigin + seriesId + "/" + vid) else {
             throw ProviderError.invalid("红果网页地址")
         }
         var request = URLRequest(url: pageURL, timeoutInterval: 10)
@@ -83,7 +56,7 @@ extension HongguoClient {
             throw ProviderError.upstream("红果网页取流 HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)")
         }
         let html = String(decoding: data, as: UTF8.self)
-        let prefix = "https://hongguoduanju.com/video/public/\(targetVid)/"
+        let prefix = "https://hongguoduanju.com/video/public/\(vid)/"
         guard let start = html.range(of: prefix) else { throw ProviderError.upstream("红果网页缺少本集 MP4") }
         let tail = html[start.lowerBound...]
         let end = tail.firstIndex(of: "\"") ?? tail.endIndex
@@ -136,23 +109,30 @@ extension HongguoClient {
         }
     }
 
-    func clearResolveCache() {
-        resolveCache.removeAll()
-        webVidCache.removeAll()
-    }
+    func clearResolveCache() { resolveCache.removeAll() }
 
     // MARK: fallback_api / key_seed
 
-    /// Extract `fallback_api` request candidates (`codec_type=1`, `3`, `0`, then original URL) after validating trusted hosts.
-    static func fallbackCandidateURLs(_ fb: String) throws -> [URL] {
+    /// Inline video_list with decodable renditions → return directly; otherwise (or when bytevc2 drops 1080p) negotiate compatible H.264/HEVC via `fallback_api` (`codec_type=1/3`).
+    func materialize(_ vm: [String: Any], vid: String) async throws -> HGResolvedVideo {
+        let seed = Self.keySeed(vm)
+        let inlineResult = Self.hasInlineList(vm) ? Self.parseVideoModel(vm, vid: vid, keySeed: seed) : nil
+        let inlineMaxH = Self.maxStreamHeight(inlineResult)
+        let needFallback = (inlineResult?.streams.isEmpty ?? true) ||
+            (Self.hasByteVC2(vm) && (inlineMaxH < 1080 || (inlineResult?.streams.count ?? 0) <= 1))
+        if let inlineResult, !needFallback { return inlineResult }
+
+        let fb = Self.fallbackAPI(vm["fallback_api"])
+        guard !fb.isEmpty else { return inlineResult ?? Self.parseVideoModel(vm, vid: vid, keySeed: seed) }
         guard let baseComponents = URLComponents(string: fb),
               let host = baseComponents.host?.lowercased(),
               baseComponents.scheme == "https" || baseComponents.scheme == "http",
               ["fqnovel.com", "snssdk.com", "bytedanceapi.com", "byteimg.com", "pstatp.com"].contains(where: { host == $0 || host.hasSuffix("." + $0) }) else {
             throw ProviderError.upstream("fallback_api 地址不受信任")
         }
+
         var candidateURLs: [URL] = []
-        for codec in ["1", "3", "0"] {
+        for codec in ["1", "3"] {
             var comps = baseComponents
             var items = (comps.queryItems ?? []).filter { $0.name != "codec_type" }
             items.append(URLQueryItem(name: "codec_type", value: codec))
@@ -160,33 +140,8 @@ extension HongguoClient {
             if let u = comps.url, !candidateURLs.contains(u) { candidateURLs.append(u) }
         }
         if let orig = baseComponents.url, !candidateURLs.contains(orig) { candidateURLs.append(orig) }
-        return candidateURLs
-    }
 
-    static func extractFallbackInfo(_ outer: [String: Any]) -> [String: Any]? {
-        let vi = J.dict(outer["video_info"])
-        var badCode = false
-        for c in [outer["code"] ?? outer["Code"], vi["code"] ?? vi["Code"]] where c != nil {
-            if J.int(c) != 0 { badCode = true; break }
-        }
-        if badCode { return nil }
-        let primaryData = J.dict(vi["data"])
-        if !primaryData.isEmpty { return primaryData }
-        let outerData = J.dict(outer["data"])
-        return hasInlineList(outerData) ? outerData : nil
-    }
-
-    /// Inline video_list with decodable renditions → return directly; otherwise negotiate compatible H.264/HEVC via `fallback_api` (`codec_type=1/3/0`).
-    func materialize(_ vm: [String: Any], vid: String) async throws -> HGResolvedVideo {
-        let seed = Self.keySeed(vm)
-        let inlineResult = Self.hasInlineList(vm) ? Self.parseVideoModel(vm, vid: vid, keySeed: seed) : nil
-        if let inlineResult, !inlineResult.streams.isEmpty { return inlineResult }
-
-        let fb = Self.fallbackAPI(vm["fallback_api"])
-        guard !fb.isEmpty else { return inlineResult ?? Self.parseVideoModel(vm, vid: vid, keySeed: seed) }
-        let candidateURLs = try Self.fallbackCandidateURLs(fb)
-
-        var lastFallback = inlineResult
+        var bestFallback: HGResolvedVideo?
         for target in candidateURLs {
             var req = URLRequest(url: target, timeoutInterval: 15)
             req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -195,21 +150,68 @@ extension HongguoClient {
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 guard status == 200, !data.isEmpty else { continue }
                 let outer = try J.parse(data)
-                guard var info = Self.extractFallbackInfo(outer) else { continue }
+                let vi = J.dict(outer["video_info"])
+                var badCode = false
+                for c in [outer["code"] ?? outer["Code"], vi["code"] ?? vi["Code"]] where c != nil {
+                    if J.int(c) != 0 { badCode = true; break }
+                }
+                if badCode { continue }
+                var info = J.dict(vi["data"])
+                guard !info.isEmpty else { continue }
                 if info["video_duration"] == nil { info["video_duration"] = vm["video_duration"] }
                 if info["url_expire"] == nil { info["url_expire"] = vm["url_expire"] }
-                var r = Self.parseVideoModel(info, vid: vid, keySeed: Self.keySeed(info) ?? seed)
-                lastFallback = r
+                let r = Self.parseVideoModel(info, vid: vid, keySeed: Self.keySeed(info) ?? seed)
                 if !r.streams.isEmpty {
-                    r.note = "fallback_api"
-                    NSLog("[HG] fallback_api followed vid=%@ streams=%d", vid, r.streams.count)
-                    return r
+                    bestFallback = Self.pickBetterResolved(bestFallback, r)
+                    if Self.maxStreamHeight(bestFallback) >= 1080 { break }
                 }
             } catch {
                 continue
             }
         }
-        return lastFallback ?? Self.parseVideoModel(vm, vid: vid, keySeed: seed)
+        if let fbRes = bestFallback, !fbRes.streams.isEmpty {
+            if let inlineResult, !inlineResult.streams.isEmpty {
+                let merged = Self.mergeResolvedStreams(inlineResult, fbRes)
+                NSLog("[HG] fallback_api merged vid=%@ streams=%d maxH=%d", vid, merged.streams.count, Self.maxStreamHeight(merged))
+                return merged
+            }
+            var out = fbRes
+            out.note = "fallback_api"
+            NSLog("[HG] fallback_api followed vid=%@ streams=%d", vid, out.streams.count)
+            return out
+        }
+        return inlineResult ?? Self.parseVideoModel(vm, vid: vid, keySeed: seed)
+    }
+
+    static func hasByteVC2(_ vm: [String: Any]) -> Bool {
+        var entries: [[String: Any]] = []
+        if let m = vm["video_list"] as? [String: Any] { entries = m.values.compactMap { $0 as? [String: Any] } }
+        else { entries = J.arr(vm["video_list"]).compactMap { $0 as? [String: Any] } }
+        for v in entries {
+            let meta = J.dict(v["video_meta"])
+            let codec = J.firstNonEmpty(J.str(meta["codec_type"]), J.str(v["codec_type"])).lowercased()
+            if codec == "bytevc2" || J.str(v["gear_des_key"]).lowercased().contains("bytevc2") { return true }
+        }
+        return false
+    }
+
+    private static func mergeResolvedStreams(_ a: HGResolvedVideo, _ b: HGResolvedVideo) -> HGResolvedVideo {
+        let sorted = (a.streams + b.streams).sorted { x, y in
+            let hx = streamHeight(x), hy = streamHeight(y)
+            if hx != hy { return hx > hy }
+            let x264 = (x.codec == "h264" || x.codec == "avc1"), y264 = (y.codec == "h264" || y.codec == "avc1")
+            if x264 != y264 { return x264 }
+            return (x.bitrate ?? 0) > (y.bitrate ?? 0)
+        }
+        var seen = Set<String>()
+        var streams: [HGStream] = []
+        for s in sorted where seen.insert(s.id).inserted { streams.append(s) }
+        guard let top = streams.first else { return a }
+        return HGResolvedVideo(
+            vid: a.vid, url: top.url, key: top.key.isEmpty ? nil : top.key,
+            duration: a.duration ?? b.duration, expiresAt: a.expiresAt ?? b.expiresAt,
+            err: nil, streams: streams, note: "fallback_api"
+        )
     }
 
     static func hasInlineList(_ vm: [String: Any]) -> Bool {

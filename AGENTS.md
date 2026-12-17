@@ -32,14 +32,14 @@
      - `STVTests/HGAccountSyncTests.swift`
    - 保留以下文件中的账号隔离、写回开关与按分集 ID（`WatchProgress.episodeID` / `resumeIndex(in:)`）续播逻辑：
      - `STV/Library/LibraryStore.swift`（`localProgress` / `localFavorites` 标为 `@Published`，`progress` / `allFavorites` 桥接 `HGAccountSync.shared`）
-     - `STV/Playback/PlaybackCoordinator.swift`
+     - `STV/Playback/PlaybackCoordinator.swift`、`PlaybackCoordinator+Controls.swift`、`PlaybackCoordinator+Failover.swift`
      - `STV/Views/DramaDetailView.swift`（包括 iPad 双栏侧边栏在内的全部续播按钮均使用 `Route.play(series, nil)` 与 `resumeIndex(in:)`）
      - `STV/Views/HomeView.swift`
      - `STV/Views/ProfileView.swift`
      - `STV/Views/SharedViews.swift`
      - `STV/Views/VerticalPlayerView.swift`
 3. **播放器防误触顶部回滚**
-   - 保留 `STV/Views/VerticalPlayerView.swift` 中的 `EpisodeFeedScrollConfiguration`（挂载在 `LazyVStack(...).scrollTargetLayout()` 上，禁用剧集纵向 `UIScrollView.scrollsToTop`），以及 `STVUITests/PlayerUITests.swift` 中的 `testTopEdgeTapsKeepCurrentEpisode()`。
+   - 保留 `STV/Views/VerticalPlayerComponents.swift` 中的 `EpisodeFeedScrollConfiguration`（挂载在 `LazyVStack(...).scrollTargetLayout()` 上，禁用剧集纵向 `UIScrollView.scrollsToTop`），以及 `STVUITests/PlayerUITests.swift` 中的 `testTopEdgeTapsKeepCurrentEpisode()`。
 4. **漫画插件与插件登录/验证引导**
    - **插件一律走订阅安装，App 不再内置 `.idjplugin`**（与上游一致）：`STV/Resources/Plugins/` 保持为空目录并在 `.gitignore` 中忽略。
    - 保留本仓库维护的漫画插件源码 `PluginsSrc/ehentai/*`、`PluginsSrc/picacg/*`、`PluginsSrc/jm18comic/*`（增强版，含账号登录）、`PluginsSrc/komikindo/*`、`PluginsSrc/manga18fx/*`；`PluginsSrc/` **不**忽略，随代码一起提交，供测试离线安装与打包。
@@ -47,7 +47,7 @@
      `https://raw.githubusercontent.com/dashitongzhi/iDuanJu/plugin/subscription.json`。
      该分支必须推送到公开仓库 `origin`（`dashitongzhi/iDuanJu`），否则 App 无法匿名拉取订阅。
    - 重新打包：`python3 scripts/pack-plugins.py /tmp/idjplugins && cp /tmp/idjplugins/*.idjplugin plugin-packages/`。
-   - 保留宿主插件框架扩展（`STV/Plugins/PluginCF.swift`、`PluginManifest.swift`、`PluginNet.swift`、`PluginProviders.swift`、`PluginRuntime.swift`、`PluginStore.swift`、`STV/Views/PluginViews.swift`、`STV/Manga/MangaViews.swift`、`STVTests/PluginTests.swift`）：独立浏览器登录页与会话 Cookie 持久化、允许 `authorization` 请求头、密钥清除及漫画页登录/验证引导操作条。
+   - 保留宿主插件框架扩展（`STV/Plugins/PluginCF.swift`、`PluginManifest.swift`、`PluginNet.swift`、`PluginProviders.swift`、`PluginRuntime.swift`、`PluginStore.swift`、`STV/Views/PluginViews.swift`、`STV/Views/PluginDetailAndLoginViews.swift`、`STV/Manga/MangaViews.swift`、`STVTests/PluginTests.swift`）：独立浏览器登录页与会话 Cookie 持久化、允许 `authorization` 请求头、密钥清除及漫画页登录/验证引导操作条。
    - 插件相关改动后必须跑 `STVTests/PluginTests.swift`：其中 `testPluginSourcesPackAndValidate` 校验 `PluginsSrc` 打包结果，`testAppShipsNoBundledPlugins` 校验 App 不再内置插件。
 
 ---

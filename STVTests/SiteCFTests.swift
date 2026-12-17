@@ -28,18 +28,6 @@ final class CFStubProtocol: URLProtocol {
 }
 
 final class SiteCFTests: XCTestCase {
-    func test429AndManagedChallengeDetection() {
-        let cf429Body = "<html><head><title>Error 1015</title></head><body>You are being rate limited by Cloudflare</body></html>"
-        XCTAssertTrue(CFDetect.isChallenge(status: 429, headers: ["Server": "cloudflare"], body: cf429Body))
-        XCTAssertTrue(CFDetect.isChallenge(status: 429, headers: [:], body: "<html><body>cloudflare challenge-platform</body></html>"))
-        XCTAssertFalse(CFDetect.isChallenge(status: 429, headers: ["Server": "nginx"], body: "Too Many Requests"))
-
-        let zh200 = "<html><head><title>请稍候…</title></head><body>loading</body></html>"
-        XCTAssertTrue(CFDetect.isChallenge(status: 200, headers: [:], body: zh200))
-        XCTAssertTrue(CFDetect.isChallenge(status: 200, headers: [:], body: "<html><body><script>window._cf_chl_opt={cvId:'3'}</script></body></html>"))
-        XCTAssertTrue(CFDetect.isChallenge(status: 403, headers: ["CF-Mitigated": " challenge "], body: ""))
-    }
-
     let webUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1"
 
     override func setUp() {
@@ -71,6 +59,18 @@ final class SiteCFTests: XCTestCase {
         // Real CF interstitials captured earlier (title "Just a moment...", `_cf_chl_opt`).
         let page = "<!DOCTYPE html><html lang=\"en-US\"><head><title>Just a moment...</title></head><body><script>(function(){window._cf_chl_opt={cvId: '3'}})();</script></body></html>"
         XCTAssertTrue(CFDetect.isChallenge(status: 403, headers: ["cf-mitigated": "challenge"], body: page))
+    }
+
+    func test429AndManagedChallengeDetection() {
+        let cf429Body = "<html><head><title>Error 1015</title></head><body>You are being rate limited by Cloudflare</body></html>"
+        XCTAssertTrue(CFDetect.isChallenge(status: 429, headers: ["Server": "cloudflare"], body: cf429Body))
+        XCTAssertTrue(CFDetect.isChallenge(status: 429, headers: [:], body: "<html><body>cloudflare challenge-platform</body></html>"))
+        XCTAssertFalse(CFDetect.isChallenge(status: 429, headers: ["Server": "nginx"], body: "Too Many Requests"))
+
+        let zh200 = "<html><head><title>请稍候…</title></head><body>loading</body></html>"
+        XCTAssertTrue(CFDetect.isChallenge(status: 200, headers: [:], body: zh200))
+        XCTAssertTrue(CFDetect.isChallenge(status: 200, headers: [:], body: "<html><body><script>window._cf_chl_opt={cvId:'3'}</script></body></html>"))
+        XCTAssertTrue(CFDetect.isChallenge(status: 403, headers: ["CF-Mitigated": " challenge "], body: ""))
     }
 
     // MARK: verify verdict (sheet must not auto-close on a localized interstitial)
@@ -176,45 +176,5 @@ final class SiteCFTests: XCTestCase {
         XCTAssertEqual(SiteUA.learned(.hanime1, defaults: d), "UA-X")
         SiteUA.clear(.hanime1, defaults: d)
         XCTAssertNil(SiteUA.learned(.hanime1, defaults: d))
-    }
-
-    func testMirrorCooldownDemotesFailingMirror() async throws {
-        final class MirrorStubProtocol: URLProtocol {
-            override class func canInit(with request: URLRequest) -> Bool {
-                request.url?.host?.hasSuffix(".cooldown.example") == true
-            }
-            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-            override func startLoading() {
-                let host = request.url?.host ?? ""
-                let bad = host.hasPrefix("bad.")
-                let resp = HTTPURLResponse(url: request.url!, statusCode: bad ? 502 : 200, httpVersion: "HTTP/1.1",
-                                           headerFields: ["Content-Type": "text/html"])!
-                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-                client?.urlProtocol(self, didLoad: Data((bad ? "bad gateway" : "<html><body>ok</body></html>").utf8))
-                client?.urlProtocolDidFinishLoading(self)
-            }
-            override func stopLoading() {}
-        }
-
-        let bad = "https://bad.cooldown.example"
-        let ok2 = "https://ok2.cooldown.example"
-        let good = "https://good.cooldown.example"
-        let mirrors = [bad, ok2, good]
-
-        let http = SiteHTTP(protocolClasses: [MirrorStubProtocol.self])
-        // `bad` returns 502 so SiteHTTP cools it down and succeeds on `ok2`.
-        let r = try await http.get(.missav, mirrors: [bad, ok2], path: "/test", ttl: 0)
-        XCTAssertEqual(r.base, ok2)
-
-        // With `good` preferred, cooled `bad` must sort AFTER healthy `ok2` and `good`.
-        await http.setPreferred(good, for: .missav)
-        let duringCooldown = await http.orderedMirrors(for: .missav, mirrors: mirrors)
-        // setPreferred only clears cooldown for `good`, Wait — check `bad` vs other mirror:
-        XCTAssertEqual(duringCooldown, [good, ok2, bad])
-
-        // Wait: wait no, let's ensure `bad` was placed last, then resetTransientFailures restores `[good, bad, ok2]`.
-        await http.resetTransientFailures()
-        let afterReset = await http.orderedMirrors(for: .missav, mirrors: mirrors)
-        XCTAssertEqual(afterReset, [good, bad, ok2])
     }
 }

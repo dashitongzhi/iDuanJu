@@ -7,9 +7,19 @@ import AVKit
 /// Closing the full-screen player sheet keeps playback alive in the background, preserves lock-screen
 /// controls (`NovelNowPlaying`), and exposes `NovelAudioMiniPlayerBar` at the root until the user
 /// explicitly stops playback or another audio producer takes over via `AppAudioArbiter`.
+/// High-frequency (4 Hz) playback clock isolated from `NovelAudioEngine` so periodic `elapsed`/`duration`
+/// ticks ONLY re-render audiobook scrubbers instead of invalidating `RootTabView` and active tabs.
+@MainActor
+final class NovelAudioClock: ObservableObject {
+    @Published var elapsed: Double = 0
+    @Published var duration: Double = 0
+}
+
 @MainActor
 final class NovelAudioEngine: ObservableObject {
     static let shared = NovelAudioEngine()
+
+    let clock = NovelAudioClock()
 
     enum Session {
         case plugin(pluginID: String, book: PluginNovelItem, chapters: [PluginNovelChapter], shelfBook: NovelBook?)
@@ -69,8 +79,14 @@ final class NovelAudioEngine: ObservableObject {
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var isLoading: Bool = false
     @Published private(set) var error: String?
-    @Published var elapsed: Double = 0
-    @Published private(set) var duration: Double = 0
+    var elapsed: Double {
+        get { clock.elapsed }
+        set { clock.elapsed = newValue }
+    }
+    private(set) var duration: Double {
+        get { clock.duration }
+        set { clock.duration = newValue }
+    }
     @Published private(set) var tones: [PluginNovelAudioTone] = []
     @Published var toneID: String?
     @Published var showFullPlayer: Bool = false
@@ -582,7 +598,21 @@ final class NovelAudioEngine: ObservableObject {
 
 /// 54pt liquid-glass floating mini bar matching `MusicMiniPlayerBar` so users can control,
 /// reopen, or explicitly stop background audiobook playback after closing the full-screen player.
+private struct NovelMiniBarChromeModifier: ViewModifier {
+    let embedded: Bool
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if embedded {
+            content.onGlassSurface(true)
+        } else {
+            content.ymDockSurface(Capsule(style: .continuous))
+        }
+    }
+}
+
 struct NovelAudioMiniPlayerBar: View {
+    /// True when hosted inside iOS 26+ `.tabViewBottomAccessory`: skip outer glass capsule to avoid glass-on-glass.
+    var embeddedInTabAccessory: Bool = false
     @ObservedObject private var engine = NovelAudioEngine.shared
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -660,12 +690,10 @@ struct NovelAudioMiniPlayerBar: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("停止听书")
             }
-            .padding(.leading, 8)
-            .padding(.trailing, 10)
-            .frame(height: 54)
-            .background(.ultraThinMaterial, in: Capsule(style: .continuous))
-            .overlay(Capsule(style: .continuous).strokeBorder(STVTheme.cardBorder, lineWidth: 0.7))
-            .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+            .padding(.leading, embeddedInTabAccessory ? 10 : 8)
+            .padding(.trailing, embeddedInTabAccessory ? 10 : 10)
+            .frame(height: embeddedInTabAccessory ? 48 : 54)
+            .modifier(NovelMiniBarChromeModifier(embedded: embeddedInTabAccessory))
             .offset(x: reduceMotion ? 0 : dragX)
             .gesture(
                 DragGesture(minimumDistance: 16)
@@ -816,7 +844,7 @@ struct NovelMediaPlayer: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            AudioScrubber(engine: engine)
+            AudioScrubber(engine: engine, clock: engine.clock)
             AudioTransport(
                 engine: engine,
                 previous: engine.hasPrevious ? { engine.previousChapter() } : nil,
@@ -830,14 +858,15 @@ struct NovelMediaPlayer: View {
 }
 
 private struct AudioScrubber: View {
-    @ObservedObject var engine: NovelAudioEngine
+    let engine: NovelAudioEngine
+    @ObservedObject var clock: NovelAudioClock
     @State private var drag: Double?
     private func text(_ seconds: Double) -> String { String(format: "%d:%02d", Int(seconds) / 60, Int(seconds) % 60) }
     var body: some View {
         VStack(spacing: 2) {
             DSSlider(
-                value: Binding(get: { drag ?? min(engine.elapsed, max(engine.duration, engine.elapsed)) }, set: { drag = $0 }),
-                range: 0...max(engine.duration, 1),
+                value: Binding(get: { drag ?? min(clock.elapsed, max(clock.duration, clock.elapsed)) }, set: { drag = $0 }),
+                range: 0...max(clock.duration, 1),
                 step: nil,
                 tint: .white,
                 track: .white.opacity(0.24),
@@ -849,11 +878,11 @@ private struct AudioScrubber: View {
                     drag = nil
                 }
             }
-            .disabled(engine.duration <= 0).accessibilityLabel("播放进度")
+            .disabled(clock.duration <= 0).accessibilityLabel("播放进度")
             HStack {
-                Text(text(drag ?? engine.elapsed)).accessibilityValue(String(format: "已播放 %.2f 秒", engine.elapsed)).accessibilityIdentifier("novel.media.status")
+                Text(text(drag ?? clock.elapsed)).accessibilityValue(String(format: "已播放 %.2f 秒", clock.elapsed)).accessibilityIdentifier("novel.media.status")
                 Spacer()
-                Text(text(engine.duration))
+                Text(text(clock.duration))
             }
             .font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.72))
         }

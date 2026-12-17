@@ -111,6 +111,8 @@ enum AppBackup {
             var homeHidden: [String]? = nil
             var homeFolders: [HomeFolderItem]? = nil
             var homeAliases: [String: String]? = nil
+            var bottomTabOrder: [String]? = nil
+            var bottomTabLabels: [String: String]? = nil
             var pinnedSearchSources: [String]? = nil
             var showChannelsTab: Bool? = nil
             var showMangaTab: Bool? = nil
@@ -300,6 +302,8 @@ enum AppBackup {
         var homePrefs: HomePrefs? = nil
         var adultUnlocked: Bool? = nil
         var adStripEnabled: Bool? = nil
+        /// 配置类集合的删除记录（集合名 → 条目 id → 删除时间毫秒），见 `shared/sync/README.md`。
+        var configTombstones: [String: [String: Int64]]? = nil
     }
 
     struct RestoreSummary: Equatable {
@@ -345,7 +349,7 @@ enum AppBackup {
 
     // MARK: Export
 
-    static func createBackupData(preserving carryover: RemoteCarryover? = nil) async throws -> Data {
+    static func createBackupData(preserving carryover: RemoteCarryover? = nil, tombstones: SyncTombstones? = nil) async throws -> Data {
         await MainActor.run { LibraryStore.shared.flush() }
 
         let defaultsSnap: [String: Any] = await MainActor.run {
@@ -366,7 +370,11 @@ enum AppBackup {
             return "\(s) (\(b))"
         }
 
-        let portableSnap: PortableData = await MainActor.run { buildPortableSnapshot() }
+        let portableSnap: PortableData = await MainActor.run {
+            var snapshot = buildPortableSnapshot()
+            snapshot.configTombstones = tombstones?.isEmpty == false ? tombstones : nil
+            return snapshot
+        }
 
         return try await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
@@ -394,7 +402,7 @@ enum AppBackup {
                     let items = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey], options: [.skipsHiddenFiles])) ?? []
                     for f in items {
                         let name = f.lastPathComponent
-                        guard name != "plugin.log", isSafeSingleName(name) else { continue }
+                        guard name != "plugin.log", name != "log.txt", isSafeSingleName(name) else { continue }
                         let rv = try? f.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
                         guard rv?.isRegularFile == true, (rv?.fileSize ?? 0) <= (4 << 20),
                               let d = try? Data(contentsOf: f) else { continue }
@@ -406,7 +414,8 @@ enum AppBackup {
                 }
             }
 
-            // 2. Legado book sources
+            // 2. Legado book sources（先等待未落盘的写入，避免读到旧文件）
+            LegadoSourceStore.waitForPendingWrites()
             if let legadoData = try? Data(contentsOf: LegadoSourceStore.file), legadoData.count <= (32 << 20) {
                 archive.legadoSourcesBase64 = legadoData.base64EncodedString()
             }
@@ -462,9 +471,13 @@ enum AppBackup {
 
     // MARK: Restore (Smart Merge)
 
-    static func restore(from rawData: Data) async throws -> RestoreSummary {
+    /// - Parameter removals: WebDAV 三方合并算出的本机待删条目与键；手动恢复备份时为空。
+    static func restore(from rawData: Data, removing removals: SyncRemovals = .none) async throws -> RestoreSummary {
         guard isBackupData(rawData) else { throw BackupError.invalidFormat }
         await MainActor.run { LibraryStore.shared.flush() }
+        // 动手前拍一张状态快照：结束时用它判断这一轮恢复到底有没有真的改动本机数据。
+        let before = await HomeRestoreSnapshot.capture()
+        await MainActor.run { removePluginsBeforeRestore(removals) }
 
         let decoded: (archive: Archive, legadoSources: [LegadoSource]) = try await Task.detached(priority: .userInitiated) {
             let archive = try decodeArchive(rawData)
@@ -473,12 +486,17 @@ enum AppBackup {
 
             // 1. Restore plugin directories & merge index.json
             let pluginsRoot = PluginPaths.root
+            let sortedEncoder = JSONEncoder()
+            sortedEncoder.outputFormatting = [.sortedKeys]
             for (dirName, files) in archive.pluginFiles where isSafeSingleName(dirName) {
                 let targetDir = pluginsRoot.appendingPathComponent(dirName, isDirectory: true)
                 try? fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
                 for (fileName, b64) in files where isSafeSingleName(fileName) {
                     guard let bytes = Data(base64Encoded: b64) else { continue }
-                    try? bytes.write(to: targetDir.appendingPathComponent(fileName), options: .atomic)
+                    let fileURL = targetDir.appendingPathComponent(fileName)
+                    if (try? Data(contentsOf: fileURL)) != bytes {
+                        try? bytes.write(to: fileURL, options: .atomic)
+                    }
                 }
             }
             if let idxB64 = archive.pluginsIndexBase64,
@@ -489,12 +507,14 @@ enum AppBackup {
                 let incomingIDs = Set(incomingPlugins.map(\.id))
                 // Incoming records win for restored plugins so fileHashes match restored JS files; extra local plugins stay.
                 let merged = incomingPlugins + existingPlugins.filter { !incomingIDs.contains($0.id) }
-                if let out = try? JSONEncoder().encode(merged) {
+                if merged != existingPlugins, let out = try? sortedEncoder.encode(merged) {
                     try? out.write(to: indexURL, options: .atomic)
                 }
             }
 
-            // 2. Restore local novel files (skip Android-specific layout entries)
+            // 2. Legacy TVBox files are ignored on restore (kept in Archive schema for backup compatibility).
+
+            // 3. Restore local novel files (skip Android-specific layout entries)
             if !archive.novelFiles.isEmpty {
                 let novelsRoot = NovelStore.root
                 for (rel, b64) in archive.novelFiles where isSafeRelativePath(rel) && rel != "novel-local.txt" && !rel.hasPrefix("android-books/") {
@@ -520,6 +540,7 @@ enum AppBackup {
 
         // 5. Merge UserDefaults & reload live stores on MainActor
         await MainActor.run {
+            applyRemovalsBeforeMerge(removals)
             if let plistB64 = decoded.archive.defaultsPlistBase64,
                let plistData = Data(base64Encoded: plistB64),
                let incoming = (try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil)) as? [String: Any] {
@@ -528,23 +549,16 @@ enum AppBackup {
             if let portable = decoded.archive.portable {
                 applyPortable(portable)
             }
-            PluginStore.shared.reloadFromDisk()
-            PluginAccountManager.shared.reloadFromDefaults()
-            SourceGate.shared.reloadFromDefaults()
-            LibraryStore.shared.reloadFromDefaults()
-            MangaStore.shared.reloadFromDefaults()
-            NovelStore.shared.reloadFromDefaults()
-            NovelPrefs.shared.reloadFromDefaults()
-            TGStore.shared.reloadFromDefaults()
-            MusicStore.shared.reloadFromDefaults()
-            LXMusicSourceStore.shared.reloadFromDisk()
-            MusicFreePluginStore.shared.reloadFromDisk()
-            ContentFilterStore.shared.reloadFromDefaults()
-            LegadoSourceState.reloadFromDefaults()
-            LegadoCookies.reloadFromDefaults()
-            LegadoVars.reloadFromDefaults()
-            BoardCache.shared.clearAll()
-            ActorRankStore.shared.invalidate()
+        }
+        // 写回完成后再比一次：文件哈希在后台线程做，随后的 Store 重载只读不写，不算进这次比对。
+        let changed = await HomeRestoreSnapshot.capture().differs(from: before)
+        await MainActor.run {
+            if changed {
+                reloadStoresAfterRestore()
+                ActorRankStore.shared.invalidate()
+            }
+            // 只有真改动了本机数据才清首页缓存；备份与本机一致时首页与各 Store 都保持原样。
+            BoardCache.shared.reloadIfChanged(changed)
             if !decoded.legadoSources.isEmpty {
                 _ = LegadoSourceStore.shared.add(decoded.legadoSources)
             } else {
@@ -564,6 +578,28 @@ enum AppBackup {
         }
         Task { await writeAutoBackupIfNeeded(force: true) }
         return summary
+    }
+
+    /// 恢复写回后重载所有与恢复相关的 Store。没有实际改动时不必调用：重载本身会重置剧星榜等首页状态。
+    @MainActor
+    private static func reloadStoresAfterRestore() {
+        PluginStore.shared.reloadFromDisk()
+        PluginAccountManager.shared.reloadFromDefaults()
+        SourceGate.shared.reloadFromDefaults()
+        LibraryStore.shared.reloadFromDefaults()
+        MangaStore.shared.reloadFromDefaults()
+        NovelStore.shared.reloadFromDefaults()
+        NovelPrefs.shared.reloadFromDefaults()
+        TGStore.shared.reloadFromDefaults()
+        MusicStore.shared.reloadFromDefaults()
+        LXMusicSourceStore.shared.reloadFromDisk()
+        MusicFreePluginStore.shared.reloadFromDisk()
+        ContentFilterStore.shared.reloadFromDefaults()
+        LegadoSourceState.reloadFromDefaults()
+        LegadoCookies.reloadFromDefaults()
+        LegadoVars.reloadFromDefaults()
+        AppThemeStore.shared.reloadFromDefaults()
+        DanmakuSettings.shared.reloadFromDefaults()
     }
 
     // MARK: Automatic Files-App Anti-Revoke Snapshot
@@ -662,18 +698,21 @@ enum AppBackup {
         for key in ["pluginFiles", "tvboxFiles", "novelFiles"] where obj[key] == nil {
             obj[key] = [String: Any]()
         }
-        guard let patched = try? JSONSerialization.data(withJSONObject: obj),
-              let archive = try? JSONDecoder().decode(Archive.self, from: patched) else {
+        guard let patched = try? JSONSerialization.data(withJSONObject: obj) else { throw BackupError.corruptData }
+        if let archive = try? JSONDecoder().decode(Archive.self, from: patched) { return archive }
+        // 系统边界容错：portable 中某个字段（例如桌面端格式的音乐收藏）解码失败时只丢弃该字段或该条。
+        if let portable = obj["portable"] as? [String: Any] { obj["portable"] = sanitizedPortable(portable) }
+        guard let sanitized = try? JSONSerialization.data(withJSONObject: obj),
+              let archive = try? JSONDecoder().decode(Archive.self, from: sanitized) else {
             throw BackupError.corruptData
         }
         return archive
     }
 
-    private nonisolated static func shouldBackupDefaultsKey(_ k: String) -> Bool {
+    nonisolated static func shouldBackupDefaultsKey(_ k: String) -> Bool {
         guard k.hasPrefix("stv.") || k.hasPrefix("novel.") || k.hasPrefix("legado.") else { return false }
-        // WebKit HttpOnly session cookies, private WebDAV server credentials, & cloud-synced HG account cache stay out of backups.
-        if k.hasPrefix("stv.hg.web.") || k.hasPrefix("stv.webdav.") || k.hasPrefix("stv.hg.account.") { return false }
-        return true
+        // 设备本地键（WebDAV 凭据、红果登录、设备 ID、播放内核等）不导出也不导入。
+        return !SyncDefaultsKeys.isDeviceLocal(k)
     }
 
     @MainActor
@@ -690,14 +729,6 @@ enum AppBackup {
                  "stv.contentFilter.cjk", "stv.contentFilter.latin", "stv.contentFilter.nonConsent", "stv.contentFilter.updatedAt":
                 // Handled atomically right after the loop so collections and their LWW tombstones always merge together.
                 break
-            case "stv.plugins.subscriptions":
-                if let incData = value as? Data,
-                   let incList = try? JSONDecoder().decode([PluginSubscription].self, from: incData) {
-                    let curList = d.data(forKey: key).flatMap { try? JSONDecoder().decode([PluginSubscription].self, from: $0) } ?? []
-                    if let out = try? JSONEncoder().encode(unionByID(incList, curList, id: \.url)) { d.set(out, forKey: key) }
-                }
-            case "stv.cms.sites":
-                break
             case "stv.legado.state":
                 if let incMap = value as? [String: [String: String]] {
                     LegadoSourceState.mergeAll(incMap)
@@ -711,39 +742,19 @@ enum AppBackup {
                 if let incMap = value as? [String: [String: String]] {
                     LegadoVars.mergeAll(incMap)
                 }
-            case "stv.tg.channels":
-                if let incData = value as? Data,
-                   let incList = try? JSONDecoder().decode([TGChannel].self, from: incData) {
-                    let curList = d.data(forKey: key).flatMap { try? JSONDecoder().decode([TGChannel].self, from: $0) } ?? []
-                    if let out = try? JSONEncoder().encode(unionByID(incList, curList, id: \.id)) { d.set(out, forKey: key) }
-                }
-            case "stv.tg.rules":
-                if let incData = value as? Data,
-                   let incList = try? JSONDecoder().decode([TGRule].self, from: incData) {
-                    let curList = d.data(forKey: key).flatMap { try? JSONDecoder().decode([TGRule].self, from: $0) } ?? []
-                    if let out = try? JSONEncoder().encode(unionByID(incList, curList, id: \.id)) { d.set(out, forKey: key) }
-                }
-            case "stv.sources.enabled", "stv.tvbox.adult":
-                if let incArr = value as? [String] {
-                    let curArr = d.stringArray(forKey: key) ?? []
-                    d.set(Array(Set(curArr).union(incArr)).sorted(), forKey: key)
-                }
-            case "stv.home.sourceOrder":
-                if let incArr = value as? [String] {
-                    let curArr = d.stringArray(forKey: key) ?? []
-                    d.set(unionByID(incArr, curArr, id: { $0 }), forKey: key)
-                }
             case "stv.plugin.account.profiles":
                 if let incData = value as? Data,
                    let incMap = try? JSONDecoder().decode([String: PluginAccountProfile].self, from: incData) {
                     let curMap = d.data(forKey: key).flatMap { try? JSONDecoder().decode([String: PluginAccountProfile].self, from: $0) } ?? [:]
                     let merged = curMap.merging(incMap) { _, inc in inc }
-                    if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: key) }
+                    writeJSONDefaultIfChanged(merged, current: curMap, key: key, into: d)
                 }
-            case "stv.sources.huangguo", "stv.sources.adultChannels", "stv.sources.adultManga":
-                let incBool = (value as? Bool) ?? false
-                d.set(d.bool(forKey: key) || incBool, forKey: key)
             default:
+                // 配置项直接赋值：WebDAV 同步时本机改动已由三方合并保护（见 `SyncThreeWay`）。
+                if let existing = d.object(forKey: key),
+                   SyncValue.same(SyncValue(foundation: existing), SyncValue(foundation: value)) {
+                    break
+                }
                 d.set(value, forKey: key)
             }
         }
@@ -760,8 +771,8 @@ enum AppBackup {
                 incomingItems: incMap,
                 incomingMeta: incMeta
             )
-            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.progress") }
-            if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.progressMeta") }
+            writeJSONDefaultIfChanged(merged, current: curMap, key: "stv.progress", into: d)
+            writeJSONDefaultIfChanged(mergedMeta, current: curMeta, key: "stv.progressMeta", into: d)
         }
 
         // Atomic tombstone-aware merge: favorites
@@ -776,8 +787,8 @@ enum AppBackup {
                 incomingItems: incList,
                 incomingMeta: incMeta
             )
-            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.favorites") }
-            if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.favoritesMeta") }
+            writeJSONDefaultIfChanged(merged, current: curList, key: "stv.favorites", into: d)
+            writeJSONDefaultIfChanged(mergedMeta, current: curMeta, key: "stv.favoritesMeta", into: d)
         }
 
         // Atomic tombstone-aware merge: search history
@@ -793,8 +804,8 @@ enum AppBackup {
                 incomingMeta: incMeta,
                 limit: 10
             )
-            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.searchHistory") }
-            if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.searchHistoryMeta") }
+            writeJSONDefaultIfChanged(merged, current: curList, key: "stv.searchHistory", into: d)
+            writeJSONDefaultIfChanged(mergedMeta, current: curMeta, key: "stv.searchHistoryMeta", into: d)
         }
 
         // Atomic tombstone-aware merge: manga favorites
@@ -809,8 +820,8 @@ enum AppBackup {
                 incomingItems: incList,
                 incomingMeta: incMeta
             )
-            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.manga.favorites") }
-            if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.manga.favMeta") }
+            writeJSONDefaultIfChanged(merged, current: curList, key: "stv.manga.favorites", into: d)
+            writeJSONDefaultIfChanged(mergedMeta, current: curMeta, key: "stv.manga.favMeta", into: d)
         }
 
         // Atomic tombstone-aware merge: manga reading progress
@@ -820,8 +831,8 @@ enum AppBackup {
             let incMap = (incoming["stv.manga.progress"] as? Data).flatMap { try? JSONDecoder().decode([String: MangaProgress].self, from: $0) } ?? [:]
             let incMeta = (incoming["stv.manga.progressMeta"] as? Data).flatMap { try? JSONDecoder().decode(MangaProgressMeta.self, from: $0) } ?? MangaProgressMeta()
             let (merged, mergedMeta) = MangaStore.mergeProgress(local: curMap, localMeta: curMeta, incoming: incMap, incomingMeta: incMeta)
-            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.manga.progress") }
-            if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.manga.progressMeta") }
+            writeJSONDefaultIfChanged(merged, current: curMap, key: "stv.manga.progress", into: d)
+            writeJSONDefaultIfChanged(mergedMeta, current: curMeta, key: "stv.manga.progressMeta", into: d)
         }
 
         // Atomic canonical-key & tombstone merge: novel shelf + progress + readTime
@@ -844,10 +855,10 @@ enum AppBackup {
                 incomingReadTime: incTime,
                 incomingMeta: incMeta
             )
-            if let outB = try? JSONEncoder().encode(merged.books) { d.set(outB, forKey: "stv.novel.books") }
-            if let outP = try? JSONEncoder().encode(merged.progress) { d.set(outP, forKey: "stv.novel.progress") }
-            d.set(merged.readTime, forKey: "stv.novel.readTime")
-            if let outM = try? JSONEncoder().encode(merged.meta) { d.set(outM, forKey: "stv.novel.meta") }
+            writeJSONDefaultIfChanged(merged.books, current: curBooks, key: "stv.novel.books", into: d)
+            writeJSONDefaultIfChanged(merged.progress, current: curProg, key: "stv.novel.progress", into: d)
+            writeFoundationDefaultIfChanged(merged.readTime, current: curTime, key: "stv.novel.readTime", into: d)
+            writeJSONDefaultIfChanged(merged.meta, current: curMeta, key: "stv.novel.meta", into: d)
         }
 
         // Atomic smart-merge: music collections & source login cookies (never blind overwrite!)
@@ -871,12 +882,12 @@ enum AppBackup {
                 localFavs: curFavs, localRecents: curRecs, localPlaylists: curPls, localNas: curNas, localSources: curSrcs, localMeta: curMeta,
                 incomingFavs: incFavs, incomingRecents: incRecs, incomingPlaylists: incPls, incomingNas: incNas, incomingSources: incSrcs, incomingMeta: incMeta
             )
-            if let out = try? JSONEncoder().encode(merged.favorites) { d.set(out, forKey: MusicStore.favoritesKey) }
-            if let out = try? JSONEncoder().encode(merged.recents) { d.set(out, forKey: MusicStore.recentsKey) }
-            if let out = try? JSONEncoder().encode(merged.playlists) { d.set(out, forKey: MusicStore.playlistsKey) }
-            if let out = try? JSONEncoder().encode(merged.nas) { d.set(out, forKey: MusicStore.nasKey) }
-            if let out = try? JSONEncoder().encode(merged.sources) { d.set(out, forKey: MusicStore.sourcesKey) }
-            if let out = try? JSONEncoder().encode(merged.meta) { d.set(out, forKey: MusicStore.syncMetaKey) }
+            writeJSONDefaultIfChanged(merged.favorites, current: curFavs, key: MusicStore.favoritesKey, into: d)
+            writeJSONDefaultIfChanged(merged.recents, current: curRecs, key: MusicStore.recentsKey, into: d)
+            writeJSONDefaultIfChanged(merged.playlists, current: curPls, key: MusicStore.playlistsKey, into: d)
+            writeJSONDefaultIfChanged(merged.nas, current: curNas, key: MusicStore.nasKey, into: d)
+            writeJSONDefaultIfChanged(merged.sources, current: curSrcs, key: MusicStore.sourcesKey, into: d)
+            writeJSONDefaultIfChanged(merged.meta, current: curMeta, key: MusicStore.syncMetaKey, into: d)
         }
 
         // LWW merge: content filter word lists
@@ -890,20 +901,6 @@ enum AppBackup {
                 if incTs > 0 { d.set(Double(incTs), forKey: "stv.contentFilter.updatedAt") }
             }
         }
-    }
-
-    private nonisolated static func unionByID<T, K: Hashable>(_ primary: [T], _ secondary: [T], id: (T) -> K) -> [T] {
-        var seen = Set<K>()
-        var out: [T] = []
-        for item in primary {
-            let k = id(item)
-            if seen.insert(k).inserted { out.append(item) }
-        }
-        for item in secondary {
-            let k = id(item)
-            if seen.insert(k).inserted { out.append(item) }
-        }
-        return out
     }
 
     private nonisolated static func isSafeSingleName(_ name: String) -> Bool {
@@ -998,18 +995,20 @@ enum AppBackup {
                 updatedAtMs: ts
             )
         }
-        let cmsList: [PortableData.CMSSiteItem] = []
         let pluginSubs = PluginStore.shared.subscriptions.map { sub in
             PortableData.PluginSubItem(url: sub.url, name: sub.name)
         }
         var bundles: [PortableData.PluginBundleItem] = []
+        // 键序固定，保证同一插件每次导出的 bundleText 相同，三方合并才不会误判为本机修改。
+        let sortedKeysEncoder = JSONEncoder()
+        sortedKeysEncoder.outputFormatting = [.sortedKeys]
         let pluginsRoot = PluginPaths.root
         for p in PluginStore.shared.plugins {
             let dir = pluginsRoot.appendingPathComponent(p.id, isDirectory: true)
             let entryURL = dir.appendingPathComponent(p.manifest.entry)
             if let jsData = try? Data(contentsOf: entryURL),
                let jsText = String(data: jsData, encoding: .utf8),
-               let bundleData = try? JSONEncoder().encode(PluginBundle(manifest: p.manifest, files: [p.manifest.entry: jsText])),
+               let bundleData = try? sortedKeysEncoder.encode(PluginBundle(manifest: p.manifest, files: [p.manifest.entry: jsText])),
                let bundleText = String(data: bundleData, encoding: .utf8) {
                 let storageText = (try? Data(contentsOf: dir.appendingPathComponent("storage.json"))).flatMap { String(data: $0, encoding: .utf8) }
                 let secretKeys = Set((p.manifest.settings ?? []).filter { $0.type == "secret" }.map(\.key))
@@ -1023,9 +1022,9 @@ enum AppBackup {
                     enabled: p.enabled,
                     origin: p.origin,
                     bundleText: bundleText,
-                    storageJson: storageText,
-                    settings: safeSettings.isEmpty ? nil : safeSettings,
-                    extraDomains: p.extraDomains.isEmpty ? nil : p.extraDomains,
+                    storageJson: storageText ?? "",
+                    settings: safeSettings,
+                    extraDomains: p.extraDomains,
                     cookies: cookieItems?.isEmpty == false ? cookieItems : nil
                 ))
             }
@@ -1195,26 +1194,24 @@ enum AppBackup {
         // Home ordering, folded sources & feature tab switches
         let gate = SourceGate.shared
         let homePrefs = PortableData.HomePrefs(
-            homeOrder: gate.homeOrder.isEmpty ? nil : gate.homeOrder,
-            homeHidden: gate.homeHidden.isEmpty ? nil : gate.homeHidden.sorted(),
+            // 排序、隐藏、别名、置顶为空时也导出空值，「恢复默认」才能经三方合并同步到其他设备。
+            homeOrder: gate.homeOrder,
+            homeHidden: gate.homeHidden.sorted(),
             homeFolders: gate.homeFolders.isEmpty ? nil : gate.homeFolders.map {
                 PortableData.HomeFolderItem(id: $0.id, name: $0.name, icon: $0.icon, sourceKeys: $0.sourceKeys, lastActiveKey: $0.lastActiveKey, locked: $0.locked)
             },
-            homeAliases: gate.homeAliases.isEmpty ? nil : gate.homeAliases,
-            pinnedSearchSources: gate.pinnedSearchSources.isEmpty ? nil : gate.pinnedSearchSources,
+            homeAliases: gate.homeAliases,
+            bottomTabOrder: gate.bottomTabOrder,
+            bottomTabLabels: gate.bottomTabLabels,
+            pinnedSearchSources: gate.pinnedSearchSources,
             showChannelsTab: gate.showChannelsTab,
             showMangaTab: gate.showMangaTab,
             showNovelTab: gate.showNovelTab,
             showMusicTab: gate.showMusicTab,
+            showTVBoxTab: nil,
+            enableCMS: nil,
             adultChannels: gate.adultChannels,
             adultManga: gate.adultManga
-        )
-        let adultUnlockedNow = gate.unlocked && (
-            !gate.lockEnabled
-            || gate.showHuangguo
-            || gate.adultChannels
-            || gate.adultManga
-            || PluginStore.shared.plugins.contains(where: { $0.manifest.adult && $0.enabled })
         )
 
         return PortableData(
@@ -1224,7 +1221,7 @@ enum AppBackup {
             favoritesMeta: lib.favoritesMeta,
             searchHistory: lib.searchHistory,
             searchHistoryMeta: lib.searchHistoryMeta,
-            cmsSites: cmsList,
+            cmsSites: nil,
             pluginSubscriptions: pluginSubs,
             pluginBundles: bundles,
             tgChannels: tgs,
@@ -1241,7 +1238,8 @@ enum AppBackup {
             contentFilter: cfData,
             pluginAccounts: acctMap,
             homePrefs: homePrefs,
-            adultUnlocked: adultUnlockedNow,
+            // 导出持久化的黄果开关（与 Android「显示成人片源」对应），不混入本次会话的面容解锁状态。
+            adultUnlocked: gate.huangguo,
             adStripEnabled: HLSAdFilter.enabled
         )
     }
@@ -1270,8 +1268,8 @@ enum AppBackup {
                 incomingItems: incMap,
                 incomingMeta: incProgMeta
             )
-            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.progress") }
-            if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.progressMeta") }
+            writeJSONDefaultIfChanged(merged, current: curMap, key: "stv.progress", into: d)
+            writeJSONDefaultIfChanged(mergedMeta, current: curMeta, key: "stv.progressMeta", into: d)
         }
 
         // 2. Favorites + LWW deletion tombstones
@@ -1293,8 +1291,8 @@ enum AppBackup {
                 incomingItems: incomingSeries,
                 incomingMeta: incFavMeta
             )
-            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.favorites") }
-            if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.favoritesMeta") }
+            writeJSONDefaultIfChanged(merged, current: cur, key: "stv.favorites", into: d)
+            writeJSONDefaultIfChanged(mergedMeta, current: curMeta, key: "stv.favoritesMeta", into: d)
         }
 
         // 3. Search history + tombstones
@@ -1310,22 +1308,33 @@ enum AppBackup {
                 incomingMeta: incSearchMeta,
                 limit: 10
             )
-            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.searchHistory") }
-            if let outMeta = try? JSONEncoder().encode(mergedMeta) { d.set(outMeta, forKey: "stv.searchHistoryMeta") }
+            writeJSONDefaultIfChanged(merged, current: cur, key: "stv.searchHistory", into: d)
+            writeJSONDefaultIfChanged(mergedMeta, current: curMeta, key: "stv.searchHistoryMeta", into: d)
         }
 
-        // 4. Plugin subscriptions
+        // 4. Plugin subscriptions (legacy cmsSites field is silently ignored)
         if let incSubs = portable.pluginSubscriptions, !incSubs.isEmpty {
             let cur = d.data(forKey: "stv.plugins.subscriptions").flatMap { try? JSONDecoder().decode([PluginSubscription].self, from: $0) } ?? []
             let mapped = incSubs.filter { !$0.url.isEmpty }.map { PluginSubscription(url: $0.url, name: $0.name ?? "") }
-            if let out = try? JSONEncoder().encode(unionByID(cur, mapped, id: \.url)) { d.set(out, forKey: "stv.plugins.subscriptions") }
+            let merged = upsertByID(mapped, into: cur, id: \.url) { local, inc in
+                var sub = local
+                if !inc.name.isEmpty { sub.name = inc.name }
+                return sub
+            }
+            writeJSONDefaultIfChanged(merged, current: cur, key: "stv.plugins.subscriptions", into: d)
         }
 
         // 5. TG channels
         if let incTgs = portable.tgChannels, !incTgs.isEmpty {
             let cur = d.data(forKey: "stv.tg.channels").flatMap { try? JSONDecoder().decode([TGChannel].self, from: $0) } ?? []
             let mapped = incTgs.map { TGChannel(username: $0.username, title: $0.title ?? "", isAdult: $0.isAdult ?? false) }
-            if let out = try? JSONEncoder().encode(unionByID(mapped, cur, id: \.id)) { d.set(out, forKey: "stv.tg.channels") }
+            let merged = upsertByID(mapped, into: cur, id: \.id) { local, inc in
+                var channel = local
+                if !inc.title.isEmpty { channel.title = inc.title }
+                channel.isAdult = inc.isAdult
+                return channel
+            }
+            writeJSONDefaultIfChanged(merged, current: cur, key: "stv.tg.channels", into: d)
         }
 
         // 6. Manga favorites (with tombstones) & reading progress
@@ -1335,8 +1344,8 @@ enum AppBackup {
             let curFavs = d.data(forKey: "stv.manga.favorites").flatMap { try? JSONDecoder().decode([MangaItem].self, from: $0) } ?? []
             let curMeta = d.data(forKey: "stv.manga.favMeta").flatMap { try? JSONDecoder().decode(MangaFavMeta.self, from: $0) } ?? MangaFavMeta()
             let (merged, mergedMeta) = MangaStore.mergeFavorites(localItems: curFavs, localMeta: curMeta, incomingItems: incMangaFavs, incomingMeta: incMangaMeta)
-            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.manga.favorites") }
-            if let outM = try? JSONEncoder().encode(mergedMeta) { d.set(outM, forKey: "stv.manga.favMeta") }
+            writeJSONDefaultIfChanged(merged, current: curFavs, key: "stv.manga.favorites", into: d)
+            writeJSONDefaultIfChanged(mergedMeta, current: curMeta, key: "stv.manga.favMeta", into: d)
         }
         let incMangaProg = portable.mangaProgress ?? []
         let incMangaProgMeta = portable.mangaProgressMeta ?? MangaProgressMeta()
@@ -1356,8 +1365,8 @@ enum AppBackup {
                 )
             }
             let (merged, mergedMeta) = MangaStore.mergeProgress(local: curMap, localMeta: curMeta, incoming: incMap, incomingMeta: incMangaProgMeta)
-            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.manga.progress") }
-            if let outM = try? JSONEncoder().encode(mergedMeta) { d.set(outM, forKey: "stv.manga.progressMeta") }
+            writeJSONDefaultIfChanged(merged, current: curMap, key: "stv.manga.progress", into: d)
+            writeJSONDefaultIfChanged(mergedMeta, current: curMeta, key: "stv.manga.progressMeta", into: d)
         }
 
         // 7. Novels: shelf books + per-book reading progress + readTime + deletion tombstones
@@ -1426,10 +1435,10 @@ enum AppBackup {
                 incomingReadTime: mappedTime,
                 incomingMeta: incNovelMeta
             )
-            if let outB = try? JSONEncoder().encode(merged.books) { d.set(outB, forKey: "stv.novel.books") }
-            if let outP = try? JSONEncoder().encode(merged.progress) { d.set(outP, forKey: "stv.novel.progress") }
-            d.set(merged.readTime, forKey: "stv.novel.readTime")
-            if let outM = try? JSONEncoder().encode(merged.meta) { d.set(outM, forKey: "stv.novel.meta") }
+            writeJSONDefaultIfChanged(merged.books, current: curBooks, key: "stv.novel.books", into: d)
+            writeJSONDefaultIfChanged(merged.progress, current: curProg, key: "stv.novel.progress", into: d)
+            writeFoundationDefaultIfChanged(merged.readTime, current: curTime, key: "stv.novel.readTime", into: d)
+            writeJSONDefaultIfChanged(merged.meta, current: curMeta, key: "stv.novel.meta", into: d)
         }
 
         // 8. Legado replace rules & source login auth/cookies
@@ -1499,13 +1508,14 @@ enum AppBackup {
                 localFavs: curFavs, localRecents: curRecs, localPlaylists: curPls, localNas: curNas, localSources: curSrcs, localMeta: curMeta,
                 incomingFavs: incFavs, incomingRecents: incRecs, incomingPlaylists: incPls, incomingNas: incNas, incomingSources: incSrcs, incomingMeta: incMeta
             )
-            if let out = try? JSONEncoder().encode(merged.favorites) { d.set(out, forKey: MusicStore.favoritesKey) }
-            if let out = try? JSONEncoder().encode(merged.recents) { d.set(out, forKey: MusicStore.recentsKey) }
-            if let out = try? JSONEncoder().encode(merged.playlists) { d.set(out, forKey: MusicStore.playlistsKey) }
-            if let out = try? JSONEncoder().encode(merged.nas) { d.set(out, forKey: MusicStore.nasKey) }
-            if let out = try? JSONEncoder().encode(merged.sources) { d.set(out, forKey: MusicStore.sourcesKey) }
-            if let out = try? JSONEncoder().encode(merged.meta) { d.set(out, forKey: MusicStore.syncMetaKey) }
+            writeJSONDefaultIfChanged(merged.favorites, current: curFavs, key: MusicStore.favoritesKey, into: d)
+            writeJSONDefaultIfChanged(merged.recents, current: curRecs, key: MusicStore.recentsKey, into: d)
+            writeJSONDefaultIfChanged(merged.playlists, current: curPls, key: MusicStore.playlistsKey, into: d)
+            writeJSONDefaultIfChanged(merged.nas, current: curNas, key: MusicStore.nasKey, into: d)
+            writeJSONDefaultIfChanged(merged.sources, current: curSrcs, key: MusicStore.sourcesKey, into: d)
+            writeJSONDefaultIfChanged(merged.meta, current: curMeta, key: MusicStore.syncMetaKey, into: d)
 
+            let lxStore = LXMusicSourceStore.shared
             if let lxList = music.lxSources {
                 let mappedLx = lxList.map { lx in
                     LXMusicSourceConfig(
@@ -1515,9 +1525,12 @@ enum AppBackup {
                         addedAt: Date(timeIntervalSince1970: Double(lx.addedAtMs) / 1000.0), lastError: nil
                     )
                 }
-                LXMusicSourceStore.shared.mergeFromSync(mappedLx, prefer: music.preferLXSource)
-            } else if let prefer = music.preferLXSource {
-                LXMusicSourceStore.shared.mergeFromSync([], prefer: prefer)
+                let preferChanged = music.preferLXSource != nil && music.preferLXSource != lxStore.preferLXSource
+                if mappedLx != lxStore.sources || preferChanged {
+                    lxStore.mergeFromSync(mappedLx, prefer: music.preferLXSource)
+                }
+            } else if let prefer = music.preferLXSource, prefer != lxStore.preferLXSource {
+                lxStore.mergeFromSync([], prefer: prefer)
             }
             let mappedMF = (music.musicFreePlugins ?? []).map { mf in
                 MusicFreePluginConfig(
@@ -1547,6 +1560,8 @@ enum AppBackup {
         // 11. Plugin bundles (merge cleanly — NEVER wipe existing settings/extraDomains/exported/publicKey/learnedUA!)
         if let incBundles = portable.pluginBundles, !incBundles.isEmpty {
             let fm = FileManager.default
+            let sortedEncoder = JSONEncoder()
+            sortedEncoder.outputFormatting = [.sortedKeys]
             let pluginsRoot = PluginPaths.root
             let indexURL = pluginsRoot.appendingPathComponent("index.json")
             var installed = (try? Data(contentsOf: indexURL)).flatMap { try? JSONDecoder().decode([InstalledPlugin].self, from: $0) } ?? []
@@ -1557,35 +1572,58 @@ enum AppBackup {
                       let js = bundle.files[bundle.manifest.entry] else { continue }
                 let pid = bundle.manifest.id
                 guard isSafeSingleName(pid), isSafeSingleName(bundle.manifest.entry) else { continue }
+                let idx = installed.firstIndex(where: { $0.id == pid })
                 let dir = pluginsRoot.appendingPathComponent(pid, isDirectory: true)
                 try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
                 let jsData = Data(js.utf8)
-                try? jsData.write(to: dir.appendingPathComponent(bundle.manifest.entry), options: .atomic)
-                if let mData = try? JSONEncoder().encode(bundle.manifest) {
-                    try? mData.write(to: dir.appendingPathComponent("manifest.json"), options: .atomic)
+                let entryURL = dir.appendingPathComponent(bundle.manifest.entry)
+                if (try? Data(contentsOf: entryURL)) != jsData {
+                    try? jsData.write(to: entryURL, options: .atomic)
                 }
-                if let st = item.storageJson, !st.isEmpty {
-                    try? Data(st.utf8).write(to: dir.appendingPathComponent("storage.json"), options: .atomic)
+                let manifestURL = dir.appendingPathComponent("manifest.json")
+                let manifestChanged = idx.map { installed[$0].manifest != bundle.manifest } ?? true
+                if (!fm.fileExists(atPath: manifestURL.path) || manifestChanged),
+                   let mData = try? sortedEncoder.encode(bundle.manifest) {
+                    try? mData.write(to: manifestURL, options: .atomic)
+                }
+                let storageURL = dir.appendingPathComponent("storage.json")
+                if let st = item.storageJson {
+                    if st.isEmpty {
+                        if fm.fileExists(atPath: storageURL.path) {
+                            try? fm.removeItem(at: storageURL)
+                        }
+                    } else {
+                        let stData = Data(st.utf8)
+                        if (try? Data(contentsOf: storageURL)) != stData {
+                            try? stData.write(to: storageURL, options: .atomic)
+                        }
+                    }
                 }
                 if let incCookies = item.cookies, !incCookies.isEmpty,
-                   let cData = try? JSONEncoder().encode(incCookies) {
+                   let cData = try? sortedEncoder.encode(incCookies) {
                     let jar = PluginCookieJar(file: dir.appendingPathComponent("cookies.plist"), persistSessionCookies: bundle.manifest.allowsLogin)
                     jar.importJSONData(cData)
                 }
                 let hash = PluginManifest.fileHash(jsData)
-                if let idx = installed.firstIndex(where: { $0.id == pid }) {
-                    var rec = installed[idx]
+                if let idx {
+                    let prev = installed[idx]
+                    var rec = prev
                     rec.manifest = bundle.manifest
                     rec.enabled = item.enabled ?? rec.enabled
                     rec.fileHashes = [bundle.manifest.entry: hash]
                     if let org = item.origin, !org.isEmpty { rec.origin = org }
                     if let incSettings = item.settings {
-                        for (k, v) in incSettings { rec.settings[k] = v }
+                        // 直接赋值，只保留本机的 secret 设置（它们不进 portable）。
+                        let secretKeys = Set((bundle.manifest.settings ?? []).filter { $0.type == "secret" }.map(\.key))
+                        rec.settings = rec.settings.filter { secretKeys.contains($0.key) }.merging(incSettings) { _, inc in inc }
                     }
-                    if let incDomains = item.extraDomains, !incDomains.isEmpty {
-                        rec.extraDomains = unionByID(rec.extraDomains, incDomains, id: { $0 })
+                    if let incDomains = item.extraDomains {
+                        rec.extraDomains = incDomains
                     }
-                    installed[idx] = rec
+                    if rec != prev {
+                        installed[idx] = rec
+                        changed = true
+                    }
                 } else {
                     var rec = InstalledPlugin(
                         manifest: bundle.manifest,
@@ -1596,10 +1634,10 @@ enum AppBackup {
                     if let incSettings = item.settings { rec.settings = incSettings }
                     if let incDomains = item.extraDomains { rec.extraDomains = incDomains }
                     installed.append(rec)
+                    changed = true
                 }
-                changed = true
             }
-            if changed, let out = try? JSONEncoder().encode(installed) {
+            if changed, let out = try? sortedEncoder.encode(installed) {
                 try? out.write(to: indexURL, options: .atomic)
             }
         }
@@ -1613,17 +1651,20 @@ enum AppBackup {
                     merged[pid] = PluginAccountProfile(id: item.id ?? "", nickname: item.nickname, avatarUrl: item.avatarURL ?? "", subtitle: item.subtitle ?? "")
                 }
             }
-            if let out = try? JSONEncoder().encode(merged) { d.set(out, forKey: "stv.plugin.account.profiles") }
+            writeJSONDefaultIfChanged(merged, current: curMap, key: "stv.plugin.account.profiles", into: d)
         }
 
         // 13. Home layout & feature tab preferences
+        let gate = SourceGate.shared
         if let hp = portable.homePrefs {
-            if let incOrder = hp.homeOrder, !incOrder.isEmpty {
-                let curOrder = d.stringArray(forKey: "stv.home.sourceOrder") ?? []
-                d.set(unionByID(incOrder, curOrder, id: { $0 }), forKey: "stv.home.sourceOrder")
+            if let incOrder = hp.homeOrder {
+                writeFoundationDefaultIfChanged(incOrder, current: gate.homeOrder, key: "stv.home.sourceOrder", into: d)
             }
             if let incHidden = hp.homeHidden {
-                d.set(incHidden.map(SourceGate.normalizeHomeKey), forKey: "stv.home.hiddenSources")
+                let normalized = incHidden.map(SourceGate.normalizeHomeKey)
+                if Set(normalized) != gate.homeHidden || (d.object(forKey: "stv.home.hiddenSources") != nil && (d.stringArray(forKey: "stv.home.hiddenSources") ?? []) != normalized) {
+                    d.set(normalized, forKey: "stv.home.hiddenSources")
+                }
             }
             if let incFolders = hp.homeFolders, !incFolders.isEmpty {
                 let mapped = incFolders.map {
@@ -1636,33 +1677,78 @@ enum AppBackup {
                         locked: $0.locked ?? false
                     )
                 }
-                if let encoded = try? JSONEncoder().encode(mapped) {
-                    d.set(encoded, forKey: "stv.home.folders")
-                }
+                writeJSONDefaultIfChanged(mapped, current: gate.homeFolders, key: "stv.home.folders", into: d)
             }
-            if let incAliases = hp.homeAliases, !incAliases.isEmpty {
-                var mergedAliases = (d.dictionary(forKey: "stv.home.sourceAliases") as? [String: String]) ?? [:]
+            if let incAliases = hp.homeAliases {
+                var aliases: [String: String] = [:]
                 for (k, v) in incAliases where !v.isEmpty {
-                    mergedAliases[SourceGate.normalizeHomeKey(k)] = v
+                    aliases[SourceGate.normalizeHomeKey(k)] = v
                 }
-                d.set(mergedAliases, forKey: "stv.home.sourceAliases")
+                writeFoundationDefaultIfChanged(aliases, current: gate.homeAliases, key: "stv.home.sourceAliases", into: d)
             }
-            if let incPinned = hp.pinnedSearchSources, !incPinned.isEmpty {
-                d.set(incPinned, forKey: "stv.search.pinnedSources")
+            if let incBottomOrder = hp.bottomTabOrder {
+                let cleanOrder = SourceGate.sanitizeBottomTabOrder(incBottomOrder)
+                writeFoundationDefaultIfChanged(cleanOrder, current: gate.bottomTabOrder, key: SourceGate.bottomTabOrderKey, into: d)
             }
-            if let v = hp.showChannelsTab { d.set(v, forKey: "stv.home.showChannels") }
-            if let v = hp.showMangaTab { d.set(v, forKey: "stv.home.showManga") }
-            if let v = hp.showNovelTab { d.set(v, forKey: "stv.home.showNovel") }
-            if let v = hp.showMusicTab { d.set(v, forKey: "stv.home.showMusic") }
-            if hp.adultChannels == true { d.set(true, forKey: "stv.sources.adultChannels") }
-            if hp.adultManga == true { d.set(true, forKey: "stv.sources.adultManga") }
+            if let incBottomLabels = hp.bottomTabLabels {
+                let cleanLabels = SourceGate.sanitizeBottomTabLabels(incBottomLabels)
+                writeFoundationDefaultIfChanged(cleanLabels, current: gate.bottomTabLabels, key: SourceGate.bottomTabLabelsKey, into: d)
+            }
+            if let incPinned = hp.pinnedSearchSources {
+                writeFoundationDefaultIfChanged(incPinned, current: gate.pinnedSearchSources, key: "stv.search.pinnedSources", into: d)
+            }
+            if let v = hp.showChannelsTab { writeBoolDefaultIfChanged(v, current: gate.showChannelsTab, key: "stv.home.showChannels", into: d) }
+            if let v = hp.showMangaTab { writeBoolDefaultIfChanged(v, current: gate.showMangaTab, key: "stv.home.showManga", into: d) }
+            if let v = hp.showNovelTab { writeBoolDefaultIfChanged(v, current: gate.showNovelTab, key: "stv.home.showNovel", into: d) }
+            if let v = hp.showMusicTab { writeBoolDefaultIfChanged(v, current: gate.showMusicTab, key: "stv.home.showMusic", into: d) }
+            if let v = hp.adultChannels { writeBoolDefaultIfChanged(v, current: gate.adultChannels, key: "stv.sources.adultChannels", into: d) }
+            if let v = hp.adultManga { writeBoolDefaultIfChanged(v, current: gate.adultManga, key: "stv.sources.adultManga", into: d) }
         }
 
-        if portable.adultUnlocked == true {
-            d.set(true, forKey: "stv.sources.huangguo")
+        if let v = portable.adultUnlocked {
+            writeBoolDefaultIfChanged(v, current: gate.huangguo, key: "stv.sources.huangguo", into: d)
         }
-        if let adStrip = portable.adStripEnabled {
+        if let adStrip = portable.adStripEnabled, HLSAdFilter.enabled != adStrip {
             HLSAdFilter.enabled = adStrip
         }
+    }
+
+    private static func writeJSONDefaultIfChanged<T: Encodable>(_ value: T, current: T, key: String, into d: UserDefaults) {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        guard let nextData = try? enc.encode(value) else { return }
+        if let existingData = d.data(forKey: key) {
+            if let a = SyncValue(jsonData: existingData), let b = SyncValue(jsonData: nextData), SyncValue.same(a, b) {
+                return
+            }
+            d.set(nextData, forKey: key)
+            return
+        }
+        if let curData = try? enc.encode(current),
+           let a = SyncValue(jsonData: curData),
+           let b = SyncValue(jsonData: nextData),
+           SyncValue.same(a, b) {
+            return
+        }
+        d.set(nextData, forKey: key)
+    }
+
+    private static func writeFoundationDefaultIfChanged(_ value: Any, current: Any, key: String, into d: UserDefaults) {
+        let nextVal = SyncValue(foundation: value)
+        if let existing = d.object(forKey: key) {
+            if SyncValue.same(SyncValue(foundation: existing), nextVal) { return }
+            d.set(value, forKey: key)
+            return
+        }
+        if SyncValue.same(SyncValue(foundation: current), nextVal) { return }
+        d.set(value, forKey: key)
+    }
+
+    private static func writeBoolDefaultIfChanged(_ value: Bool, current: Bool, key: String, into d: UserDefaults) {
+        if d.object(forKey: key) != nil {
+            if d.bool(forKey: key) != value { d.set(value, forKey: key) }
+            return
+        }
+        if value != current { d.set(value, forKey: key) }
     }
 }

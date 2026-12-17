@@ -595,7 +595,7 @@ struct SpeedPopover: View {
                     .frame(height: 5)
                     .padding(.horizontal, 8)
                 Capsule()
-                    .fill(PlayerPalette.signal)
+                    .fill(STVTheme.accent)
                     .frame(width: max(5, innerW * frac), height: 5)
                     .padding(.leading, 8)
                 HStack(spacing: 0) {
@@ -747,9 +747,8 @@ struct EpisodesPopover: View {
                         withAnimation(.compatSnappy) { group = i }
                     }
                 }
-                let maxEp = episodes.map(\.ep).max() ?? episodes.count
                 switch style {
-                case .numbers: grid(ranges, columns: LayoutMetrics.episodeGridItems(maxEpisodeNumber: maxEp, spacing: 8)) { "\(episodes[$0].ep)" }
+                case .numbers: grid(ranges, columns: layout.episodeGridItems(spacing: 8)) { "\(episodes[$0].ep)" }
                 case .titles: grid(ranges, columns: [GridItem(.adaptive(minimum: 92), spacing: 8)]) { episodes[$0].title.isEmpty ? "第\(episodes[$0].ep)集" : episodes[$0].title }
                 case .rows: rows
                 }
@@ -776,30 +775,25 @@ struct EpisodesPopover: View {
     private func grid(_ ranges: [EpisodeRange], columns: [GridItem], label: @escaping (Int) -> String) -> some View {
         let r = ranges.indices.contains(group) ? ranges[group] : EpisodeRange(0, max(0, episodes.count - 1))
         let range = Array(r.start...max(r.start, min(r.end, episodes.count - 1)))
-        return ScrollViewReader { proxy in
-            ScrollView {
-                LazyVGrid(columns: columns, spacing: 8) {
-                    ForEach(reversed ? range.reversed() : range, id: \.self) { i in
-                        let on = i == current
-                        Button { onPick(i) } label: {
-                            Text(label(i)).font(.system(size: style == .numbers ? 15 : 13, weight: .semibold).monospacedDigit())
-                                .lineLimit(style == .numbers ? 1 : 2).minimumScaleFactor(0.7).allowsTightening(true)
-                                .multilineTextAlignment(.center).padding(.horizontal, 4)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(Color.white.opacity(on ? 0.20 : 0.08), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                                .overlay(alignment: .topTrailing) { if on { Circle().fill(STVTheme.accent).frame(width: 5, height: 5).padding(6) } }
-                                .foregroundStyle(on ? STVTheme.accent : .white)
-                        }
-                        .buttonStyle(PressScale())
-                        .accessibilityIdentifier("player.ep.\(episodes[i].ep)")
-                        .accessibilityAddTraits(on ? .isSelected : [])
-                        .id(i)
+        return ScrollView {
+            LazyVGrid(columns: columns, spacing: 8) {
+                ForEach(reversed ? range.reversed() : range, id: \.self) { i in
+                    let on = i == current
+                    Button { onPick(i) } label: {
+                        Text(label(i)).font(.system(size: style == .numbers ? 15 : 13, weight: .semibold).monospacedDigit())
+                            .lineLimit(style == .numbers ? 1 : 2).multilineTextAlignment(.center).padding(.horizontal, 4)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(Color.white.opacity(on ? 0.20 : 0.08), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                            .overlay(alignment: .topTrailing) { if on { Circle().fill(STVTheme.accent).frame(width: 5, height: 5).padding(6) } }
+                            .foregroundStyle(on ? STVTheme.accent : .white)
                     }
+                    .buttonStyle(PressScale())
+                    .accessibilityIdentifier("player.ep.\(episodes[i].ep)")
+                    .accessibilityAddTraits(on ? .isSelected : [])
                 }
             }
-            .scrollIndicators(.hidden)
-            .onAppear { proxy.scrollTo(current, anchor: .center) }
         }
+        .scrollIndicators(.hidden)
     }
 
     private var rows: some View {
@@ -835,9 +829,6 @@ struct MoreSettingsHost<Content: View>: View {
 /// `更多设置` panel (a SwiftUI `Menu` would rebuild its backdrop on every change; synced 1:1 with Android `MoreSettingsPanel`).
 struct MoreSettingsPopover: View {
     let fillScreen: Bool
-    let enhanceLevel: Int
-    let sdrToHdr: Bool
-    let isNativeHdr: Bool
     let sleepMode: Int
     let autoNext: Bool
     let autoNextDrama: Bool
@@ -855,8 +846,6 @@ struct MoreSettingsPopover: View {
     let onClose: () -> Void
     let onOpenDanmaku: () -> Void
     let onFillScreen: (Bool) -> Void
-    let onEnhance: (Int) -> Void
-    let onSdrToHdr: (Bool) -> Void
     let onSleep: (Int) -> Void
     let onAutoNext: (Bool) -> Void
     let onAutoNextDrama: (Bool) -> Void
@@ -945,13 +934,6 @@ struct MoreSettingsPopover: View {
             }
 
             optionSection("画面比例", items: [("适应", false), ("铺满", true)], selected: fillScreen, onSelect: onFillScreen)
-            optionSection("画质增强", items: [("关闭", 0), ("标准", 1), ("强效", 2)], selected: enhanceLevel, onSelect: onEnhance)
-            if isNativeHdr {
-                optionSection("SDR 转 HDR · 当前片源已是原生 HDR", items: [("原生 HDR", true)], selected: true, onSelect: { _ in })
-                    .opacity(0.55).allowsHitTesting(false)
-            } else {
-                optionSection("SDR 转 HDR (逆色调映射)", items: [("关闭", false), ("开启", true)], selected: sdrToHdr, onSelect: onSdrToHdr)
-            }
             optionSection("定时关闭", items: [("关", 0), ("本集完", -1), ("15分", 15), ("30分", 30), ("60分", 60)], selected: sleepMode, onSelect: onSleep)
             if showAutoNext {
                 optionSection("自动连播", items: [("开启", true), ("关闭", false)], selected: autoNext, onSelect: onAutoNext)

@@ -49,6 +49,16 @@ enum MusicSourceKind: String, Codable, CaseIterable, Identifiable, Hashable {
     var isOnlineDefault: Bool {
         self == .netease || self == .qq || self == .kugou || self == .qishui
     }
+
+    /// Maps an installed external music plugin ID to its native login/provider kind.
+    static func fromPluginID(_ pluginID: String) -> MusicSourceKind? {
+        let lower = pluginID.lowercased()
+        if lower == "com.iduanju.music.netease" || lower.contains("netease") || lower.contains("163") { return .netease }
+        if lower == "com.iduanju.music.qq" || lower.hasSuffix(".qq") || lower.contains("qqmusic") { return .qq }
+        if lower == "com.iduanju.music.kugou" || lower.contains("kugou") { return .kugou }
+        if lower == "com.iduanju.music.qishui" || lower.contains("qishui") || lower.contains("luna") { return .qishui }
+        return nil
+    }
 }
 
 enum MusicEntitlement: String, Codable, Hashable {
@@ -398,6 +408,14 @@ struct MusicAlternative: Identifiable, Hashable {
     let entitlement: MusicEntitlement
     let resolvedURL: String?
     let headers: [String: String]?
+    var sourceLabel: String = ""
+    var lxSourceId: String? = nil
+
+    var displaySourceName: String {
+        if !sourceLabel.isEmpty { return sourceLabel }
+        if !track.sourceDisplayLabel.isEmpty { return track.sourceDisplayLabel }
+        return track.source.fullName
+    }
 }
 
 struct MusicNASConfig: Identifiable, Codable, Hashable {
@@ -760,6 +778,23 @@ final class MusicStore: ObservableObject {
         let items = initialTrack.map { [$0] } ?? []
         let pl = MusicPlaylist(id: UUID().uuidString, name: trimmed, subtitle: "自建歌单 · \(items.count) 首", createdAt: Date(), tracks: items)
         playlists.insert(pl, at: 0)
+        save(playlists, key: Self.playlistsKey)
+    }
+
+    func renamePlaylist(id: String, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = playlists.firstIndex(where: { $0.id == id }) else { return }
+        guard playlists[idx].name != trimmed else { return }
+        playlists[idx].name = trimmed
+        save(playlists, key: Self.playlistsKey)
+    }
+
+    func removeTrack(trackId: String, fromPlaylistId pid: String) {
+        guard let idx = playlists.firstIndex(where: { $0.id == pid }) else { return }
+        let beforeCount = playlists[idx].tracks.count
+        playlists[idx].tracks.removeAll { $0.id == trackId }
+        guard playlists[idx].tracks.count != beforeCount else { return }
+        playlists[idx].subtitle = "本地歌单 · \(playlists[idx].tracks.count) 首"
         save(playlists, key: Self.playlistsKey)
     }
 

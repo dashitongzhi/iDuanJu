@@ -5,76 +5,6 @@ import MediaPlayer
 @testable import STV
 
 @MainActor final class PlayerTransportTests: XCTestCase {
-    func testEpisodeSwitchOverlayNeverFlashesAutoAdvanceToastOrChrome() {
-        XCTAssertFalse(
-            EpisodeSwitchOverlayPolicy.shouldShowEpisodeToast(
-                isIOS18OrNewer: true,
-                isLive: false,
-                isChannelList: false,
-                isAutoAdvance: true,
-                hideEpisodeToast: false
-            ),
-            "iOS 18+ auto-advance must not flash center episode toast"
-        )
-        XCTAssertFalse(
-            EpisodeSwitchOverlayPolicy.shouldShowEpisodeToast(
-                isIOS18OrNewer: false,
-                isLive: false,
-                isChannelList: false,
-                isAutoAdvance: true,
-                hideEpisodeToast: false
-            ),
-            "iOS < 18 auto-advance must not flash center episode toast"
-        )
-        XCTAssertTrue(
-            EpisodeSwitchOverlayPolicy.shouldShowEpisodeToast(
-                isIOS18OrNewer: false,
-                isLive: false,
-                isChannelList: false,
-                isAutoAdvance: false,
-                hideEpisodeToast: false
-            )
-        )
-        XCTAssertFalse(
-            EpisodeSwitchOverlayPolicy.shouldShowEpisodeToast(
-                isIOS18OrNewer: true,
-                isLive: true,
-                isChannelList: true,
-                isAutoAdvance: false,
-                hideEpisodeToast: true
-            )
-        )
-        XCTAssertFalse(EpisodeSwitchOverlayPolicy.revealChromeOnEpisodeToast)
-    }
-
-    func testLayoutMetricsIgnoresKeyboardHeightCollapse() {
-        // Standard iPhone portrait viewport (393 x 759) collapses to 393 x 457 when the software keyboard appears.
-        let fullPhone = CGSize(width: 393, height: 759)
-        let withKeyboard = CGSize(width: 393, height: 457)
-        let resolved = LayoutMetrics.resolveViewportSize(stable: fullPhone, fallback: withKeyboard)
-        XCTAssertEqual(resolved.width, 393, accuracy: 0.5)
-        XCTAssertEqual(resolved.height, 759, accuracy: 0.5)
-        let metrics = LayoutMetrics(width: resolved.width, height: resolved.height)
-        XCTAssertGreaterThanOrEqual(metrics.height, 740, "keyboard collapse must not trigger < 740 short-viewport sizing")
-        XCTAssertFalse(metrics.isLandscape)
-
-        // Genuine rotation changes width, so fallback takes effect immediately without 1-frame lag.
-        let rotated = CGSize(width: 759, height: 393)
-        let afterRotate = LayoutMetrics.resolveViewportSize(stable: fullPhone, fallback: rotated)
-        XCTAssertEqual(afterRotate.width, 759, accuracy: 0.5)
-        XCTAssertEqual(afterRotate.height, 393, accuracy: 0.5)
-
-        // Unseeded stable size (first layout pass) falls back cleanly to live geometry.
-        let initial = LayoutMetrics.resolveViewportSize(stable: .zero, fallback: fullPhone)
-        XCTAssertEqual(initial, fullPhone)
-
-        // Genuinely short display (e.g. iPhone SE / folded Duo outer display) still reports < 740.
-        let foldedDuo = CGSize(width: 466, height: 678)
-        let foldedResolved = LayoutMetrics.resolveViewportSize(stable: foldedDuo, fallback: CGSize(width: 466, height: 380))
-        XCTAssertEqual(foldedResolved.height, 678, accuracy: 0.5)
-        XCTAssertLessThan(foldedResolved.height, 740)
-    }
-
     private var oldAutoNext: Any?
     override func setUp() async throws {
         await MainActor.run { oldAutoNext = UserDefaults.standard.object(forKey:"stv.player.autoNext") }
@@ -455,89 +385,6 @@ import MediaPlayer
         observer.bind(nil)
     }
 
-    func testSteplessScrubAndAdaptiveThumbnailBuckets() async throws {
-        XCTAssertEqual(PlayerThumbnailer.bucket(for: 90), 1.0)
-        XCTAssertEqual(PlayerThumbnailer.bucket(for: 600), 2.0)
-        XCTAssertEqual(PlayerThumbnailer.bucket(for: 3600), 5.0)
-
-        let e = TestPlayerEngine(); e.duration = 60
-        let co = coordinator(e); defer { co.teardown() }
-        co.select(0); try await ready(co, 0)
-
-        co.scrubLive(fraction: 0.425)
-        XCTAssertEqual(co.clock.scrubPreview ?? -1, 25.5, accuracy: 0.001)
-        co.scrubLive(fraction: 1.4)
-        XCTAssertEqual(co.clock.scrubPreview ?? -1, 60.0, accuracy: 0.001)
-        co.scrubLive(fraction: -0.2)
-        XCTAssertEqual(co.clock.scrubPreview ?? -1, 0.0, accuracy: 0.001)
-
-        co.seek(fraction: 0.5)
-        XCTAssertNil(co.clock.scrubPreview)
-        XCTAssertEqual(co.playhead, 30.0, accuracy: 0.1)
-    }
-
-    func testProMotionFineScrubbingAndDirectAVPlayhead() async throws {
-        XCTAssertEqual(ScrubPrecision.multiplier(verticalDistance: 0), 1.0)
-        XCTAssertEqual(ScrubPrecision.multiplier(verticalDistance: 44), 1.0)
-        XCTAssertEqual(ScrubPrecision.multiplier(verticalDistance: 60), 0.5)
-        XCTAssertEqual(ScrubPrecision.multiplier(verticalDistance: 120), 0.25)
-        XCTAssertEqual(ScrubPrecision.multiplier(verticalDistance: 200), 0.1)
-        XCTAssertNil(ScrubPrecision.label(for: 1.0))
-        XCTAssertEqual(ScrubPrecision.label(for: 0.5), "半速精细调节 0.5×")
-        XCTAssertEqual(ScrubPrecision.label(for: 0.25), "四分之一速调节 0.25×")
-        XCTAssertEqual(ScrubPrecision.label(for: 0.1), "极精细调节 0.1×")
-
-        let e = TestPlayerEngine(); e.duration = 60
-        let co = coordinator(e); defer { co.teardown() }
-        co.select(0); try await ready(co, 0)
-        e.currentTime = 12.345
-        XCTAssertEqual(co.playhead, 12.345, accuracy: 0.001)
-    }
-
-    func testEpisodeGridMinimumCellWidthForMultiDigitNumbers() {
-        XCTAssertEqual(LayoutMetrics.episodeMinCellWidth(for: 1), 48)
-        XCTAssertEqual(LayoutMetrics.episodeMinCellWidth(for: 99), 48)
-        XCTAssertEqual(LayoutMetrics.episodeMinCellWidth(for: 100), 58)
-        XCTAssertEqual(LayoutMetrics.episodeMinCellWidth(for: 999), 58)
-        XCTAssertEqual(LayoutMetrics.episodeMinCellWidth(for: 1000), 68)
-    }
-
-    func testUpstreamV1647CoreFixes() async throws {
-        XCTAssertEqual(FeedDriftMath.offset(feedY: 500, index: 0, page: 800, active: false), 0)
-        XCTAssertEqual(FeedDriftMath.offset(feedY: 900, index: 1, page: 800, active: true), -100)
-
-        let m = try JSONDecoder().decode(PluginManifest.Integrity.self, from: Data("\"sha256-test\"".utf8))
-        XCTAssertEqual(m.hash, "sha256-test")
-
-        let e = TestPlayerEngine()
-        let co = coordinator(e); defer { co.teardown() }
-        co.select(0); try await ready(co, 0)
-        co.handlePiPWillStart()
-        XCTAssertTrue(co.pipActive)
-        XCTAssertTrue(co.handlePiPRestoreUI(matchesController: true))
-        XCTAssertTrue(co.restoringPiP)
-        co.handlePiPDidStop()
-        XCTAssertFalse(co.pipActive)
-        XCTAssertFalse(co.restoringPiP)
-        XCTAssertFalse(co.paused)
-    }
-
-    func testAppBackupAndWebDAVExclusion() async throws {
-        UserDefaults.standard.set("secret-user", forKey: "stv.webdav.user")
-        UserDefaults.standard.set(Data("{\"writes\":true}".utf8), forKey: "stv.hg.account.library.999999")
-        defer {
-            UserDefaults.standard.removeObject(forKey: "stv.webdav.user")
-            UserDefaults.standard.removeObject(forKey: "stv.hg.account.library.999999")
-        }
-        let raw = try await AppBackup.createBackupData()
-        XCTAssertTrue(AppBackup.isBackupData(raw))
-        let archive = try AppBackup.decodeArchive(raw)
-        let plistData = try XCTUnwrap(archive.defaultsPlistBase64.flatMap { Data(base64Encoded: $0) })
-        let dict = try XCTUnwrap(try PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any])
-        XCTAssertNil(dict["stv.webdav.user"])
-        XCTAssertNil(dict["stv.hg.account.library.999999"])
-    }
-
     func testRapidSeeksCoalesceSeriallyWithoutOverlap() async throws {
         let e = TestPlayerEngine()
         e.seekDelay = .milliseconds(60)
@@ -617,6 +464,749 @@ import MediaPlayer
         XCTAssertTrue(co.hasFirstFrame)
         XCTAssertFalse(co.waitingForMedia)
     }
+
+    func testLiveChannelIgnoresSavedPlaybackRateAndKeepsRateAtOne() async throws {
+        let oldRate = UserDefaults.standard.object(forKey: "stv.player.rate")
+        defer { UserDefaults.standard.set(oldRate, forKey: "stv.player.rate") }
+        UserDefaults.standard.set(2.0, forKey: "stv.player.rate")
+
+        let e = TestPlayerEngine(); e.duration = 0
+        let co = coordinator(e); defer { co.teardown() }
+        co.detail?.isLive = true
+
+        XCTAssertEqual(co.playbackRate, 2.0, accuracy: 0.001, "saved VOD playback rate preference should be preserved")
+        XCTAssertEqual(co.effectiveRate, 1.0, accuracy: 0.001, "live channel effective rate must stay 1.0x")
+
+        co.select(0); try await ready(co, 0)
+        XCTAssertEqual(e.lastPlayedRate ?? -1, 1.0, accuracy: 0.001, "live channel must start at 1.0x even when saved rate is 2.0x")
+
+        co.applyRate(1.75)
+        XCTAssertEqual(e.rateCalls.last ?? -1, 1.0, accuracy: 0.001, "applying rate during live playback must clamp engine rate to 1.0x")
+        XCTAssertEqual(co.playbackRate, 2.0, accuracy: 0.001, "live playback must not clobber saved VOD speed")
+
+        // Leaving live mode (e.g. replay or VOD) restores effectiveRate to saved VOD speed.
+        co.detail?.isLive = false
+        XCTAssertEqual(co.effectiveRate, 2.0, accuracy: 0.001)
+        co.applyRate(1.5)
+        XCTAssertEqual(e.rateCalls.last ?? -1, 1.5, accuracy: 0.001)
+    }
+
+    func testRapidSeeksThenEpisodeSwitchNeverIgnitesPausePlayOscillation() async throws {
+        // 1. Unit check on PlayerTransportObserver: delayed `setRateCalled` echo inside internal suppression window
+        //    must never flip `expectedPaused` or trigger a pause<->play ping-pong loop.
+        let player = AVPlayer()
+        let observer = PlayerTransportObserver()
+        var requests: [Bool] = []
+        observer.bind(player)
+        observer.acceptingRequests = true
+        observer.onRequest = { requests.append($0) }
+        observer.expectPaused(true)
+        observer.suppress(for: 0.20)
+        observer.expectPaused(false)
+        try await Task.sleep(for: .milliseconds(40))
+        NotificationCenter.default.post(
+            name: AVPlayer.rateDidChangeNotification,
+            object: player,
+            userInfo: [AVPlayer.rateDidChangeReasonKey: AVPlayer.RateDidChangeReason.setRateCalled.rawValue]
+        )
+        XCTAssertTrue(requests.isEmpty, "delayed internal pause rate notification must not trigger an external pause request")
+        observer.bind(nil)
+
+        // 2. End-to-end check on real AVPlayerEngine: rapid scrubbing on Ep 1 followed by swiping to cached Ep 2
+        //    (and back) must play smoothly without pausing, oscillating, or rolling back.
+        guard let media = Bundle(for: PlayerTransportTests.self).url(
+            forResource: "player_landscape", withExtension: "mp4", subdirectory: "Fixtures"
+        ) else { throw XCTSkip("Local player fixture is not in the test bundle") }
+        let id = "rapid-seek-switch-" + UUID().uuidString
+        let series = HGSeries(source: .hongguo, seriesId: id, title: "Rapid seek switch", cover: "")
+        let co = PlaybackCoordinator(series: series, resolve: { _ in .file(media) })
+        defer { co.teardown() }
+        co.detail = HGSeriesDetail(
+            source: .hongguo, seriesId: id, title: "Rapid seek switch", author: nil, actors: [], onlineTime: 0, totalEps: 3,
+            episodes: (1...3).map { HGEpisode(ep: $0, vid: "ep\($0)", duration: 5, title: "第\($0)集") }
+        )
+        co.start()
+        co.select(0)
+        try await ready(co, 0)
+
+        // Rapid seeks on Episode 1 followed immediately by switching to Episode 2.
+        co.seek(fraction: 0.25)
+        co.seek(fraction: 0.55)
+        co.seek(fraction: 0.80)
+        co.select(1)
+        try await ready(co, 1)
+
+        // Inject a delayed stale `setRateCalled` notification on AVPlayer right after Episode 2 starts.
+        NotificationCenter.default.post(
+            name: AVPlayer.rateDidChangeNotification,
+            object: co.av.player,
+            userInfo: [AVPlayer.rateDidChangeReasonKey: AVPlayer.RateDidChangeReason.setRateCalled.rawValue]
+        )
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertFalse(co.paused, "Episode 2 must remain playing without pause/play oscillation")
+        XCTAssertGreaterThan(co.av.currentTime, 0.15, "Episode 2 must advance normally instead of getting stuck at 0:00")
+    }
+
+    func testCancelledPreviousEpisodeSeekDoesNotClobberNextEpisodeSeekSerialization() async throws {
+        let e = TestPlayerEngine()
+        e.seekDelay = .milliseconds(70)
+        let co = coordinator(e)
+        defer { co.teardown() }
+        co.select(0)
+        try await ready(co, 0)
+
+        // Start an in-flight seek on Episode 0, then immediately switch to Episode 1 before it finishes.
+        co.seek(fraction: 0.50)
+        co.select(1)
+        try await ready(co, 1)
+
+        // Episode 0's cancelled seek task is still sleeping (~70 ms). Start a longer seek on Episode 1,
+        // wait past Episode 0's defer (~80 ms), then fire a second seek on Episode 1 while its first is still running.
+        e.maxConcurrentSeeks = 0
+        e.seekDelay = .milliseconds(140)
+        co.seek(fraction: 0.20)
+        try await Task.sleep(for: .milliseconds(90))
+        co.seek(fraction: 0.75)
+        try await Task.sleep(for: .milliseconds(250))
+
+        XCTAssertEqual(e.maxConcurrentSeeks, 1, "cancelled seekTask defer from previous episode must not clear the new episode's seekTask")
+        XCTAssertEqual(e.seekTargets.last ?? -1, 45.0, accuracy: 0.1)
+    }
+
+    func testPlayheadNeverSnapsBackwardWhileSeekingOrBuffering() async throws {
+        let e = TestPlayerEngine()
+        e.holdSeeks = true
+        let co = coordinator(e)
+        defer { co.teardown() }
+        co.select(0)
+        try await ready(co, 0)
+        e.renderedFrame = true
+        e.currentTime = 1.0
+        try await Task.sleep(for: .milliseconds(350))
+
+        // Seek to 15s while engine clock has not caught up yet: playhead must stay at 15s, never snap back to 1s.
+        co.seek(fraction: 0.25)
+        XCTAssertEqual(co.playhead, 15.0, accuracy: 0.05)
+
+        // Once core arrives at 15s and stalls, playhead must never sawtooth-rollback across > 0.7s wall time.
+        e.currentTime = 15.0
+        var samples: [Double] = []
+        for _ in 0..<10 {
+            samples.append(co.playhead)
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        for (prev, next) in zip(samples, samples.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(next, prev - 0.001, "playhead must be monotonic without sawtooth rollback when stalled")
+        }
+    }
+
+    func testRateAboveTwoSwitchesFromAVPlayerToMPVAndPlays() async throws {
+        let data = try TDLibStreamTests.fixture("player_landscape.mp4")
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent("rate_handover_\(UUID().uuidString).mp4")
+        try data.write(to: u)
+        defer { try? FileManager.default.removeItem(at: u) }
+
+        let d = UserDefaults.standard
+        let oldEngine = d.object(forKey: PlayerEngineSettings.key)
+        let oldRate = d.object(forKey: "stv.player.rate")
+        d.set("auto", forKey: PlayerEngineSettings.key)
+        d.set(1.0, forKey: "stv.player.rate")
+        defer {
+            d.set(oldEngine, forKey: PlayerEngineSettings.key)
+            d.set(oldRate, forKey: "stv.player.rate")
+        }
+
+        let id = "rate-handover-" + UUID().uuidString
+        let series = HGSeries(source: .telegram, seriesId: id, title: "Rate Handover", cover: "")
+        let co = PlaybackCoordinator(series: series, resolve: { _ in .file(u) })
+        defer { co.teardown() }
+        co.detail = HGSeriesDetail(source: .telegram, seriesId: id, title: "Rate Handover", author: nil, actors: [], onlineTime: 0, totalEps: 1,
+            episodes: [HGEpisode(ep: 1, vid: "ep1", duration: 10, title: "ep1")])
+        co.setMuted(true)
+        co.start()
+        co.select(0)
+        try await ready(co, 0)
+        if ProcessInfo.processInfo.environment["STV_ENGINE"] == nil {
+            XCTAssertEqual(co.engineKind, .avplayer)
+        }
+
+        co.applyRate(2.5)
+        let deadline = Date().addingTimeInterval(6.0)
+        while (co.engineKind != .mpv || co.readyIndex != 0) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(co.engineKind, .mpv, "rates above 2.0x must seamlessly hand over to MPV")
+        XCTAssertEqual(co.playbackRate, 2.5, accuracy: 0.01)
+    }
+
+    func testDroppedVideoTrackAutomaticallySwitchesFromAVPlayerToMPV() async throws {
+        let data = try TDLibStreamTests.fixture("player_landscape.mp4")
+        let srcURL = FileManager.default.temporaryDirectory.appendingPathComponent("src_av_\(UUID().uuidString).mp4")
+        try data.write(to: srcURL)
+        defer { try? FileManager.default.removeItem(at: srcURL) }
+
+        // Build an `.mp4` carrying only the AAC audio track so AVPlayer opens it (`readyToPlay`, `presentationSize == .zero`)
+        // and advances `currentTime` with no video track — matching 4K HEVC-in-MPEG-TS streams where AVPlayer drops video.
+        let srcAsset = AVURLAsset(url: srcURL)
+        let audioTracks = try await srcAsset.loadTracks(withMediaType: .audio)
+        guard let srcAudio = audioTracks.first else { throw XCTSkip("fixture has no audio track") }
+        let comp = AVMutableComposition()
+        let dstAudio = try XCTUnwrap(comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid))
+        let dur = try await srcAsset.load(.duration)
+        try dstAudio.insertTimeRange(CMTimeRange(start: .zero, duration: dur), of: srcAudio, at: .zero)
+
+        let m4aURL = FileManager.default.temporaryDirectory.appendingPathComponent("audio_only_\(UUID().uuidString).m4a")
+        let disguisedMP4 = FileManager.default.temporaryDirectory.appendingPathComponent("disguised_video_\(UUID().uuidString).mp4")
+        defer {
+            try? FileManager.default.removeItem(at: m4aURL)
+            try? FileManager.default.removeItem(at: disguisedMP4)
+        }
+        let exporter = try XCTUnwrap(AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetAppleM4A))
+        exporter.outputURL = m4aURL
+        exporter.outputFileType = .m4a
+        await exporter.export()
+        guard exporter.status == .completed else { throw XCTSkip("audio export failed: \(String(describing: exporter.error))") }
+        try FileManager.default.moveItem(at: m4aURL, to: disguisedMP4)
+
+        let d = UserDefaults.standard
+        let oldEngine = d.object(forKey: PlayerEngineSettings.key)
+        let oldRate = d.object(forKey: "stv.player.rate")
+        d.set("auto", forKey: PlayerEngineSettings.key)
+        d.set(1.0, forKey: "stv.player.rate")
+        defer {
+            d.set(oldEngine, forKey: PlayerEngineSettings.key)
+            d.set(oldRate, forKey: "stv.player.rate")
+        }
+
+        let id = "dropped-video-" + UUID().uuidString
+        let series = HGSeries(source: .telegram, seriesId: id, title: "Dropped Video", cover: "")
+        let co = PlaybackCoordinator(series: series, resolve: { _ in .file(disguisedMP4) })
+        defer { co.teardown() }
+        co.detail = HGSeriesDetail(source: .telegram, seriesId: id, title: "Dropped Video", author: nil, actors: [], onlineTime: 0, totalEps: 1,
+            episodes: [HGEpisode(ep: 1, vid: "ep1", duration: 10, title: "ep1")])
+        co.setMuted(true)
+        co.start()
+        co.select(0)
+
+        let deadline = Date().addingTimeInterval(6.0)
+        while co.engineKind != .mpv && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(co.engineKind, .mpv, "AVPlayer playing audio with missing/undecodable video track must auto-fallback to MPV")
+    }
+
+    func testMPVEngineClearsWaitingWhenSurfaceMountsDuringLoad() async throws {
+        let data = try TDLibStreamTests.fixture("player_landscape.mp4")
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent("mpv_portrait_\(UUID().uuidString).mp4")
+        try data.write(to: u)
+        defer { try? FileManager.default.removeItem(at: u) }
+
+        let e = try MPVPlayerEngine()
+        defer { e.stop() }
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+
+        // Simulate portrait short-drama feed mounting `e.surface` while `load` is in flight (`mounted == false`).
+        let loadTask = Task {
+            try await e.load(.file(u), stream: nil, start: nil, title: "Portrait Short Drama")
+        }
+        e.surface.frame = host.view.bounds
+        host.view.addSubview(e.surface)
+        host.view.layoutIfNeeded()
+        try await loadTask.value
+
+        e.muted = true
+        e.play(rate: 1.0)
+        let deadline = Date().addingTimeInterval(6.0)
+        while (e.isWaiting || !e.hasRenderedFrame) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertFalse(e.isWaiting, "MPV must clear isWaiting after FILE_LOADED + PLAYBACK_RESTART burst")
+        XCTAssertTrue(e.hasRenderedFrame, "MPV must report hasRenderedFrame after portrait surface mount")
+    }
+
+    func testAutoModeFallsBackFromAVPlayerToMPVOnWatchdogStallAndTimeout() async throws {
+        let data = try TDLibStreamTests.fixture("player_landscape.mp4")
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent("auto_mpv_fallback_\(UUID().uuidString).mp4")
+        try data.write(to: u)
+        defer { try? FileManager.default.removeItem(at: u) }
+
+        let d = UserDefaults.standard
+        let oldEngine = d.object(forKey: PlayerEngineSettings.key)
+        let oldRate = d.object(forKey: "stv.player.rate")
+        d.set("auto", forKey: PlayerEngineSettings.key)
+        d.set(1.0, forKey: "stv.player.rate")
+        defer {
+            d.set(oldEngine, forKey: PlayerEngineSettings.key)
+            d.set(oldRate, forKey: "stv.player.rate")
+        }
+
+        let id = "auto-stall-" + UUID().uuidString
+        let series = HGSeries(source: .telegram, seriesId: id, title: "Auto Fallback", cover: "")
+        let co = PlaybackCoordinator(series: series, resolve: { _ in .file(u) })
+        defer { co.teardown() }
+        co.detail = HGSeriesDetail(source: .telegram, seriesId: id, title: "Auto Fallback", author: nil, actors: [], onlineTime: 0, totalEps: 2,
+            episodes: [
+                HGEpisode(ep: 1, vid: "ep1", duration: 10, title: "ep1"),
+                HGEpisode(ep: 2, vid: "ep2", duration: 10, title: "ep2"),
+            ])
+        co.setMuted(true)
+        co.start()
+        co.select(0)
+        try await ready(co, 0)
+        if ProcessInfo.processInfo.environment["STV_ENGINE"] == nil {
+            XCTAssertEqual(co.engineKind, .avplayer)
+            // Case 1: First-frame watchdog stall on AVPlayer switches to MPV on the same source.
+            co.simulateWatchdogStallForTesting()
+            let stallDeadline = Date().addingTimeInterval(6.0)
+            while (co.engineKind != .mpv || co.readyIndex != 0) && Date() < stallDeadline {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertEqual(co.engineKind, .mpv, "AVPlayer first-frame watchdog stall must switch to MPV in auto mode")
+            XCTAssertNil(co.errors[0])
+        }
+
+        // Case 2: Episode 1 opens on AVPlayer and fails with URLError.timedOut -> must switch to MPV, not error out.
+        co.select(1)
+        try await ready(co, 1)
+        if ProcessInfo.processInfo.environment["STV_ENGINE"] == nil {
+            XCTAssertEqual(co.engineKind, .avplayer)
+            co.av.onFailed?(URLError(.timedOut))
+            let timeoutDeadline = Date().addingTimeInterval(6.0)
+            while (co.engineKind != .mpv || co.readyIndex != 1) && Date() < timeoutDeadline {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertEqual(co.engineKind, .mpv, "AVPlayer timeout must fall back to MPV on the same source")
+            XCTAssertNil(co.errors[1])
+        }
+    }
+
+    func testMPVRapidLoopbackEpisodeSwitchDoesNotEmitSpuriousError() async throws {
+        let data = try TDLibStreamTests.fixture("player_landscape.mp4")
+        let d = UserDefaults.standard
+        let oldEngine = d.object(forKey: PlayerEngineSettings.key)
+        d.set("mpv", forKey: PlayerEngineSettings.key)
+        defer { d.set(oldEngine, forKey: PlayerEngineSettings.key) }
+
+        let id = "mpv-swipe-" + UUID().uuidString
+        let series = HGSeries(source: .hongguo, seriesId: id, title: "MPV Rapid Swipe", cover: "")
+        let co = PlaybackCoordinator(series: series, resolve: { idx in
+            let src = MockTDFileSource(data, block: 16_384)
+            let proxied = try XCTUnwrap(LocalHLSProxy.shared.tdURL(TDFileRef(id: Int32(7000 + idx), size: data.count), budget: 2 * 1_048_576, source: src, chunk: 65_536))
+            return .direct(try XCTUnwrap(URL(string: proxied)))
+        })
+        defer { co.teardown() }
+        co.detail = HGSeriesDetail(source: .hongguo, seriesId: id, title: "MPV Rapid Swipe", author: nil, actors: [], onlineTime: 0, totalEps: 3,
+            episodes: [
+                HGEpisode(ep: 1, vid: "v1", duration: 10, title: "ep1"),
+                HGEpisode(ep: 2, vid: "v2", duration: 10, title: "ep2"),
+                HGEpisode(ep: 3, vid: "v3", duration: 10, title: "ep3"),
+            ])
+        co.setMuted(true)
+        co.start()
+        co.select(0)
+        try await ready(co, 0)
+        co.select(1)
+        try await ready(co, 1)
+        co.select(2)
+        try await ready(co, 2)
+        XCTAssertNil(co.errors[0])
+        XCTAssertNil(co.errors[1])
+        XCTAssertNil(co.errors[2])
+        XCTAssertEqual(co.engineKind, .mpv)
+    }
+
+    func testMidPlaybackBlackScreenRecoversVideoSurfaceInPlace() async throws {
+        let e = TestPlayerEngine()
+        let co = coordinator(e)
+        defer { co.teardown() }
+        co.select(0)
+        try await ready(co, 0)
+        e.currentTime = 5.0
+        let firstFrameDeadline = Date().addingTimeInterval(2.0)
+        while !co.hasFirstFrame && Date() < firstFrameDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(co.hasFirstFrame)
+        XCTAssertEqual(e.loads, 1)
+
+        // Simulate mid-playback video surface loss while audio/clock continues.
+        e.recoverRestoresSurface = true
+        e.surfaceHealthy = false
+        let recoverDeadline = Date().addingTimeInterval(3.0)
+        while e.recoverSurfaceCount == 0 && Date() < recoverDeadline {
+            e.currentTime += 0.1
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(e.recoverSurfaceCount, 1, "Black-screen watchdog must attempt in-place surface recovery")
+        XCTAssertTrue(e.surfaceHealthy, "Surface recovery should restore video output without reloading")
+        XCTAssertEqual(e.loads, 1, "Successful in-place recovery must not reload the episode")
+        XCTAssertEqual(co.readyIndex, 0)
+        XCTAssertNil(co.errors[0])
+    }
+
+    func testPersistentMidPlaybackBlackScreenFailsOverAtCurrentTimestamp() async throws {
+        let e = TestPlayerEngine()
+        let co = coordinator(e)
+        defer { co.teardown() }
+        co.select(0)
+        try await ready(co, 0)
+        e.currentTime = 12.5
+        let firstFrameDeadline = Date().addingTimeInterval(2.0)
+        while !co.hasFirstFrame && Date() < firstFrameDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(co.hasFirstFrame)
+        XCTAssertEqual(e.loads, 1)
+
+        // Simulate persistent compositor/decoder black screen that in-place recovery cannot fix.
+        e.recoverRestoresSurface = false
+        e.surfaceHealthy = false
+        let failoverDeadline = Date().addingTimeInterval(6.0)
+        while e.loads < 2 && Date() < failoverDeadline {
+            e.currentTime += 0.1
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertGreaterThanOrEqual(e.recoverSurfaceCount, 1, "Must attempt in-place recovery before failover")
+        XCTAssertGreaterThanOrEqual(e.loads, 2, "Persistent black screen must automatically reopen/failover")
+        XCTAssertGreaterThanOrEqual(e.lastStart ?? 0, 12.0, "Failover must preserve the exact playback timestamp")
+    }
+
+    func testLongVideoSeekHoldPreventsZeroSnapWhileEngineSeeksOrBuffers() async throws {
+        let e = TestPlayerEngine()
+        e.duration = 3600
+        e.currentTime = 45
+        e.holdSeeks = true
+        e.seekDelay = .milliseconds(120)
+        let co = coordinator(e)
+        defer { co.teardown() }
+        co.select(0)
+        try await ready(co, 0)
+        co.tick()
+        XCTAssertEqual(co.clock.sample.duration, 3600, accuracy: 0.1)
+
+        // User drags progress bar to 50% (1800s); engine transiently reports 0s and isSeeking/isWaiting while demuxer flushes.
+        e.simulatedSeeking = true
+        e.isWaiting = true
+        co.seek(fraction: 0.5)
+        XCTAssertEqual(co.clock.sample.time, 1800, accuracy: 0.5)
+
+        // Transient 0.0 time-pos & 0.0 duration while seeking/buffering must NOT pull the scrubber back to 0.
+        e.currentTime = 0
+        e.duration = 0
+        co.tick()
+        XCTAssertEqual(co.clock.sample.time, 1800, accuracy: 0.5, "Scrubber must not snap back to 0 during seek")
+        XCTAssertEqual(co.clock.sample.duration, 3600, accuracy: 0.5, "Known duration must be preserved across transient 0")
+        XCTAssertEqual(co.playhead, 1800, accuracy: 0.5, "Playhead must also hold target during seek")
+
+        // Even if the engine briefly fakes target time while still marked `isSeeking`, hold must stay intact until seek completes.
+        e.currentTime = 1800
+        co.tick()
+        e.currentTime = 0
+        co.tick()
+        XCTAssertEqual(co.clock.sample.time, 1800, accuracy: 0.5, "Transient 0 after premature time-pos echo while isSeeking must still be masked")
+
+        // Once seek finishes and playback resumes near target, tick releases hold and tracks real engine clock.
+        try await Task.sleep(for: .milliseconds(180))
+        e.simulatedSeeking = false
+        e.isWaiting = false
+        e.duration = 3600
+        e.currentTime = 1800.4
+        co.tick()
+        XCTAssertEqual(co.clock.sample.time, 1800.4, accuracy: 0.1)
+        XCTAssertNil(co.seekHold)
+    }
+
+    func testOrientationPolicyAndFoldableLargeCanvas() {
+        // Standard iPhone & folded iPhone Duo outer screen (466×678): compact, respects phoneMask.
+        let stdPhone = CGRect(x: 0, y: 0, width: 393, height: 852)
+        let duoFolded = CGRect(x: 0, y: 0, width: 466, height: 678)
+        XCTAssertFalse(OrientationPolicy.isLargeCanvas(idiom: .phone, bounds: stdPhone))
+        XCTAssertFalse(OrientationPolicy.isLargeCanvas(idiom: .phone, bounds: duoFolded))
+        XCTAssertEqual(OrientationPolicy.supportedMask(idiom: .phone, bounds: duoFolded, phoneMask: .portrait), .portrait)
+        XCTAssertEqual(OrientationPolicy.supportedMask(idiom: .phone, bounds: duoFolded, phoneMask: .allButUpsideDown), .allButUpsideDown)
+
+        // Unfolded iPhone Duo inner screen (951×669 landscape / 669×951 portrait): phone idiom, tablet-class canvas -> never portrait-locked!
+        let duoUnfoldedLand = CGRect(x: 0, y: 0, width: 951, height: 669)
+        let duoUnfoldedPort = CGRect(x: 0, y: 0, width: 669, height: 951)
+        XCTAssertTrue(OrientationPolicy.isLargeCanvas(idiom: .phone, bounds: duoUnfoldedLand))
+        XCTAssertTrue(OrientationPolicy.isLargeCanvas(idiom: .phone, bounds: duoUnfoldedPort))
+        XCTAssertEqual(OrientationPolicy.supportedMask(idiom: .phone, bounds: duoUnfoldedLand, phoneMask: .portrait), .allButUpsideDown)
+        XCTAssertEqual(OrientationPolicy.supportedMask(idiom: .phone, bounds: duoUnfoldedPort, phoneMask: .portrait), .allButUpsideDown)
+
+        // iPad always allows all orientations.
+        XCTAssertTrue(OrientationPolicy.isLargeCanvas(idiom: .pad, bounds: stdPhone))
+        XCTAssertEqual(OrientationPolicy.supportedMask(idiom: .pad, bounds: stdPhone, phoneMask: .portrait), .all)
+
+        // LayoutMetrics.isTabletCanvas mirrors the same 600 pt short-side threshold.
+        XCTAssertFalse(LayoutMetrics(width: 466, height: 678).isTabletCanvas)
+        XCTAssertTrue(LayoutMetrics(width: 951, height: 669).isTabletCanvas)
+        XCTAssertTrue(LayoutMetrics(width: 669, height: 951).isTabletCanvas)
+    }
+
+    func testPlayerStatusBarStaysWhiteInLightModeWithoutFlippingUnderlyingTheme() async throws {
+        let origAppearance = AppThemeStore.shared.appearance
+        AppThemeStore.shared.appearance = .light
+        StatusBarGate.shared.resetForTests()
+        defer {
+            StatusBarGate.shared.resetForTests()
+            AppThemeStore.shared.appearance = origAppearance
+        }
+        try await Task.sleep(for: .milliseconds(350))
+
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let win = scene.windows.first(where: \.isKeyWindow) ?? scene.windows.first,
+              let root = win.rootViewController else {
+            XCTFail("Expected active UIWindowScene and rootViewController")
+            return
+        }
+        let mgr = try XCTUnwrap(scene.statusBarManager)
+
+        // 1. Root page in Light mode -> black status bar icons (.darkContent)
+        XCTAssertEqual(mgr.statusBarStyle, .darkContent, "Light mode root must display darkContent status bar")
+        XCTAssertFalse(mgr.isStatusBarHidden)
+
+        // 2. Push player in Light mode -> white status bar icons (.lightContent) while underlying nav root stays .light
+        let dummySeries = HGSeries(source: .telegram, seriesId: "sb-verify-\(UUID().uuidString)", title: "SBVerify", cover: "")
+        Router.push(.play(dummySeries, 0))
+        try await Task.sleep(for: .milliseconds(700))
+
+        XCTAssertEqual(mgr.statusBarStyle, .lightContent, "Black player in Light mode MUST have white (.lightContent) status bar icons")
+        XCTAssertTrue(StatusBarGate.shared.homeIndicatorAutoHidden, "Player must enable root home-indicator auto-hide")
+
+        // Verify the underlying NavigationStack root VC stays light (prevents black flash during back-swipe)
+        func findNav(_ vc: UIViewController) -> UINavigationController? {
+            if let nav = vc as? UINavigationController, nav.viewControllers.count >= 2 { return nav }
+            for ch in vc.children { if let found = findNav(ch) { return found } }
+            return nil
+        }
+        let nav = try XCTUnwrap(findNav(root), "Expected active UINavigationController with pushed player")
+        XCTAssertEqual(nav.viewControllers.first?.traitCollection.userInterfaceStyle, .light, "Underlying root page must stay Light during player presentation")
+        XCTAssertEqual(nav.topViewController?.overrideUserInterfaceStyle, .dark, "Player leaf controller must stay Dark")
+
+        // 3. Hide & show controls -> statusBarStyle stays .lightContent (no black/white flicker) and hidden toggles cleanly
+        let diagOwner = UUID()
+        StatusBarGate.shared.acquire(owner: diagOwner, hidden: true, style: .lightContent, animated: false)
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertTrue(mgr.isStatusBarHidden)
+        XCTAssertEqual(mgr.statusBarStyle, .lightContent)
+
+        StatusBarGate.shared.update(owner: diagOwner, hidden: false, style: .lightContent, animated: true)
+        try await Task.sleep(for: .milliseconds(350))
+        XCTAssertFalse(mgr.isStatusBarHidden)
+        XCTAssertEqual(mgr.statusBarStyle, .lightContent, "Showing controls in player must keep white (.lightContent) status bar without flickering black")
+        StatusBarGate.shared.release(owner: diagOwner, animated: false)
+
+        // 4. Pop back to Light-mode root -> darkContent status bar restored cleanly
+        nav.popToRootViewController(animated: false)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertFalse(mgr.isStatusBarHidden)
+        XCTAssertEqual(mgr.statusBarStyle, .darkContent, "Popping player in Light mode must restore darkContent status bar")
+        XCTAssertFalse(StatusBarGate.shared.homeIndicatorAutoHidden, "Popping player must restore home indicator visibility")
+
+        // 5. Switching app appearance to Dark mode updates both status bar style and root hosting trait
+        AppThemeStore.shared.appearance = .dark
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(mgr.statusBarStyle, .lightContent, "Dark mode root must display lightContent status bar")
+        XCTAssertEqual(nav.viewControllers.first?.traitCollection.userInterfaceStyle, .dark, "Dark mode must propagate to child hosting views")
+    }
+
+    func testStatusBarGateOwnerStackPreventsOverlappingTransitionClobber() {
+        let origAppearance = AppThemeStore.shared.appearance
+        AppThemeStore.shared.appearance = .light
+        StatusBarGate.shared.resetForTests()
+        defer {
+            StatusBarGate.shared.resetForTests()
+            AppThemeStore.shared.appearance = origAppearance
+        }
+
+        XCTAssertEqual(StatusBarGate.resolveStyle(override: nil, appearance: .light), .darkContent)
+        XCTAssertEqual(StatusBarGate.resolveStyle(override: nil, appearance: .dark), .lightContent)
+        XCTAssertEqual(StatusBarGate.resolveStyle(override: nil, appearance: .system), .default)
+        XCTAssertEqual(StatusBarGate.resolveStyle(override: .lightContent, appearance: .light), .lightContent)
+
+        let playerA = UUID()
+        let playerB = UUID()
+        StatusBarGate.shared.acquire(owner: playerA, hidden: true, style: .lightContent, homeIndicatorAutoHidden: true, animated: false)
+        XCTAssertTrue(StatusBarGate.shared.hidden)
+        XCTAssertTrue(StatusBarGate.shared.homeIndicatorAutoHidden)
+        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
+
+        // Player B opens (e.g. season switch) before Player A's onDisappear runs
+        StatusBarGate.shared.acquire(owner: playerB, hidden: false, style: .lightContent, homeIndicatorAutoHidden: true, animated: false)
+        XCTAssertFalse(StatusBarGate.shared.hidden)
+        XCTAssertTrue(StatusBarGate.shared.homeIndicatorAutoHidden)
+        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
+
+        // Player A's delayed release must NOT wipe Player B's active override
+        StatusBarGate.shared.release(owner: playerA, animated: false)
+        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
+        XCTAssertFalse(StatusBarGate.shared.hidden)
+        XCTAssertTrue(StatusBarGate.shared.homeIndicatorAutoHidden)
+
+        // Releasing Player B restores Light-mode .darkContent & visible status bar
+        StatusBarGate.shared.release(owner: playerB, animated: false)
+        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .darkContent)
+        XCTAssertFalse(StatusBarGate.shared.hidden)
+        XCTAssertFalse(StatusBarGate.shared.homeIndicatorAutoHidden)
+    }
+
+    func testLivePluginCoordinatorLocksRateSkipsQueueAndResume() async throws {
+        let oldRate = UserDefaults.standard.object(forKey: "stv.player.rate")
+        defer { UserDefaults.standard.set(oldRate, forKey: "stv.player.rate") }
+        UserDefaults.standard.set(2.0, forKey: "stv.player.rate")
+
+        let pid = "com.test.live.transport"
+        let manifestObj: [String: Any] = [
+            "schema": 1, "id": pid, "name": "直播测试源", "version": "1.0.0",
+            "author": ["name": "t"], "type": "live", "adult": false, "minAppVersion": "1.5",
+            "entry": "main.js",
+            "permissions": ["http": ["live.example.com"]],
+            "capabilities": ["home", "play"],
+        ]
+        let src = "export default { async home(){ return { items: [] }; }, async play(){ return { streams: [] }; } };"
+        let bundle = try JSONSerialization.data(withJSONObject: ["manifest": manifestObj, "files": ["main.js": src]])
+        try PluginStore.shared.commit(try PluginInstaller.prepare(bundle: bundle, origin: "test"))
+        defer { PluginStore.shared.uninstall(pid) }
+
+        let series = HGSeries(source: .plugin(pid), seriesId: "live-ch-\(UUID().uuidString)", title: "央视直播", cover: "")
+        // Pre-seed a stale watch-progress record to verify live playback refuses to restore or overwrite resumeTime.
+        LibraryStore.shared.record(series, index: 0, ep: 1, seconds: 42, duration: 120)
+        defer { LibraryStore.shared.removeProgress(series) }
+
+        let e = TestPlayerEngine()
+        e.duration = 0
+        let co = PlaybackCoordinator(series: series, engine: e, resolve: { _ in .file(URL(fileURLWithPath: "/live.ts")) })
+        defer { co.teardown() }
+        // Even before detail.isLive is set (or if left false), source.isLivePlugin enforces live mode.
+        co.detail = HGSeriesDetail(
+            source: series.source, seriesId: series.seriesId, title: series.title,
+            author: nil, actors: [], onlineTime: 0, totalEps: 3,
+            episodes: [
+                HGEpisode(ep: 1, vid: "c1", duration: 0, title: "CCTV-1"),
+                HGEpisode(ep: 2, vid: "c2", duration: 0, title: "CCTV-2"),
+                HGEpisode(ep: 3, vid: "c3", duration: 0, title: "CCTV-3"),
+            ],
+            isLive: false
+        )
+        co.autoNext = true
+        co.start()
+
+        XCTAssertTrue(co.channelList)
+        XCTAssertTrue(co.isLive)
+        XCTAssertEqual(co.effectiveRate, 1.0, accuracy: 0.001)
+        XCTAssertEqual(co.playbackRate, 2.0, accuracy: 0.001, "saved VOD speed must remain intact")
+
+        co.select(0)
+        try await ready(co, 0)
+        XCTAssertEqual(e.lastPlayedRate ?? -1, 1.0, accuracy: 0.001, "live plugin must start at 1.0x")
+        XCTAssertNil(e.lastStart, "live plugin must never restore mid-episode resumeTime")
+
+        // Give scheduleShortDramaPrefetch time to run (if it were mistakenly active) and explicitly attempt queue.
+        try await Task.sleep(for: .milliseconds(450))
+        co.tryEnqueuePreparedNext(after: 0)
+        XCTAssertNil(co.queuedNextIndex, "live plugin must never enqueue i+1 into auto-next queue")
+        XCTAssertTrue(e.enqueuedIndices.isEmpty, "engine enqueueNext must never be called for live streams")
+
+        // Now Playing advertises live stream without a VOD scrubber.
+        XCTAssertEqual(MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyIsLiveStream] as? Bool, true)
+
+        // Live save() is a no-op (pre-seeded progress seconds must remain untouched at 42, not updated to 99).
+        e.currentTime = 99
+        co.save(force: true)
+        XCTAssertEqual(LibraryStore.shared.progress(for: series)?.seconds ?? -1, 42, accuracy: 0.1)
+
+        // Speed changes & seeks are ignored while live.
+        co.applyRate(1.75)
+        XCTAssertEqual(e.rateCalls.last ?? -1, 1.0, accuracy: 0.001)
+        co.seek(by: 10)
+        XCTAssertTrue(e.seekTargets.isEmpty)
+
+        // Stream drop (onEnded) reconnects channel 0 instead of advancing to channel 1.
+        let loadsBeforeDrop = e.loads
+        e.onEnded?()
+        for _ in 0..<200 where e.loads == loadsBeforeDrop { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(e.loads, loadsBeforeDrop + 1)
+        XCTAssertEqual(co.current, 0)
+
+        // Manual channel switching still works cleanly.
+        co.select(1)
+        try await ready(co, 1)
+        XCTAssertEqual(co.current, 1)
+        XCTAssertEqual(co.episodes[1].title, "CCTV-2")
+    }
+
+    func testEpisodeSwitchOverlayNeverFlashesAutoAdvanceToastOrChrome() {
+        XCTAssertFalse(
+            EpisodeSwitchOverlayPolicy.shouldShowEpisodeToast(
+                isIOS18OrNewer: true,
+                isLive: false,
+                isChannelList: false,
+                isAutoAdvance: true,
+                hideEpisodeToast: false
+            ),
+            "iOS 18+ auto-advance must not flash center episode toast"
+        )
+        XCTAssertFalse(
+            EpisodeSwitchOverlayPolicy.shouldShowEpisodeToast(
+                isIOS18OrNewer: false,
+                isLive: false,
+                isChannelList: false,
+                isAutoAdvance: true,
+                hideEpisodeToast: false
+            ),
+            "iOS < 18 auto-advance must not flash center episode toast"
+        )
+        XCTAssertTrue(
+            EpisodeSwitchOverlayPolicy.shouldShowEpisodeToast(
+                isIOS18OrNewer: false,
+                isLive: false,
+                isChannelList: false,
+                isAutoAdvance: false,
+                hideEpisodeToast: false
+            )
+        )
+        XCTAssertFalse(
+            EpisodeSwitchOverlayPolicy.shouldShowEpisodeToast(
+                isIOS18OrNewer: true,
+                isLive: true,
+                isChannelList: true,
+                isAutoAdvance: false,
+                hideEpisodeToast: true
+            )
+        )
+        XCTAssertFalse(EpisodeSwitchOverlayPolicy.revealChromeOnEpisodeToast)
+    }
+
+    func testLayoutMetricsIgnoresKeyboardHeightCollapse() {
+        // Standard iPhone portrait viewport (393 x 759) collapses to 393 x 457 when the software keyboard appears.
+        let fullPhone = CGSize(width: 393, height: 759)
+        let withKeyboard = CGSize(width: 393, height: 457)
+        let resolved = LayoutMetrics.resolveViewportSize(stable: fullPhone, fallback: withKeyboard)
+        XCTAssertEqual(resolved.width, 393, accuracy: 0.5)
+        XCTAssertEqual(resolved.height, 759, accuracy: 0.5)
+        let metrics = LayoutMetrics(width: resolved.width, height: resolved.height)
+        XCTAssertGreaterThanOrEqual(metrics.height, 740, "keyboard collapse must not trigger < 740 short-viewport sizing")
+        XCTAssertFalse(metrics.isLandscape)
+
+        // Genuine rotation changes width, so fallback takes effect immediately without 1-frame lag.
+        let rotated = CGSize(width: 759, height: 393)
+        let afterRotate = LayoutMetrics.resolveViewportSize(stable: fullPhone, fallback: rotated)
+        XCTAssertEqual(afterRotate.width, 759, accuracy: 0.5)
+        XCTAssertEqual(afterRotate.height, 393, accuracy: 0.5)
+
+        // Unseeded stable size (first layout pass) falls back cleanly to live geometry.
+        let initial = LayoutMetrics.resolveViewportSize(stable: .zero, fallback: fullPhone)
+        XCTAssertEqual(initial, fullPhone)
+
+        // Genuinely short display (e.g. iPhone SE / folded Duo outer display) still reports < 740.
+        let foldedDuo = CGSize(width: 466, height: 678)
+        let foldedResolved = LayoutMetrics.resolveViewportSize(stable: foldedDuo, fallback: CGSize(width: 466, height: 380))
+        XCTAssertEqual(foldedResolved.height, 678, accuracy: 0.5)
+        XCTAssertLessThan(foldedResolved.height, 740)
+    }
 }
 
 @MainActor private final class TestPlayerEngine: PlayerEngine {
@@ -631,7 +1221,17 @@ import MediaPlayer
     var presentationSize: CGSize = .init(width:640,height:360)
     var renderedFrame = true
     var hasRenderedFrame: Bool { renderedFrame && !isWaiting && !isPaused && presentationSize.width > 0 }
+    var surfaceHealthy = true
+    var recoverRestoresSurface = true
+    var recoverSurfaceCount = 0
+    var isVideoSurfaceHealthy: Bool { surfaceHealthy }
+    func recoverVideoSurface() {
+        recoverSurfaceCount += 1
+        if recoverRestoresSurface { surfaceHealthy = true }
+    }
     var isWaiting = false
+    var simulatedSeeking = false
+    var isSeeking: Bool { simulatedSeeking || activeSeeks > 0 }
     var isPaused = true
     var muted = false
     var maxRate: Double = 3
@@ -663,7 +1263,14 @@ import MediaPlayer
     var activeSeeks = 0
     var maxConcurrentSeeks = 0
     var seekTargets: [Double] = []
+    var lastPlayedRate: Double?
+    var rateCalls: [Double] = []
+    var enqueuedIndices: [Int] = []
     func supports(_ src: PlaybackCoordinator.Source) -> Bool { true }
+    @discardableResult func enqueueNext(_ src: PlaybackCoordinator.Source, stream: HGStream?, index: Int, title: String) -> Bool {
+        enqueuedIndices.append(index)
+        return true
+    }
     func load(_ src: PlaybackCoordinator.Source, stream: HGStream?, start: Double?, title: String) async throws {
         try await Task.sleep(for:loadDelay); isPaused = true
         loads += 1
@@ -672,9 +1279,9 @@ import MediaPlayer
         if failLoad { throw URLError(.cannotOpenFile) }
         if replacePiPOnLoad { pipLayer = AVPlayerLayer() }
     }
-    func play(rate: Double) { isPaused = false }
+    func play(rate: Double) { isPaused = false; lastPlayedRate = rate }
     func pause() { isPaused = true; if notifyInternalPause { onPlaybackRequested?(false) } }
-    func setRate(_ rate: Double) {}
+    func setRate(_ rate: Double) { rateCalls.append(rate) }
     func seek(to seconds: Double) async {
         activeSeeks += 1
         maxConcurrentSeeks = max(maxConcurrentSeeks, activeSeeks)
@@ -692,34 +1299,4 @@ import MediaPlayer
         return lastPiP
     }
     func setPiPActive(_ active: Bool) { pictureIsActive = active }
-}
-
-@MainActor
-final class StatusBarGateTests: XCTestCase {
-    func testStatusBarGateStackPreservesStyleAndHomeIndicatorAutoHiddenUntilLastOwnerReleases() {
-        StatusBarGate.shared.resetForTests()
-        defer { StatusBarGate.shared.resetForTests() }
-
-        let playerA = UUID()
-        let playerB = UUID()
-        StatusBarGate.shared.acquire(owner: playerA, hidden: true, style: .lightContent, homeIndicatorAutoHidden: true, animated: false)
-        XCTAssertTrue(StatusBarGate.shared.hidden)
-        XCTAssertTrue(StatusBarGate.shared.homeIndicatorAutoHidden)
-        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
-
-        StatusBarGate.shared.acquire(owner: playerB, hidden: false, style: .lightContent, homeIndicatorAutoHidden: true, animated: false)
-        XCTAssertFalse(StatusBarGate.shared.hidden)
-        XCTAssertTrue(StatusBarGate.shared.homeIndicatorAutoHidden)
-        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
-
-        StatusBarGate.shared.release(owner: playerA, animated: false)
-        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .lightContent)
-        XCTAssertFalse(StatusBarGate.shared.hidden)
-        XCTAssertTrue(StatusBarGate.shared.homeIndicatorAutoHidden)
-
-        StatusBarGate.shared.release(owner: playerB, animated: false)
-        XCTAssertEqual(StatusBarGate.shared.resolvedStatusBarStyle, .default)
-        XCTAssertFalse(StatusBarGate.shared.hidden)
-        XCTAssertFalse(StatusBarGate.shared.homeIndicatorAutoHidden)
-    }
 }

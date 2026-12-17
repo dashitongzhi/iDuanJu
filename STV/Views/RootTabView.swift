@@ -119,3 +119,5 @@ private struct Stack<V: View>: View {
         .environment(\.zoomNS, ns)
     }
 }
+
+extension Notification.Name { static let stvDockDidExpand = Notification.Name("stv.dock.didExpand") }

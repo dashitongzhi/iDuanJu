@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 import Combine
 
 struct WatchProgress: Codable, Hashable, Identifiable {
@@ -261,18 +262,23 @@ final class LibraryStore: ObservableObject {
     }
 
     /// Merges cloud watch history while respecting local LWW deletion tombstones.
-    func mergeCloudWatchHistory(_ items: [WatchProgress]) {
-        guard !items.isEmpty else { return }
+    @discardableResult
+    func mergeCloudWatchHistory(_ items: [WatchProgress], restoreCleared: Bool = false) -> Int {
+        guard !items.isEmpty else { return 0 }
         publish()
+        let incomingIds = Set(items.map { $0.series.id })
         let (merged, mergedMeta) = Self.mergeWatchHistory(
             localItems: localProgress,
             localMeta: progressMeta,
             incomingItems: Dictionary(items.map { ($0.series.id, $0) }, uniquingKeysWith: { a, b in b.updatedAt >= a.updatedAt ? b : a }),
-            incomingMeta: WatchHistoryMeta()
+            incomingMeta: WatchHistoryMeta(),
+            preferIncomingSyntheticOrder: true,
+            restoreCleared: restoreCleared
         )
         localProgress = merged
         progressMeta = mergedMeta
         saveProgress()
+        return merged.keys.filter { incomingIds.contains($0) }.count
     }
 
     func isFavorite(_ s: HGSeries) -> Bool {
@@ -603,11 +609,27 @@ final class LibraryStore: ObservableObject {
         return (.hongguo, sid)
     }
 
+    nonisolated static let syntheticCloudTimestampMaxMs: Int64 = 999
+
+    nonisolated static func cloudHistoryTimestampMs(rawUpdatedAtMs: Double, index: Int, total: Int) -> Int64 {
+        if rawUpdatedAtMs > 1_000_000_000_000 { return Int64(rawUpdatedAtMs.rounded()) }
+        if rawUpdatedAtMs > 1_000_000_000 { return Int64((rawUpdatedAtMs * 1000.0).rounded()) }
+        if rawUpdatedAtMs > 0 { return Int64(rawUpdatedAtMs.rounded()) }
+        let cappedTotal = min(max(total, 1), Int(syntheticCloudTimestampMaxMs))
+        return Int64(max(1, cappedTotal - index))
+    }
+
+    nonisolated static func cloudHistoryDate(rawUpdatedAtMs: Double, index: Int, total: Int) -> Date {
+        Date(timeIntervalSince1970: Double(cloudHistoryTimestampMs(rawUpdatedAtMs: rawUpdatedAtMs, index: index, total: total)) / 1000.0)
+    }
+
     nonisolated static func mergeWatchHistory(
         localItems: [String: WatchProgress],
         localMeta: WatchHistoryMeta,
         incomingItems: [String: WatchProgress],
-        incomingMeta: WatchHistoryMeta
+        incomingMeta: WatchHistoryMeta,
+        preferIncomingSyntheticOrder: Bool = false,
+        restoreCleared: Bool = false
     ) -> ([String: WatchProgress], WatchHistoryMeta) {
         let clearedAt = max(localMeta.clearedAt, incomingMeta.clearedAt)
         var deleted: [String: Int64] = [:]
@@ -620,22 +642,88 @@ final class LibraryStore: ObservableObject {
             if v > (deleted[nk] ?? 0) { deleted[nk] = v }
         }
 
-        // Combine local + incoming by canonical sid, keeping newest updatedAt.
+        // Combine local + incoming by canonical sid, keeping newest updatedAt while preserving rich
+        // local title/cover metadata whenever a cloud/backup entry only carries an ID fallback or blank cover.
+        func mergeProgressMetadata(_ winner: WatchProgress, fallback other: WatchProgress) -> WatchProgress {
+            var out = winner
+            let winTitle = out.series.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let othTitle = other.series.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let winIsPlaceholder = winTitle.isEmpty || winTitle == out.series.seriesId
+            let othIsPlaceholder = othTitle.isEmpty || othTitle == other.series.seriesId
+            if winIsPlaceholder && !othIsPlaceholder { out.series.title = other.series.title }
+            if out.series.cover.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               !other.series.cover.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                out.series.cover = other.series.cover
+            }
+            if out.series.episodeCount == 0 && other.series.episodeCount > 0 {
+                out.series.episodeCount = other.series.episodeCount
+            }
+            return out
+        }
+
         var combinedByCanonical: [String: WatchProgress] = [:]
+        var aliveLocalCanonical: Set<String> = []
         for item in localItems.values {
             let ck = portableSid(for: item.series)
+            aliveLocalCanonical.insert(ck)
             if let prev = combinedByCanonical[ck] {
-                if item.updatedAt > prev.updatedAt { combinedByCanonical[ck] = item }
+                combinedByCanonical[ck] = item.updatedAt > prev.updatedAt
+                    ? mergeProgressMetadata(item, fallback: prev)
+                    : mergeProgressMetadata(prev, fallback: item)
             } else {
                 combinedByCanonical[ck] = item
             }
         }
+        var suppressedRestores: [(String, WatchProgress)] = []
+        var restoreFloor = clearedAt
         for item in incomingItems.values {
             let ck = portableSid(for: item.series)
+            let itemMs = Int64((item.updatedAt.timeIntervalSince1970 * 1000.0).rounded())
+            let delTs = max(deleted[ck] ?? 0, clearedAt)
+            if restoreCleared && combinedByCanonical[ck] == nil && delTs > 0 && itemMs <= delTs {
+                suppressedRestores.append((ck, item))
+                if delTs > restoreFloor { restoreFloor = delTs }
+                continue
+            }
             if let prev = combinedByCanonical[ck] {
-                if item.updatedAt >= prev.updatedAt { combinedByCanonical[ck] = item }
+                let prevMs = Int64((prev.updatedAt.timeIntervalSince1970 * 1000.0).rounded())
+                let incomingWins = (preferIncomingSyntheticOrder &&
+                    (1...syntheticCloudTimestampMaxMs).contains(prevMs) &&
+                    (1...syntheticCloudTimestampMaxMs).contains(itemMs))
+                    ? true
+                    : (item.updatedAt >= prev.updatedAt)
+                combinedByCanonical[ck] = incomingWins
+                    ? mergeProgressMetadata(item, fallback: prev)
+                    : mergeProgressMetadata(prev, fallback: item)
             } else {
                 combinedByCanonical[ck] = item
+            }
+        }
+        if !suppressedRestores.isEmpty {
+            let ordered = suppressedRestores.sorted { a, b in
+                if a.1.updatedAt != b.1.updatedAt { return a.1.updatedAt > b.1.updatedAt }
+                return a.0 < b.0
+            }
+            let count = Int64(ordered.count)
+            let maxLifted = restoreFloor + count
+            for ck in aliveLocalCanonical {
+                guard var cur = combinedByCanonical[ck] else { continue }
+                let curMs = Int64((cur.updatedAt.timeIntervalSince1970 * 1000.0).rounded())
+                if curMs > clearedAt && curMs <= maxLifted {
+                    cur.updatedAt = Date(timeIntervalSince1970: Double(curMs + count) / 1000.0)
+                    combinedByCanonical[ck] = cur
+                }
+            }
+            for (idx, pair) in ordered.enumerated() {
+                var lifted = pair.1
+                let liftedMs = restoreFloor + (count - Int64(idx))
+                lifted.updatedAt = Date(timeIntervalSince1970: Double(liftedMs) / 1000.0)
+                if let prev = combinedByCanonical[pair.0] {
+                    combinedByCanonical[pair.0] = mergeProgressMetadata(lifted, fallback: prev)
+                } else {
+                    combinedByCanonical[pair.0] = lifted
+                }
+                deleted.removeValue(forKey: pair.0)
             }
         }
 
@@ -726,4 +814,95 @@ final class LibraryStore: ObservableObject {
 
     private func load<T: Decodable>(_ k: String) -> T? { d.data(forKey: k).flatMap { try? JSONDecoder().decode(T.self, from: $0) } }
     private func save<T: Encodable>(_ v: T, _ k: String) { if let data = try? JSONEncoder().encode(v) { d.set(data, forKey: k) } }
+}
+
+/// Local release-date reminder scheduler for upcoming / reserved series (e.g. Hongguo next season).
+/// Uses `UNUserNotificationCenter` local calendar triggers — works reliably on free sideloaded / self-signed
+/// iOS builds without APNs entitlements or any push server.
+@MainActor
+final class UpcomingNotifier: ObservableObject {
+    struct Entry: Codable, Hashable, Identifiable {
+        let seriesId: String
+        let title: String
+        let releaseTime: Int
+        var id: String { seriesId }
+    }
+
+    static let shared = UpcomingNotifier()
+    private let storageKey = "stv.upcoming.reservations"
+    private let notifPrefix = "stv.upcoming."
+    @Published private(set) var entries: [String: Entry] = [:]
+
+    private init() {
+        if let d = UserDefaults.standard.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode([String: Entry].self, from: d) {
+            entries = decoded
+        }
+    }
+
+    func isReserved(_ seriesId: String) -> Bool {
+        entries[seriesId] != nil
+    }
+
+    /// Saves the reservation locally and schedules a local notification on the scheduled release date.
+    /// Returns a user-facing status hint describing whether the local reminder was armed.
+    @discardableResult
+    func reserve(series: HGSeries, releaseTime: Int) async -> String {
+        let entry = Entry(seriesId: series.id, title: series.title, releaseTime: releaseTime)
+        entries[series.id] = entry
+        persist()
+
+        let center = UNUserNotificationCenter.current()
+        let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+        guard granted else {
+            return "已加入书架预约（未开启通知权限，可在系统设置中开启）"
+        }
+
+        let now = Int(Date().timeIntervalSince1970)
+        guard releaseTime > now else {
+            return "已加入书架预约，上线后可直接在收藏中观看"
+        }
+
+        let fireDate = Self.preferredFireDate(for: releaseTime)
+        let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: fireDate)
+        let content = UNMutableNotificationContent()
+        content.title = "预约剧集上线提醒"
+        content.body = "《\(series.title)》预计今日上线，点击查看更新"
+        content.sound = .default
+        let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
+        let req = UNNotificationRequest(identifier: notifPrefix + series.id, content: content, trigger: trigger)
+        center.removePendingNotificationRequests(withIdentifiers: [notifPrefix + series.id])
+        try? await center.add(req)
+
+        let m = comps.month ?? 0
+        let d = comps.day ?? 0
+        return "已预约并同步书架，将在 \(m) 月 \(d) 日上线当天提醒你"
+    }
+
+    func cancel(_ seriesId: String) {
+        entries.removeValue(forKey: seriesId)
+        persist()
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [notifPrefix + seriesId])
+    }
+
+    private static func preferredFireDate(for releaseTime: Int) -> Date {
+        let raw = Date(timeIntervalSince1970: TimeInterval(releaseTime))
+        let cal = Calendar.current
+        var comps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: raw)
+        // If upstream only gave midnight (00:00), nudge to 10:00 AM local time so it doesn't wake the user.
+        if (comps.hour ?? 0) == 0 && (comps.minute ?? 0) == 0 {
+            comps.hour = 10
+            comps.minute = 0
+            if let nudged = cal.date(from: comps), nudged > Date() {
+                return nudged
+            }
+        }
+        return raw
+    }
+
+    private func persist() {
+        if let d = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(d, forKey: storageKey)
+        }
+    }
 }

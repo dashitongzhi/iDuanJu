@@ -44,8 +44,7 @@ struct PendingInstall: Identifiable {
     var isUpdate: Bool { existing != nil }
 }
 
-/// A subscription list: `{ "name": "...", "plugins": [ { "id", "name", "manifest", "type", "adult", "version", "description" } ],
-/// "cms": [ { "name", "api", "adult" } ] }`.
+/// A subscription list: `{ "name": "...", "plugins": [ { "id", "name", "manifest", "type", "adult", "version", "description" } ] }`.
 struct PluginSubscription: Codable, Hashable, Identifiable {
     struct Entry: Codable, Hashable, Identifiable {
         var id: String
@@ -56,16 +55,9 @@ struct PluginSubscription: Codable, Hashable, Identifiable {
         var version: String?
         var description: String?
     }
-    struct CMSEntry: Codable, Hashable, Identifiable {
-        var name: String
-        var api: String
-        var adult: Bool?
-        var id: String { api }
-    }
     var url: String
     var name: String = ""
     var plugins: [Entry] = []
-    var cms: [CMSEntry] = []
     var fetchedAt: Date?
     var error: String?
     var id: String { url }
@@ -92,19 +84,27 @@ final class PluginStore: ObservableObject {
             return $0.installedAt < $1.installedAt
         }
     }
-    static let nativeShadowedIDs: Set<String> = Set(DramaSource.bundledToNativeMap.keys.map { String($0.dropFirst(2)) })
-
     nonisolated static func videoSources() -> [DramaSource] {
-        allSnapshot().filter {
-            $0.enabled && !nativeShadowedIDs.contains($0.id) && [.video, .shortdrama].contains($0.manifest.type)
-        }.map { DramaSource.plugin($0.id) }
+        allSnapshot().filter { $0.enabled && [.video, .shortdrama, .live].contains($0.manifest.type) }.map { DramaSource.plugin($0.id) }
     }
     nonisolated static func videoPlugins(capability: String? = nil) -> [InstalledPlugin] {
+        allSnapshot().filter { rec in
+            guard rec.enabled, [.video, .shortdrama, .live].contains(rec.manifest.type) else { return false }
+            guard let cap = capability else { return true }
+            return PluginRuntime.supportsCapability(rec.id, cap)
+        }
+    }
+    /// Enabled VOD-only plugins (`.video` / `.shortdrama`), excluding `.live` channels.
+    /// Used where drama-episode matching / source-switching (`换源`) should not query live TV streams.
+    nonisolated static func vodPlugins(capability: String? = nil) -> [InstalledPlugin] {
         allSnapshot().filter { rec in
             guard rec.enabled, [.video, .shortdrama].contains(rec.manifest.type) else { return false }
             guard let cap = capability else { return true }
             return PluginRuntime.supportsCapability(rec.id, cap)
         }
+    }
+    nonisolated static func vodSources(capability: String? = nil) -> [DramaSource] {
+        vodPlugins(capability: capability).map { DramaSource.plugin($0.id) }
     }
     nonisolated static func comicSources() -> [MangaSourceID] {
         allSnapshot().filter { $0.enabled && $0.manifest.type == .comic }.map { MangaSourceID.plugin($0.id) }
@@ -127,13 +127,12 @@ final class PluginStore: ObservableObject {
 
     private var indexURL: URL { PluginPaths.root.appendingPathComponent("index.json") }
     private let d = UserDefaults.standard
+    static let defaultSubscriptionURL = "https://raw.githubusercontent.com/dashitongzhi/iDuanJu/plugin/subscription.json"
     static let subsKey = "stv.plugins.subscriptions"
     static let autoRefreshSubsKey = "stv.plugins.autoRefreshSubs"
     static let lastAutoRefreshSubsKey = "stv.plugins.lastAutoRefreshSubsAt"
     private static let autoRefreshInterval: TimeInterval = 6 * 3600
     private var autoRefreshInFlight = false
-    static let defaultSubscriptionURL = "https://raw.githubusercontent.com/dashitongzhi/iDuanJu/plugin/subscription.json"
-    static let seededVersionsKey = "stv.plugins.seededVersions"
 
     @Published var autoRefreshSubscriptions: Bool = true {
         didSet { d.set(autoRefreshSubscriptions, forKey: Self.autoRefreshSubsKey) }
@@ -145,88 +144,15 @@ final class PluginStore: ObservableObject {
         }
         if let data = try? Data(contentsOf: indexURL), let list = try? JSONDecoder().decode([InstalledPlugin].self, from: data) { plugins = list }
         subscriptions = d.data(forKey: Self.subsKey).flatMap { try? JSONDecoder().decode([PluginSubscription].self, from: $0) } ?? []
-        seedBundledIfNeeded()
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+           !subscriptions.contains(where: { $0.url == Self.defaultSubscriptionURL }) {
+            subscriptions.append(PluginSubscription(url: Self.defaultSubscriptionURL))
+            if let data = try? JSONEncoder().encode(subscriptions) { d.set(data, forKey: Self.subsKey) }
+        }
         publish()
         #if DEBUG
         DebugPlugins.seedIfRequested(self)
         #endif
-    }
-
-    private func seedBundledIfNeeded() {
-        let env = ProcessInfo.processInfo.environment
-        guard env["STV_SKIP_BUNDLED_SEED"] != "1",
-              !ProcessInfo.processInfo.arguments.contains("-ui-testing"),
-              env["STV_PLUGIN_DEMO"] != "1",
-              env["STV_PLUGINS_RESET"] != "1" else { return }
-        var seeded = (d.dictionary(forKey: Self.seededVersionsKey) as? [String: String]) ?? [:]
-        var changed = false
-        let shadowed = plugins.filter { Self.nativeShadowedIDs.contains($0.id) }
-        if !shadowed.isEmpty {
-            for p in shadowed {
-                try? FileManager.default.removeItem(at: PluginPaths.dir(p.id))
-                seeded.removeValue(forKey: p.id)
-            }
-            plugins.removeAll { Self.nativeShadowedIDs.contains($0.id) }
-            changed = true
-        }
-        for (_, manifest, data) in PluginInstaller.bundled() {
-            let existing = plugins.first { $0.id == manifest.id }
-            let missingFile = existing.map {
-                !FileManager.default.fileExists(atPath: PluginPaths.dir(manifest.id).appendingPathComponent($0.manifest.entry).path)
-            } ?? true
-            let shouldInstall = existing.map {
-                PluginManifest.compare(manifest.version, $0.manifest.version) > 0 || missingFile
-            } ?? (seeded[manifest.id] != manifest.version || plugins.isEmpty)
-            guard shouldInstall,
-                  let bundle = try? JSONDecoder().decode(PluginBundle.self, from: data),
-                  let js = bundle.files[manifest.entry] else { continue }
-            let jsData = Data(js.utf8)
-            let hash = PluginManifest.fileHash(jsData)
-            if let declared = manifest.integrity?.files?[manifest.entry],
-               !declared.isEmpty, !declared.contains("<"), declared != hash {
-                continue
-            }
-            let dir = PluginPaths.dir(manifest.id)
-            guard (try? jsData.write(to: dir.appendingPathComponent(manifest.entry), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])) != nil,
-                  (try? JSONEncoder().encode(manifest).write(to: dir.appendingPathComponent("manifest.json"), options: .atomic)) != nil else {
-                continue
-            }
-            var rec = existing ?? InstalledPlugin(manifest: manifest, fileHashes: [:], origin: "内置")
-            rec.manifest = manifest
-            rec.fileHashes = [manifest.entry: hash]
-            rec.updatedAt = Date()
-            rec.failures = 0
-            rec.disabledReason = nil
-            rec.enabled = existing?.enabled ?? true
-            let keys = Set((manifest.settings ?? []).map(\.key))
-            rec.settings = rec.settings.filter { keys.contains($0.key) }
-            plugins.removeAll { $0.id == rec.id }
-            plugins.append(rec)
-            seeded[manifest.id] = manifest.version
-            changed = true
-        }
-        if changed {
-            if let encoded = try? JSONEncoder().encode(plugins) { try? encoded.write(to: indexURL, options: .atomic) }
-            d.set(seeded, forKey: Self.seededVersionsKey)
-        }
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
-           !subscriptions.contains(where: { $0.url == Self.defaultSubscriptionURL }) {
-            var sub = PluginSubscription(url: Self.defaultSubscriptionURL)
-            if let root = Bundle.main.resourceURL {
-                let candidates = [
-                    root.appendingPathComponent("subscription.json"),
-                    root.appendingPathComponent("Plugins/subscription.json"),
-                ]
-                for url in candidates {
-                    if let subData = try? Data(contentsOf: url) {
-                        try? PluginInstaller.applySubscription(subData, to: &sub)
-                        break
-                    }
-                }
-            }
-            subscriptions.append(sub)
-            if let encodedSubs = try? JSONEncoder().encode(subscriptions) { d.set(encodedSubs, forKey: Self.subsKey) }
-        }
     }
 
     private func publish() {
@@ -256,11 +182,11 @@ final class PluginStore: ObservableObject {
 
     func plugin(_ id: String) -> InstalledPlugin? { plugins.first { $0.id == id } }
 
-    /// Installed plugins the current gate lets the user see (adult comics follow `showAdultManga`; other adult plugins follow `unlocked`).
+    /// Installed plugins the current gate lets the user see (adult ones only after the 片源管理 lock is open).
     /// Non-adult plugins always sort before adult plugins while preserving install order within each tier.
     var visiblePlugins: [InstalledPlugin] {
         plugins
-            .filter { !$0.manifest.adult || ($0.manifest.type == .comic ? SourceGate.shared.showAdultManga : SourceGate.shared.unlocked) }
+            .filter { !$0.manifest.adult || SourceGate.shared.unlocked }
             .sorted {
                 if $0.manifest.adult != $1.manifest.adult { return !$0.manifest.adult }
                 return $0.installedAt < $1.installedAt
@@ -292,6 +218,7 @@ final class PluginStore: ObservableObject {
         save()
         PluginRuntime.unload(rec.id)
         BoardCache.shared.invalidate(pluginID: rec.id)
+        Catalog.invalidate(pluginID: rec.id)
         ActorRankStore.shared.invalidate()
         PluginLog.add(rec.id, p.existing == nil ? "安装 \(p.manifest.version)（来源 \(p.origin)）" : "更新到 \(p.manifest.version)")
     }
@@ -305,6 +232,7 @@ final class PluginStore: ObservableObject {
         plugins.removeAll { $0.id == id }
         save()
         BoardCache.shared.invalidate(pluginID: id)
+        Catalog.invalidate(pluginID: id)
         ActorRankStore.shared.invalidate()
         PluginAccountManager.shared.onPluginRemoved(id)
     }
@@ -312,6 +240,7 @@ final class PluginStore: ObservableObject {
     func setEnabled(_ id: String, _ on: Bool) {
         mutate(id) { $0.enabled = on; if on { $0.failures = 0; $0.disabledReason = nil } }
         PluginRuntime.unload(id)
+        Catalog.invalidate(pluginID: id)
         ActorRankStore.shared.invalidate()
     }
 
@@ -324,6 +253,7 @@ final class PluginStore: ObservableObject {
                 if on { plugins[i].failures = 0; plugins[i].disabledReason = nil }
                 PluginRuntime.unload(plugins[i].id)
                 BoardCache.shared.invalidate(pluginID: plugins[i].id)
+                Catalog.invalidate(pluginID: plugins[i].id)
                 changed = true
             }
         }
@@ -342,6 +272,7 @@ final class PluginStore: ObservableObject {
             try? FileManager.default.removeItem(at: PluginPaths.dir(rec.id))
             Task { await PluginCF.removeStore(rec.id) }
             BoardCache.shared.invalidate(pluginID: rec.id)
+            Catalog.invalidate(pluginID: rec.id)
             PluginAccountManager.shared.onPluginRemoved(rec.id)
         }
         plugins.removeAll { ids.contains($0.id) }
@@ -362,14 +293,19 @@ final class PluginStore: ObservableObject {
 
     func addDomain(_ id: String, _ domain: String) -> Bool {
         guard let r = DomainRule(domain) else { return false }
+        guard plugin(id) != nil else { return false }
         mutate(id) { if !$0.extraDomains.contains(r.text) { $0.extraDomains.append(r.text) } }
+        PluginDomainAuthorizer.shared.clearDenials(for: id)
         PluginLog.add(id, "用户授权新域名 \(r.text)")
-        PluginRuntime.unload(id)
+        PluginRuntime.grantDomainInPlace(id, r.text)
+        BoardCache.shared.invalidate(pluginID: id)
+        Catalog.invalidate(pluginID: id)
         return true
     }
 
     func removeDomain(_ id: String, _ domain: String) {
         mutate(id) { $0.extraDomains.removeAll { $0 == domain } }
+        PluginDomainAuthorizer.shared.clearDenials(for: id)
         PluginRuntime.unload(id)
     }
 
@@ -380,6 +316,7 @@ final class PluginStore: ObservableObject {
         for f in ["cookies.plist", "storage.json"] { try? FileManager.default.removeItem(at: dir.appendingPathComponent(f)) }
         mutate(id) { $0.learnedUA = nil; $0.cachedCategories = [] }
         BoardCache.shared.invalidate(pluginID: id)
+        Catalog.invalidate(pluginID: id)
         ActorRankStore.shared.invalidate()
         Task { await PluginCF.removeStore(id) }
         PluginAccountManager.shared.onPluginDataCleared(id)
@@ -425,35 +362,87 @@ final class PluginStore: ObservableObject {
         let cookies = PluginCF.filterAllowedCookies(await store.httpCookieStore.allCookies(), domains: domains)
         PluginRuntime.jar(id).add(cookies)
         PluginVerifyHost.shared.clearCooldown(for: id)
-        revision += 1
         PluginLog.add(id, "从验证页同步 \(cookies.count) 个 cookie")
     }
 
-    func preferredWebURL(_ id: String, path: String = "/") -> URL? {
-        guard let rec = plugin(id) else { return nil }
-        let policy = DomainPolicy(rec.manifest.httpDomains + rec.extraDomains)
-        let mirror = (rec.settings["mirror"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let host: String? = if !mirror.isEmpty && mirror != "自动" && policy.allows(mirror) {
-            mirror
-        } else {
-            rec.manifest.httpDomains.first { !$0.hasPrefix("*") } ?? rec.extraDomains.first { !$0.hasPrefix("*") }
+    /// Parses raw `k1=v1; k2=v2` header text or Cookie-Editor JSON array and injects into the plugin's
+    /// isolated cookie jar across all authorized HTTP domains so native phone/QR/manual logins work seamlessly.
+    @discardableResult
+    func importManualCookies(_ id: String, rawCookie: String) -> Int {
+        guard let rec = plugin(id) else { return 0 }
+        let trimmed = rawCookie.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0 }
+        let expires = Date().addingTimeInterval(365 * 24 * 3600)
+        var targetDomains: [String] = []
+        var seenDomains = Set<String>()
+        func addDomain(_ raw: String) {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                .replacingOccurrences(of: "*.", with: "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !clean.isEmpty else { return }
+            if seenDomains.insert(clean).inserted { targetDomains.append(clean) }
+            let parts = clean.split(separator: ".").map(String.init)
+            if parts.count >= 3 {
+                let last2 = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+                let parent = (["com.cn", "net.cn", "org.cn", "co.jp", "co.kr", "co.uk"].contains(last2) && parts.count >= 4)
+                    ? "\(parts[parts.count - 3]).\(last2)"
+                    : last2
+                let dotParent = ".\(parent)"
+                if seenDomains.insert(dotParent).inserted { targetDomains.append(dotParent) }
+            }
         }
-        guard let host else { return nil }
-        let normalizedPath = path.hasPrefix("/") ? path : "/" + path
-        return URL(string: "https://\(host)\(normalizedPath)")
-    }
+        if let lu = rec.manifest.loginUrl, let host = URL(string: lu)?.host { addDomain(host) }
+        for d in rec.manifest.httpDomains + rec.extraDomains { addDomain(d) }
+        for rule in rec.manifest.cookieShareRules {
+            addDomain(rule.from)
+            for t in rule.to { addDomain(t) }
+        }
+        guard !targetDomains.isEmpty else { return 0 }
 
-    func loginWebURL(_ id: String) -> URL? {
-        guard let rec = plugin(id), rec.manifest.allowsLogin else { return nil }
-        if id == "com.idj.bundled.picacg" { return nil }
-        if id == "com.idj.bundled.ehentai" { return URL(string: "https://forums.e-hentai.org/index.php?act=Login&CODE=00") }
-        return preferredWebURL(id, path: "/login")
-    }
-
-    func hasLoginSession(_ id: String) -> Bool {
-        if !PluginRuntime.jar(id).all.isEmpty { return true }
-        guard let rec = plugin(id) else { return false }
-        return (rec.manifest.settings ?? []).contains { $0.type == "secret" && !(PluginSecrets.get(id, $0.key) ?? "").isEmpty }
+        var built: [HTTPCookie] = []
+        if trimmed.hasPrefix("["),
+           let data = trimmed.data(using: .utf8),
+           let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+            for item in arr {
+                let name = (item["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let value = (item["value"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { continue }
+                let itemDomain = (item["domain"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let domainsToWrite = itemDomain.isEmpty ? targetDomains : [itemDomain] + targetDomains
+                let path = (item["path"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "/"
+                for dom in Set(domainsToWrite) {
+                    if let c = HTTPCookie(properties: [
+                        .name: name, .value: value, .domain: dom, .path: path, .expires: expires,
+                    ]) { built.append(c) }
+                }
+            }
+        } else {
+            let normalized = trimmed
+                .replacingOccurrences(of: "\r\n", with: ";")
+                .replacingOccurrences(of: "\n", with: ";")
+            var pairs: [(String, String)] = []
+            for seg in normalized.split(separator: ";") {
+                let s = seg.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let eq = s.firstIndex(of: "=") else { continue }
+                let k = String(s[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let v = String(s[s.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !k.isEmpty else { continue }
+                let lk = k.lowercased()
+                if ["path", "domain", "expires", "max-age", "samesite", "secure", "httponly"].contains(lk) { continue }
+                pairs.append((k, v))
+            }
+            for (k, v) in pairs {
+                for dom in targetDomains {
+                    if let c = HTTPCookie(properties: [
+                        .name: k, .value: v, .domain: dom, .path: "/", .expires: expires,
+                    ]) { built.append(c) }
+                }
+            }
+        }
+        guard !built.isEmpty else { return 0 }
+        PluginRuntime.jar(id).add(built)
+        PluginLog.add(id, "已导入 \(built.count) 条登录 Cookie（覆盖 \(targetDomains.count) 个授权域）")
+        return built.count
     }
 
     private func mutate(_ id: String, _ f: (inout InstalledPlugin) -> Void) {
@@ -550,33 +539,11 @@ final class PluginStore: ObservableObject {
 
     // MARK: Updates
 
-    /// Pending updates from explicit `manifest.update.url` or subscribed repositories.
+    /// Pending updates (newer version at `update.url`), checked concurrently (up to 6 at a time).
     func checkUpdates() async -> [PendingInstall] {
-        if !subscriptions.isEmpty { await refreshSubscriptions() }
-        var subEntries: [String: (entry: PluginSubscription.Entry, origin: String)] = [:]
-        for s in subscriptions {
-            let origin = "订阅：" + s.url
-            for e in s.plugins where !Self.nativeShadowedIDs.contains(e.id) {
-                if let cur = subEntries[e.id] {
-                    let curV = cur.entry.version ?? ""
-                    let newV = e.version ?? ""
-                    if !newV.isEmpty && (curV.isEmpty || PluginManifest.compare(newV, curV) > 0) {
-                        subEntries[e.id] = (e, origin)
-                    }
-                } else {
-                    subEntries[e.id] = (e, origin)
-                }
-            }
-        }
-        var candidates: [(id: String, url: String, version: String, origin: String, fromSub: Bool)] = []
-        for p in plugins where !Self.nativeShadowedIDs.contains(p.id) {
-            if let u = p.manifest.update?.url, !u.isEmpty {
-                candidates.append((p.id, u, p.manifest.version, p.origin, false))
-            } else if let sub = subEntries[p.id],
-                      let ver = sub.entry.version,
-                      PluginManifest.compare(ver, p.manifest.version) > 0 {
-                candidates.append((p.id, sub.entry.manifest, p.manifest.version, sub.origin, true))
-            }
+        let candidates: [(id: String, url: String, version: String, origin: String)] = plugins.compactMap { p in
+            guard let u = p.manifest.update?.url, !u.isEmpty else { return nil }
+            return (p.id, u, p.manifest.version, p.origin)
         }
         guard !candidates.isEmpty else { return [] }
         var byIndex: [Int: PendingInstall] = [:]
@@ -594,7 +561,7 @@ final class PluginStore: ObservableObject {
                             return (idx, pending)
                         }
                     } catch {
-                        PluginLog.add(item.id, (item.fromSub ? "从订阅检查更新失败：" : "检查更新失败：") + error.localizedDescription)
+                        PluginLog.add(item.id, "检查更新失败：\(error.localizedDescription)")
                     }
                     return (idx, nil)
                 }
@@ -762,10 +729,9 @@ enum PluginInstaller {
 
     static func applySubscription(_ data: Data, to sub: inout PluginSubscription) throws {
         guard let o = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw PluginError.install("订阅不是 JSON 对象") }
-        // Reject foreign formats before mutating a saved subscription. Previously a TVBox
-        // object silently succeeded with zero entries and erased the last good list.
+        // Reject foreign formats before mutating a saved subscription.
         if o["sites"] != nil || o["spider"] != nil || o["lives"] != nil {
-            throw PluginError.install("已移除 TVBox 配置支持，请使用 idj1 插件订阅")
+            throw PluginError.install("不支持 TVBox 配置格式，请使用 idj1 插件订阅")
         }
         guard o["plugins"] is [Any] else {
             throw PluginError.install("不是 idj1 订阅（需要 plugins 数组）；阅读 RSS 规则不能直接导入")
@@ -777,12 +743,7 @@ enum PluginInstaller {
             return .init(id: id, name: e["name"] as? String ?? id, manifest: abs, type: e["type"] as? String, adult: e["adult"] as? Bool,
                          version: e["version"] as? String, description: e["description"] as? String)
         }
-        let cms = (o["cms"] as? [[String: Any]] ?? []).compactMap { e -> PluginSubscription.CMSEntry? in
-            guard let api = e["api"] as? String, URL(string: api)?.host != nil else { return nil }
-            return .init(name: e["name"] as? String ?? (URL(string: api)?.host ?? api), api: api, adult: e["adult"] as? Bool)
-        }
         sub.plugins = entries
-        sub.cms = cms
         sub.fetchedAt = Date()
         sub.error = nil
     }
@@ -810,6 +771,10 @@ enum PluginRuntime {
     static func unload(_ id: String) {
         lock.lock(); let i = instances.removeValue(forKey: id); jars[id] = nil; lock.unlock()
         i?.shutdown()
+    }
+
+    static func grantDomainInPlace(_ id: String, _ ruleText: String) {
+        lock.withLock { instances[id]?.host.addExtraDomain(ruleText) }
     }
 
     static func setLearnedUAInPlace(_ id: String, _ ua: String) {
@@ -912,5 +877,29 @@ enum PluginRuntime {
         let inst = try PluginInstance(manifest: m, source: source, dir: tmp, settings: [:], extraDomains: [], learnedUA: nil)
         defer { inst.shutdown() }
         return inst.exported
+    }
+}
+
+extension PluginStore {
+    func preferredWebURL(_ id: String, path: String = "/") -> URL? {
+        guard let rec = plugin(id) else { return nil }
+        let policy = DomainPolicy(rec.manifest.httpDomains + rec.extraDomains)
+        let mirror = (rec.settings["mirror"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let host: String? = if !mirror.isEmpty && mirror != "自动" && policy.allows(mirror) {
+            mirror
+        } else {
+            rec.manifest.httpDomains.first { !$0.hasPrefix("*") } ?? rec.extraDomains.first { !$0.hasPrefix("*") }
+        }
+        guard let host else { return nil }
+        let normalizedPath = path.hasPrefix("/") ? path : "/" + path
+        return URL(string: "https://\(host)\(normalizedPath)")
+    }
+
+    func loginWebURL(_ id: String) -> URL? {
+        guard let rec = plugin(id), rec.manifest.allowsLogin else { return nil }
+        if id == "com.idj.bundled.picacg" { return nil }
+        if id == "com.idj.bundled.ehentai" { return URL(string: "https://forums.e-hentai.org/index.php?act=Login&CODE=00") }
+        if id == "com.idj.bundled.jm18comic" { return preferredWebURL(id, path: "/login") }
+        return nil
     }
 }

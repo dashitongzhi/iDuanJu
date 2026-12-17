@@ -3,10 +3,6 @@ import Foundation
 /// Lightweight address safety policy for loopback/private ranges during media playback.
 /// `lan`: nil = no policy, false = public addresses only, true = LAN allowed as well.
 enum LanPolicy {
-    struct PolicyError: LocalizedError, Sendable {
-        let message: String
-        var errorDescription: String? { message }
-    }
     static let message = "不允许访问局域网地址"
     static let device = "不允许访问本机地址"
     static let unsupported = "不支持的播放地址"
@@ -27,11 +23,11 @@ enum LanPolicy {
 
     static func check(_ address: String, lan: Bool?) async throws {
         guard let lan else { return }
-        if let why = refusal(address, lan: lan) { throw PolicyError(message: why) }
+        if let why = refusal(address, lan: lan) { throw ProviderError.invalid(why) }
         guard let host = URL(string: address)?.host?.lowercased(), !host.isEmpty else { return }
         if NetGuard.isIPLiteral(host) || isThisDevice(host) { return }
         if !lan && NetGuard.resolvesToBlocked(host) {
-            throw PolicyError(message: message)
+            throw ProviderError.invalid(message)
         }
     }
 

@@ -2,13 +2,15 @@ import Foundation
 
 /// Which upstream a series comes from. All requests go directly from the device to that upstream.
 /// Built-in sources are fixed; plugin sources are `p.<plugin id>` (JS plugins).
-/// Legacy `cms.*` / `tvb.*` / `tvl.*` raw values are still accepted for decoding old history/backup records.
 struct DramaSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable {
     let rawValue: String
     init?(rawValue: String) {
         guard rawValue == "legado" || Self.builtins.contains(where: { $0.rawValue == rawValue })
-                || (rawValue.hasPrefix("p.") && rawValue.count > 2) || (rawValue.hasPrefix("cms.") && rawValue.count > 4)
-                || (rawValue.hasPrefix("tvb.") && rawValue.count > 4) || (rawValue.hasPrefix("tvl.") && rawValue.count > 4) else { return nil }
+                || (rawValue.hasPrefix("p.") && rawValue.count > 2)
+                // Keep decoding legacy history/favorite entries cleanly without crashing.
+                || (rawValue.hasPrefix("cms.") && rawValue.count > 4)
+                || (rawValue.hasPrefix("tvb.") && rawValue.count > 4)
+                || (rawValue.hasPrefix("tvl.") && rawValue.count > 4) else { return nil }
         self.rawValue = rawValue
     }
     private init(_ raw: String) { rawValue = raw }
@@ -38,16 +40,6 @@ struct DramaSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable 
     static let bundledToNativeMap: [String: DramaSource] = [
         "p.com.iduanju.hongguo": .hongguo,
         "p.com.iduanju.huangguo": .huangguo,
-        "p.com.idj.bundled.missav": .missav,
-        "p.com.idj.bundled.jable": .jable,
-        "p.com.idj.bundled.hanime1": .hanime1,
-        "p.com.idj.bundled.eporner": .eporner,
-        "p.com.idj.bundled.hqporner": .hqporner,
-        "p.com.idj.bundled.pornhub": .pornhub,
-        "p.com.idj.bundled.redtube": .redtube,
-        "p.com.idj.bundled.xnxx": .xnxx,
-        "p.com.idj.bundled.xvideos": .xvideos,
-        "p.com.idj.bundled.youporn": .youporn,
     ]
     var canonical: DramaSource { Self.bundledToNativeMap[rawValue] ?? self }
 
@@ -71,7 +63,7 @@ struct DramaSource: RawRepresentable, Hashable, Codable, Identifiable, Sendable 
         case .telegram: "Telegram"
         default:
             if let p = pluginID { PluginStore.snapshot(p)?.manifest.name ?? "插件（已移除）" }
-            else { rawValue }
+            else { "已移除来源" }
         }
     }
 }
@@ -134,6 +126,7 @@ struct HGDetailBlock: Identifiable, Hashable {
         case text(String, heading: Bool)
         case image(url: String, caption: String?)
         case video(url: String, format: String, poster: String?, headers: [String: String], caption: String?)
+        case audio(url: String, format: String, poster: String?, headers: [String: String], caption: String?)
     }
     let id: String
     let kind: Kind
@@ -157,6 +150,8 @@ struct HGSeriesDetail: Hashable {
     var tags: [String] = []
     var favoriteCount: Int = 0
     var episodeLabel: String = ""
+    /// Scheduled release timestamp (epoch seconds) for upcoming / reserved series (e.g. Hongguo next season).
+    var releaseTime: Int = 0
     /// 观众评分 / 评分人数 / 全网热度 (官网 seriesSocialInfo)
     var rating: Double = 0
     var ratingCount: String = ""
@@ -174,6 +169,40 @@ struct HGSeriesDetail: Hashable {
     var nestedTotal: Int = 0
     var nestedNextPage: Int = 2
     var nestedNextCursor: String? = nil
+
+    /// Effective scheduled release timestamp (epoch seconds): prefers `releaseTime`, falls back to parsing `"预计 YYYY-MM-DD 上线"` from `episodeLabel`.
+    var effectiveReleaseTime: Int {
+        if releaseTime > 0 { return releaseTime }
+        return Self.parseReleaseDateFromLabel(episodeLabel)
+    }
+
+    var isUpcoming: Bool {
+        guard episodes.isEmpty else { return false }
+        let ts = effectiveReleaseTime
+        if ts > Int(Date().timeIntervalSince1970) { return true }
+        return episodeLabel.contains("预约") || episodeLabel.contains("暂未上线")
+    }
+
+    var releaseDateLabel: String? {
+        let ts = effectiveReleaseTime
+        guard ts > 0 else { return nil }
+        let cal = Calendar.current
+        let date = Date(timeIntervalSince1970: TimeInterval(ts))
+        let comps = cal.dateComponents([.year, .month, .day], from: date)
+        let nowYear = cal.component(.year, from: Date())
+        guard let y = comps.year, let m = comps.month, let d = comps.day else { return nil }
+        return y == nowYear ? "预计 \(m) 月 \(d) 日上线" : "预计 \(y) 年 \(m) 月 \(d) 日上线"
+    }
+
+    static func parseReleaseDateFromLabel(_ label: String) -> Int {
+        guard let r = label.range(of: #"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b"#, options: .regularExpression) else { return 0 }
+        let parts = label[r].split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return 0 }
+        var comps = DateComponents()
+        comps.year = parts[0]; comps.month = parts[1]; comps.day = parts[2]; comps.hour = 10; comps.minute = 0
+        guard let d = Calendar.current.date(from: comps) else { return 0 }
+        return Int(d.timeIntervalSince1970)
+    }
 }
 
 /// A celebrity (actor) from a plugin or catalog source. `pluginID` identifies which plugin owns `id`.

@@ -224,6 +224,39 @@ struct DomainRule: Hashable, Codable {
         return wildcard && h.hasSuffix("." + suffix)
     }
     var text: String { wildcard ? "*." + suffix : suffix }
+
+    private static let multiTenantSuffixes: Set<String> = [
+        "github.io", "githubusercontent.com", "pages.dev", "workers.dev",
+        "vercel.app", "netlify.app", "fly.dev", "onrender.com",
+        "web.app", "firebaseapp.com", "jsdelivr.net", "cloudfront.net",
+        "azurewebsites.net", "herokuapp.com"
+    ]
+
+    private static let twoPartPublicSuffixes: Set<String> = [
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+        "co.jp", "ne.jp", "or.jp", "co.kr", "or.kr",
+        "co.uk", "org.uk", "com.hk", "com.tw", "org.tw", "idv.tw",
+        "com.au", "net.au", "com.sg", "com.my"
+    ]
+
+    /// Suggests a `*.<registrableRoot>` wildcard rule for a concrete host (excluding shared multi-tenant suffixes).
+    static func suggestedWildcard(for rawHost: String) -> String? {
+        guard let exact = DomainRule(rawHost), !exact.wildcard else { return nil }
+        let parts = exact.suffix.split(separator: ".").map(String.init)
+        guard parts.count >= 2 else { return nil }
+        let last2 = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+        let root: String
+        if multiTenantSuffixes.contains(last2) {
+            guard parts.count >= 4 else { return nil }
+            root = "\(parts[parts.count - 3]).\(last2)"
+        } else if twoPartPublicSuffixes.contains(last2) {
+            guard parts.count >= 3 else { return nil }
+            root = "\(parts[parts.count - 3]).\(last2)"
+        } else {
+            root = last2
+        }
+        return DomainRule("*." + root)?.text
+    }
 }
 
 struct DomainPolicy: Hashable {
@@ -276,7 +309,6 @@ enum PluginError: LocalizedError, Equatable {
         }
     }
     var code: String { if case .runtime(let c, _) = self { return c }; return "E_INSTALL" }
-    var rawMessage: String { if case .runtime(_, let m) = self { return m }; return errorDescription ?? "" }
 
     static func describe(_ code: String, _ m: String) -> String {
         switch code {
@@ -290,10 +322,7 @@ enum PluginError: LocalizedError, Equatable {
         case "E_NETWORK": "网络错误：\(m)"
         case "E_HTTP": "站点返回错误：\(m)"
         case "E_RATE_LIMIT": "请求太频繁，稍后再试：\(m)"
-        case "E_LOGIN_REQUIRED":
-            m.hasPrefix("http://") || m.hasPrefix("https://")
-                ? "需要登录该站点。点「去登录」完成登录后重试。"
-                : "需要登录：\(m)"
+        case "E_LOGIN_REQUIRED": "需要登录：\(m)"
         default: "\(m) (\(code))"
         }
     }
@@ -306,4 +335,8 @@ enum PluginError: LocalizedError, Equatable {
         let (c, m): (String, String) = { if case .runtime(let c, let m) = self { return (c, m) }; return ("E_INTERNAL", errorDescription ?? "") }()
         return String(decoding: (try? JSONSerialization.data(withJSONObject: ["code": c, "message": m])) ?? Data(), as: UTF8.self)
     }
+}
+
+extension PluginError {
+    var rawMessage: String { if case .runtime(_, let m) = self { return m }; return errorDescription ?? "" }
 }

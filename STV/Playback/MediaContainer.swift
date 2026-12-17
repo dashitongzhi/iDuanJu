@@ -27,7 +27,7 @@ enum MediaContainer: String, Sendable {
         if m.contains("mpegurl") || m == "hls" || m == "m3u8" { return .hls }
         if m.contains("dash+xml") || m == "dash" || m == "mpd" { return .dash }
         if ["video/mp4", "video/quicktime", "video/x-m4v", "mp4"].contains(m) { return .mp4 }
-        if ["flv", "matroska", "webm", "mp2t", "x-msvideo", "rmvb", "x-ms-wmv", "rtmp", "rtsp"].contains(where: { m.contains($0) }) { return .ffmpeg }
+        if ["flv", "matroska", "webm", "mp2t", "mpegts", "x-msvideo", "rmvb", "x-ms-wmv", "rtmp", "rtsp"].contains(where: { m.contains($0) }) || m == "ts" { return .ffmpeg }
         if m.hasPrefix("audio/") { return ["ogg", "opus", "x-ape"].contains(where: { m.contains($0) }) ? .ffmpeg : .audio }
         return .unknown
     }
@@ -50,7 +50,7 @@ enum MediaContainer: String, Sendable {
         // `play.php?url=…/index.m3u8`, `?type=m3u8`
         let q = (url.query ?? "").lowercased()
         if q.contains(".m3u8") || q.contains("type=m3u8") || q.contains("format=m3u8") { return .hls }
-        if q.contains(".mp4") { return .mp4 }
+        if q.contains(".mp4") || q.contains("video_mp4") { return .mp4 }
         if q.contains(".flv") || q.contains("type=flv") { return .ffmpeg }
         return .unknown
     }

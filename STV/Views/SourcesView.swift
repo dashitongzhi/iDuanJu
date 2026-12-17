@@ -11,12 +11,8 @@ struct SourcesView: View {
     @State private var showAdultManage = false
     @State private var bufferMB = BufferSettings.megabytes
     @State private var cacheBytes: Int64 = 0
-    @State private var mediaCacheBytes: Int64 = 0
     @State private var adStrip = HLSAdFilter.enabled
     @State private var engineKind = PlayerEngineSettings.preferred
-    @State private var testingRoutes = false
-    @State private var routeResults: [(name: String, detail: String, ok: Bool)] = []
-    @State private var currentMissAVMirror: String? = nil
     @State private var defaultRate: Double = {
         let saved = UserDefaults.standard.double(forKey: "stv.player.rate")
         let options: [Double] = [0.75, 1.0, 1.25, 1.5, 2.0]
@@ -41,10 +37,6 @@ struct SourcesView: View {
                     DSEmptyState("18+ 片源已锁定", systemImage: "lock.fill", message: "验证后才显示隐藏的片源。", actionTitle: "用 Face ID 解锁") { Task { await gate.unlock() } }
                         .padding(.top, 60)
                 } else {
-                    DSSection("内置常规片源", separatorInset: 58) {
-                        DSRow(title: DramaSource.hongguo.label, icon: "play.rectangle.on.rectangle") { DSStatus(text: "内置", tone: .muted) }
-                        DSRow(title: "包子漫画 · MangaDex", icon: "book.closed") { DSStatus(text: "内置", tone: .muted) }
-                    }
                     DSSection("首页展示与排序", separatorInset: 58) {
                         DSRow("首页来源排序", icon: "arrow.up.arrow.down", subtitle: homeOrderSummary, value: gate.homeOrder.isEmpty ? "默认" : "自定义", chevron: true) {
                             showHomeOrder = true
@@ -52,33 +44,20 @@ struct SourcesView: View {
                         .accessibilityIdentifier("sources.homeOrder")
                         DSToggleRow("显示「频道」标签", isOn: Binding(get: { gate.showChannelsTab }, set: { gate.setShowChannelsTab($0) }), icon: "paperplane")
                         DSToggleRow("显示「漫画」标签", isOn: Binding(get: { gate.showMangaTab }, set: { gate.setShowMangaTab($0) }), icon: "book")
-                        DSToggleRow("显示「小说」标签", isOn: Binding(get: { gate.showNovelTab }, set: { gate.setShowNovelTab($0) }), icon: "text.book.closed")
-                        DSToggleRow("底部导航显示「音乐」", isOn: Binding(get: { gate.showMusicTab }, set: { gate.setShowMusicTab($0) }), icon: "music.note", subtitle: "在底部导航栏显示独立音乐入口")
+                        DSToggleRow("首页显示「小说」", isOn: Binding(get: { gate.showNovelTab }, set: { gate.setShowNovelTab($0) }), icon: "text.book.closed", subtitle: "在首页标签中显示小说入口")
+                        DSToggleRow("底部导航显示「音乐」", isOn: Binding(get: { gate.showMusicTab }, set: { gate.setShowMusicTab($0) }), icon: "music.note", subtitle: "在底部导航栏（平板侧栏）显示独立音乐入口")
                     }
-                    DSSection("内置 18+ 片源", separatorInset: 58) {
-                        DSToggleRow(DramaSource.huangguo.label, isOn: Binding(get: { gate.huangguo }, set: { gate.setHuangguo($0) }), icon: "film.stack",
-                                    subtitle: "18+ · 视频站 / App 源 / AI 站；开启后出现在「首页」「搜索」和 AI剧")
-                            .accessibilityIdentifier("sources.huangguo")
-                        ForEach(Sites.builtinSites) { s in siteRow(s) }
-                        let allBuiltinOn = gate.huangguo && Set(Sites.builtinSites).isSubset(of: gate.enabled)
-                        DSRow(allBuiltinOn ? "全部关闭内置 18+ 片源" : "全部开启内置 18+ 片源",
-                              icon: allBuiltinOn ? "minus.circle" : "checkmark.circle") {
-                            gate.setAllBuiltinAdult(!allBuiltinOn)
-                        }
-                    }
-                    DSSection("扩展插件",
-                              footer: "这里的启用状态与「插件管理」实时同步。",
-                              separatorInset: 58) {
+                    DSSection("插件", separatorInset: 58) {
                         DSLinkRow("插件管理", route: Route.plugins, icon: "puzzlepiece.extension", subtitle: "导入 .idjplugin 插件、订阅与账号登录")
                             .accessibilityIdentifier("sources.plugins")
-                        let adultPlugins = pluginStore.plugins.filter {
-                            !PluginStore.nativeShadowedIDs.contains($0.id) && $0.manifest.adult && [.video, .shortdrama].contains($0.manifest.type)
-                        }
-                        let adultTotal = adultPlugins.count
-                        let adultEnabledCount = adultPlugins.filter(\.enabled).count
-                        if adultTotal > 0 {
+                    }
+                    let adultPlugins = pluginStore.plugins.filter { $0.manifest.adult && [.video, .shortdrama, .live].contains($0.manifest.type) }
+                    let adultTotal = adultPlugins.count
+                    let adultEnabledCount = adultPlugins.filter(\.enabled).count
+                    if adultTotal > 0 {
+                        DSSection("18+ 片源（默认隐藏）", separatorInset: 58) {
                             DSRow(
-                                "管理 18+ 扩展片源",
+                                "管理 18+ 片源",
                                 icon: "lock.shield",
                                 subtitle: "支持搜索过滤与一键全开 / 全停，避免长列表占屏",
                                 value: "已启用 \(adultEnabledCount)/\(adultTotal)",
@@ -86,18 +65,24 @@ struct SourcesView: View {
                             ) {
                                 showAdultManage = true
                             }
+                            if adultEnabledCount > 0 {
+                                DSRow("一键停用全部 18+ 片源", icon: "pause.circle", subtitle: "保留已装插件，仅暂停首页与搜剧展示") {
+                                    pluginStore.setEnabledBatch(Set(adultPlugins.map(\.id)), false)
+                                    message = "已停用全部 \(adultEnabledCount) 个 18+ 片源"
+                                }
+                            }
                         }
                     }
-                    DSSection("频道与漫画（18+ 开关）",
-                              footer: "开启后，已标记为成人的频道与成人漫画插件才会显示；关闭后收藏、观看记录仍保留在本机，只是不再显示。",
+                    DSSection("黄果、频道与漫画（默认隐藏）",
+                              footer: "开启后，已安装的成人插件、频道或漫画源才会出现在「发现」和「搜索」里；关闭后收藏、观看记录仍保留在本机，只是不再显示。",
                               separatorInset: 58) {
+                        DSToggleRow(DramaSource.huangguo.label, isOn: Binding(get: { gate.huangguo }, set: { gate.setHuangguo($0) }), icon: "film.stack")
                         DSToggleRow("成人 Telegram 频道", isOn: Binding(get: { gate.adultChannels }, set: { gate.setAdultChannels($0) }), icon: "paperplane",
                                     subtitle: "你标记为成人的 Telegram 频道；开启后才出现在「频道」")
                             .accessibilityIdentifier("sources.adultChannels")
                         DSToggleRow("成人漫画源", isOn: Binding(get: { gate.adultManga }, set: { gate.setAdultManga($0) }), icon: "book.closed",
-                                    subtitle: "总开关：控制成人漫画插件可见性；单个漫画源启用与账号登录请在「插件管理」设置；插件结果一律过滤未成年人相关标签")
+                                    subtitle: "控制你自行安装的成人漫画插件；插件结果一律过滤未成年人相关标签")
                     }
-                    connections
                     playback
                     danmakuPreferences
                     privacy
@@ -112,65 +97,6 @@ struct SourcesView: View {
         .sheet(isPresented: $showAdultManage) { AdultSourcesManageSheet() }
         .task { if gate.lockEnabled { await gate.unlock() } }
         .task { cacheBytes = await Task.detached { PrefetchStore.shared.totalBytes() }.value }
-        .task { mediaCacheBytes = await Task.detached { CoverStore.diskBytes() + EpisodePlaybackLoader.diskBytes() }.value }
-        .task { currentMissAVMirror = await MissAVSite.shared.currentPicked() }
-    }
-
-    /// Line health: one click probes every enabled source and keeps the fastest working mirror.
-    private var connections: some View {
-        DSSection("连接与线路", footer: "并发测试红果与已开启片源，自动切换延迟最低的可用节点。", separatorInset: 58) {
-            VStack(alignment: .leading, spacing: 12) {
-                DSRowLabel(title: testingRoutes ? "正在测速并优选线路…" : "一键测速并优选线路", icon: "speedometer",
-                           subtitle: "并发测试红果与已开启片源，自动切换延迟最低的可用节点")
-                    .contentShape(Rectangle())
-                    .onTapGesture { Task { await runRouteSpeedTest() } }
-                if !routeResults.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(routeResults.enumerated()), id: \.offset) { _, row in
-                            HStack(spacing: 8) {
-                                Circle().fill(row.ok ? Color.green : Color.orange).frame(width: 6, height: 6)
-                                Text(row.name).font(.caption.weight(.semibold)).foregroundStyle(STVTheme.text)
-                                Spacer()
-                                Text(row.detail).font(.caption2).foregroundStyle(row.ok ? STVTheme.accent : STVTheme.secondary).lineLimit(1)
-                            }
-                        }
-                    }
-                }
-                if gate.isEnabled(.missav) {
-                    Menu {
-                        Button("自动竞速优选") {
-                            Task {
-                                await MissAVSite.shared.reset()
-                                if let picked = try? await MissAVSite.shared.current() {
-                                    currentMissAVMirror = picked
-                                    message = "MissAV 已重置并自动选路：\(URL(string: picked)?.host ?? picked)"
-                                } else {
-                                    currentMissAVMirror = nil
-                                    message = "MissAV 已重置为自动竞速优选"
-                                }
-                            }
-                        }
-                        ForEach(MissAVProvider.mirrors, id: \.self) { m in
-                            let host = URL(string: m)?.host ?? m
-                            Button {
-                                Task {
-                                    await MissAVSite.shared.prefer(m)
-                                    await SiteHTTP.shared.setPreferred(m, for: .missav)
-                                    currentMissAVMirror = m
-                                    message = "MissAV 线路已切换为 \(host)"
-                                }
-                            } label: {
-                                if currentMissAVMirror == m { Label(host, systemImage: "checkmark") }
-                                else { Text(host) }
-                            }
-                        }
-                    } label: {
-                        DSRowLabel(title: "MissAV 线路", icon: "arrow.triangle.branch",
-                                   subtitle: currentMissAVMirror.flatMap { URL(string: $0)?.host } ?? "自动竞速优选（点击切换）")
-                    }
-                }
-            }
-        }
     }
 
     private var playback: some View {
@@ -214,27 +140,18 @@ struct SourcesView: View {
                         subtitle: "去掉 HLS 片源里插播的广告片段（adjump、异域名短片段、AES 片源中的明文短片段、重复片段）；不会整段丢弃正片的分段标记")
                 .accessibilityIdentifier("settings.adstrip")
             VStack(alignment: .leading, spacing: 12) {
-                DSRowLabel(title: "播放内核", icon: "cpu", subtitle: "默认使用系统播放器（原生支持画中画小窗、功耗更低）；如需播放杜比视界/HDR10/DTS/TrueHD 或内置 ASS 字幕，可切换为 MPVKit（暂不支持画中画）")
+                DSRowLabel(title: "播放内核", icon: "cpu", subtitle: "自动模式按片源格式智能选核并自动回退；选择系统播放器（原生画中画、低功耗）或 MPVKit（杜比视界/HDR10/DTS/TrueHD/ASS）后将严格锁定该内核，不会自动切核")
                 SegmentedTabs(items: Array(PlayerEngineKind.allCases), selection: Binding(get: { engineKind }, set: { engineKind = $0; PlayerEngineSettings.preferred = $0 }),
                               label: { $0.label }, idPrefix: "settings.engine")
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("settings.engine")
             }
             .dsRow(vertical: 14)
-            DSRow("清空预缓冲缓存", icon: "externaldrive.badge.xmark", subtitle: "上限 2GB（空间紧张时自动缩档）", value: ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)) {
+            DSRow("清空预缓冲缓存", icon: "externaldrive.badge.xmark", subtitle: "上限 2GB", value: ByteCountFormatter.string(fromByteCount: cacheBytes, countStyle: .file)) {
                 Task {
                     PrefetchStore.shared.clearAll()
                     cacheBytes = await Task.detached { PrefetchStore.shared.totalBytes() }.value
                     message = "已清空预缓冲缓存"
-                }
-            }
-            DSRow("清空封面与短剧缓存", icon: "photo.on.rectangle.angled", subtitle: "封面上限 300MB · 短剧保留最近 12 集",
-                  value: ByteCountFormatter.string(fromByteCount: mediaCacheBytes, countStyle: .file)) {
-                Task {
-                    await CoverStore.shared.clear()
-                    EpisodePlaybackLoader.clearAll()
-                    mediaCacheBytes = await Task.detached { CoverStore.diskBytes() + EpisodePlaybackLoader.diskBytes() }.value
-                    message = "已清空封面与短剧缓存"
                 }
             }
         }
@@ -342,116 +259,9 @@ struct SourcesView: View {
         }
     }
 
-    private func runRouteSpeedTest() async {
-        testingRoutes = true
-        defer { testingRoutes = false }
-        await SiteHTTP.shared.resetTransientFailures()
-
-        let checkMissAV = gate.isEnabled(.missav)
-        let checkJable = gate.isEnabled(.jable)
-        let checkHuangguo = gate.huangguo
-        var collected: [(Int, (name: String, detail: String, ok: Bool))] = []
-
-        await withTaskGroup(of: (Int, (name: String, detail: String, ok: Bool)).self) { g in
-            g.addTask {
-                let start = ContinuousClock.now
-                var req = URLRequest(url: URL(string: "https://api5-normal-sinfonlinec.fqnovel.com/")!, timeoutInterval: 5)
-                req.httpMethod = "HEAD"
-                do {
-                    _ = try await URLSession.shared.data(for: req)
-                    return (0, ("红果短剧", "直连可达 · \(Self.elapsedMs(since: start))ms", true))
-                } catch {
-                    return (0, ("红果短剧", error.localizedDescription, false))
-                }
-            }
-            if checkMissAV {
-                g.addTask {
-                    let rows = await MissAVSite.shared.benchmarkAll(timeout: 5)
-                    let okRows = rows.filter { $0.status == "OK" }
-                    if let best = okRows.min(by: { ($0.ms ?? .max) < ($1.ms ?? .max) }) {
-                        await MainActor.run { currentMissAVMirror = best.mirror }
-                        let host = URL(string: best.mirror)?.host ?? best.mirror
-                        return (1, ("MissAV", "最优 \(host) · \(best.ms ?? 0)ms（可用 \(okRows.count)/\(rows.count)）", true))
-                    }
-                    let cf = rows.contains { $0.status.hasPrefix("Cloudflare") }
-                    return (1, ("MissAV", cf ? "需 Cloudflare 验证（\(okRows.count)/\(rows.count)）" : "全部镜像不可达", false))
-                }
-            }
-            if checkJable {
-                g.addTask {
-                    let res = await Self.probeFastestMirror(
-                        mirrors: JableProvider.mirrors,
-                        path: "/latest-updates/",
-                        headers: ["User-Agent": DramaSource.jable.userAgent]
-                    )
-                    if let res {
-                        await SiteHTTP.shared.setPreferred(res.mirror, for: .jable)
-                        let host = URL(string: res.mirror)?.host ?? res.mirror
-                        return (2, ("Jable", "最优 \(host) · \(res.ms)ms", true))
-                    }
-                    return (2, ("Jable", "镜像不可达或需验证", false))
-                }
-            }
-            if checkHuangguo {
-                g.addTask {
-                    let cands = Array(HuangguoClient.mirrorCandidates().prefix(4))
-                    let res = await Self.probeFastestMirror(
-                        mirrors: cands,
-                        path: "/api/videos/category/ai-duanju?sort=hot&page=1&size=1",
-                        headers: ["User-Agent": HuangguoClient.userAgent],
-                        validate: { status, body in HuangguoClient.isAICatalogResponse(status: status, data: Data(body.utf8)) }
-                    )
-                    if let res {
-                        UserDefaults.standard.set(res.mirror, forKey: HuangguoClient.baseKey)
-                        let host = URL(string: res.mirror)?.host ?? res.mirror
-                        return (3, ("黄果 AI 站", "最优 \(host) · \(res.ms)ms", true))
-                    }
-                    return (3, ("黄果 AI 站", "当前候选镜像不可用", false))
-                }
-            }
-            for await item in g { collected.append(item) }
-        }
-        routeResults = collected.sorted { $0.0 < $1.0 }.map(\.1)
-        message = "测速完成，已自动优选可用线路"
-    }
-
-    private static func elapsedMs(since start: ContinuousClock.Instant) -> Int {
-        let dur = start.duration(to: .now)
-        return max(1, Int(dur.components.seconds) * 1000 + Int(dur.components.attoseconds / 1_000_000_000_000_000))
-    }
-
-    private static func probeFastestMirror(
-        mirrors: [String],
-        path: String,
-        headers: [String: String],
-        validate: (@Sendable (Int, String) -> Bool)? = nil
-    ) async -> (mirror: String, ms: Int)? {
-        await withTaskGroup(of: (mirror: String, ms: Int)?.self) { g in
-            for m in mirrors {
-                g.addTask {
-                    let start = ContinuousClock.now
-                    guard let (body, status, hdrs) = try? await SiteHTTP.shared.raw(m + path, referer: m + "/", headers: headers, timeout: 5) else { return nil }
-                    guard (200..<300).contains(status), !SiteHTTP.looksLikeChallenge(status: status, headers: hdrs, body: body) else { return nil }
-                    if let validate, !validate(status, body) { return nil }
-                    return (m, elapsedMs(since: start))
-                }
-            }
-            var best: (mirror: String, ms: Int)?
-            for await item in g {
-                guard let item else { continue }
-                if best == nil || item.ms < best!.ms { best = item }
-            }
-            return best
-        }
-    }
-
     static func rootDomain(_ s: DramaSource) -> String {
         let parts = s.siteHost.split(separator: ".")
         return parts.count >= 2 ? parts.suffix(2).joined(separator: ".") : s.siteHost
-    }
-
-    private func siteRow(_ s: DramaSource) -> some View {
-        DSToggleRow(s.label, isOn: Binding(get: { gate.isEnabled(s) }, set: { gate.set(s, on: $0) }), icon: "globe", subtitle: Self.note(s))
     }
 
     fileprivate struct HomeSourceOrderSheet: View {
@@ -499,12 +309,11 @@ struct SourcesView: View {
 
     fileprivate struct AdultSourcesManageSheet: View {
         @Environment(\.dismiss) private var dismiss
-        @ObservedObject private var gate = SourceGate.shared
         @ObservedObject private var pluginStore = PluginStore.shared
         @State private var query = ""
 
         private var adultPlugins: [InstalledPlugin] {
-            let all = pluginStore.plugins.filter { $0.manifest.adult && [.video, .shortdrama].contains($0.manifest.type) }
+            let all = pluginStore.plugins.filter { $0.manifest.adult && [.video, .shortdrama, .live].contains($0.manifest.type) }
             let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !q.isEmpty else { return all }
             return all.filter { $0.manifest.name.localizedCaseInsensitiveContains(q) || $0.id.localizedCaseInsensitiveContains(q) }
@@ -555,7 +364,7 @@ struct SourcesView: View {
     static func note(_ s: DramaSource) -> String {
         switch s {
         case .jable: "HLS 直连 · 镜像 jable.tv / fs1.app"
-        case .missav: "HLS 多画质 · 原站优先 + 6 镜像并发竞速"
+        case .missav: "HLS 1080P/720P/480P/360P · 5 个镜像自动探测（.fans/.media 免验证）"
         case .hanime1: "MP4 直链（带签名）· 常需 Cloudflare 验证"
         case .supjav: "多线路（FST/VOE/TV/ST…，不含 LUC）· HLS 经本机代理去伪装头"
         case .eporner: "官方公开 API · HLS + MP4 多画质 · 大陆直连可达"

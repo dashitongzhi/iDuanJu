@@ -11,8 +11,18 @@ enum DS {
     static let select = Animation.spring(response: 0.32, dampingFraction: 0.86)
     static let panel = Animation.spring(response: 0.42, dampingFraction: 0.88)
     static let press = Animation.spring(response: 0.22, dampingFraction: 0.8)
-    /// Reduce Motion: cross-fade instead of springs.
-    static func motion(_ a: Animation, reduce: Bool) -> Animation { reduce ? .easeOut(duration: 0.18) : a }
+    /// Continuity curves: fast-start, slow-settle cubic-bezier(0.32, 0.72, 0, 1).
+    static let continuityExpand = Animation.timingCurve(0.32, 0.72, 0, 1, duration: 0.50)
+    static let continuityDrawer = Animation.timingCurve(0.32, 0.72, 0, 1, duration: 0.38)
+    static let continuityCapsule = Animation.timingCurve(0.32, 0.72, 0, 1, duration: 0.42)
+    /// Item stagger interval (25ms) for menus and drawers.
+    static let continuityStagger: Double = 0.025
+    /// Reduce Motion: opacity-only 150ms fade instead of springs or displacement.
+    static func motion(_ a: Animation, reduce: Bool) -> Animation { reduce ? .easeOut(duration: 0.15) : a }
+    /// Reduce Motion geometry guard: returns `nil` under Reduce Motion so layout/offset/scale snap without interpolation.
+    static func geometryMotion(_ a: Animation, reduce: Bool) -> Animation? { reduce ? nil : a }
+    /// Reduce Motion transition fallback: opacity-only fade without slide/scale.
+    static func transition(_ standard: AnyTransition, reduce: Bool) -> AnyTransition { reduce ? .opacity : standard }
 
     @MainActor private static let selectionHaptic = UISelectionFeedbackGenerator()
     /// Haptic tick for a meaningful selection (segment, tab, switch, reader theme). Never on plain navigation.
@@ -88,6 +98,7 @@ private struct DSCardGround: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.onGlass) private var onGlass
+    @Environment(\.appVisualTheme) private var visualTheme
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         content.background {
@@ -102,10 +113,17 @@ private struct DSCardGround: ViewModifier {
                 shape.fill(STVTheme.card)
             }
             if !onGlass || contrast == .increased {
-                shape.strokeBorder(
-                    contrast == .increased ? STVTheme.secondary.opacity(0.5) : STVTheme.cardBorder,
-                    style: StrokeStyle(lineWidth: 1.15, lineCap: .round, dash: [6, 4])
-                )
+                if visualTheme == .liquidGlass {
+                    shape.strokeBorder(
+                        contrast == .increased ? STVTheme.secondary.opacity(0.5) : STVTheme.cardBorder,
+                        lineWidth: 0.8
+                    )
+                } else {
+                    shape.strokeBorder(
+                        contrast == .increased ? STVTheme.secondary.opacity(0.5) : STVTheme.cardBorder,
+                        style: StrokeStyle(lineWidth: 1.05, lineCap: .round, dash: [6, 4])
+                    )
+                }
             }
         }
     }
@@ -155,15 +173,19 @@ private struct DSAmbient: ViewModifier {
     let cool: Bool
     let visible: Bool
     @Environment(\.railLeadingInset) private var railInset
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appVisualTheme) private var visualTheme
     func body(content: Content) -> some View {
         content
             .background(alignment: .top) {
-                AmbientGlow(cool: cool)
-                    .opacity(visible ? 1 : 0)
-                    .animation(.easeOut(duration: 0.25), value: visible)
-                    .padding(.leading, -railInset)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
+                if visualTheme != .liquidGlass {
+                    AmbientGlow(cool: cool)
+                        .opacity(visible ? 1 : 0)
+                        .animation(DS.motion(.easeOut(duration: 0.25), reduce: reduceMotion), value: visible)
+                        .padding(.leading, -railInset)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
             }
             .background {
                 STVTheme.bg
@@ -201,11 +223,12 @@ struct UnderlineTabs<T: Hashable>: View {
     var small = false
     var idPrefix = "tabs"
     @Namespace private var ns
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         HStack(alignment: .lastTextBaseline, spacing: small ? 24 : 22) {
             ForEach(items, id: \.self) { it in
                 let on = it == selection
-                Button { if !on { DS.tick(); withAnimation(DS.select) { selection = it } } } label: {
+                Button { if !on { DS.tick(); withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { selection = it } } } label: {
                     UnderlineTabLabel(title: label(it), on: on, small: small, ns: ns)
                 }
                 .buttonStyle(.plain)
@@ -224,6 +247,7 @@ struct UnderlineTabLabel: View {
     var ink: Color = STVTheme.text
     var inkOff: Color = STVTheme.secondary
     let ns: Namespace.ID
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var drawn: CGFloat = 1
     var body: some View {
         let activeSize: CGFloat = small ? 18 : 24
@@ -247,7 +271,7 @@ struct UnderlineTabLabel: View {
                     .foregroundStyle(ink)
                     .lineLimit(1)
                     .fixedSize()
-                    .scaleEffect(on ? 1 : idleSize / activeSize, anchor: anchor)
+                    .scaleEffect((on || reduceMotion) ? 1 : idleSize / activeSize, anchor: anchor)
                     .opacity(on ? 1 : 0)
             }
             .overlay(alignment: align) {
@@ -256,7 +280,7 @@ struct UnderlineTabLabel: View {
                     .foregroundStyle(inkOff)
                     .lineLimit(1)
                     .fixedSize()
-                    .scaleEffect(on ? activeSize / idleSize : 1, anchor: anchor)
+                    .scaleEffect((on && !reduceMotion) ? activeSize / idleSize : 1, anchor: anchor)
                     .opacity(on ? 0 : 1)
             }
             .accessibilityLabel(title)
@@ -283,8 +307,12 @@ struct UnderlineTabLabel: View {
             .contentShape(Rectangle())
             .compatOnChange(of: on) { active in
                 guard active else { drawn = 1; return }
-                drawn = 0
-                withAnimation(.easeOut(duration: 0.46)) { drawn = 1 }
+                if reduceMotion {
+                    drawn = 1
+                } else {
+                    drawn = 0
+                    withAnimation(DS.motion(.easeOut(duration: 0.46), reduce: reduceMotion)) { drawn = 1 }
+                }
             }
     }
 }
@@ -301,6 +329,9 @@ struct SegmentedTabs<T: Hashable>: View {
     @Environment(\.onGlass) private var onGlass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.appVisualTheme) private var visualTheme
+    @State private var capsuleStretching = false
+    @State private var stretchToken = 0
 
     private var index: Int { items.firstIndex(of: selection) ?? 0 }
 
@@ -311,11 +342,12 @@ struct SegmentedTabs<T: Hashable>: View {
                 Button {
                     guard !on else { return }
                     DS.tick()
-                    withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { selection = it }
+                    withAnimation(DS.motion(DS.continuityCapsule, reduce: reduceMotion)) { selection = it }
+                    triggerCapsuleStretch()
                 } label: {
                     Text(label(it))
                         .font(.system(size: 13.5, weight: on ? .bold : .medium))
-                        .foregroundStyle(on ? STVTheme.bg : STVTheme.secondary)
+                        .foregroundStyle(on ? STVTheme.text : STVTheme.secondary)
                         .lineLimit(1).minimumScaleFactor(0.75)
                         .padding(.horizontal, 6)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -330,22 +362,46 @@ struct SegmentedTabs<T: Hashable>: View {
         .padding(3.5)
         .frame(height: 40)
         .background(STVTheme.glass, in: Capsule())
-        .overlay(
-            Capsule().strokeBorder(
-                contrast == .increased ? STVTheme.secondary.opacity(0.5) : STVTheme.glassBorder,
-                style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [5, 3.5])
-            )
-        )
+        .overlay {
+            let rim = contrast == .increased ? STVTheme.secondary.opacity(0.5) : STVTheme.glassBorder
+            if visualTheme == .liquidGlass {
+                Capsule().strokeBorder(rim, lineWidth: 0.8)
+            } else {
+                Capsule().strokeBorder(rim, style: StrokeStyle(lineWidth: 0.95, lineCap: .round, dash: [5, 3.5]))
+            }
+        }
+    }
+
+    private func triggerCapsuleStretch() {
+        guard !reduceMotion else { return }
+        stretchToken &+= 1
+        let token = stretchToken
+        withAnimation(.easeOut(duration: 0.14)) { capsuleStretching = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
+            guard stretchToken == token else { return }
+            withAnimation(DS.continuityCapsule) { capsuleStretching = false }
+        }
     }
 
     private var thumb: some View {
         GeometryReader { g in
             let w = g.size.width / CGFloat(max(items.count, 1))
             Capsule()
-                .fill(STVTheme.text)
-                .shadow(color: STVTheme.shadowThumb, radius: 3, y: 1.5)
+                .fill(STVTheme.thumb)
+                .overlay(
+                    Capsule().strokeBorder(
+                        visualTheme == .liquidGlass ? Color.white.opacity(0.28) : STVTheme.hairline,
+                        lineWidth: 0.7
+                    )
+                )
+                .shadow(color: STVTheme.shadowThumb, radius: 4, y: 1.5)
+                .scaleEffect(
+                    x: (capsuleStretching && !reduceMotion) ? 1.12 : 1.0,
+                    y: (capsuleStretching && !reduceMotion) ? 0.85 : 1.0
+                )
                 .frame(width: w)
                 .offset(x: w * CGFloat(index))
+                .transaction { if reduceMotion { $0.animation = nil } }
         }
         .allowsHitTesting(false)
     }
@@ -375,31 +431,38 @@ private struct ToneChipBody<L: View>: View {
     @Environment(\.isEnabled) private var enabled
     @Environment(\.onGlass) private var onGlass
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appVisualTheme) private var visualTheme
 
     private var fill: Color {
-        on ? STVTheme.text : (pressed ? STVTheme.glassBorder : STVTheme.glass)
+        if on { return neutral ? STVTheme.thumb : STVTheme.accentSoft }
+        return pressed ? STVTheme.glassBorder : STVTheme.glass
+    }
+    private var fg: Color {
+        if on { return neutral ? STVTheme.text : STVTheme.accent }
+        return pressed ? STVTheme.text : STVTheme.secondary
     }
     private var rim: Color {
-        if on { return neutral ? .clear : STVTheme.accent.opacity(0.55) }
+        if on { return neutral ? STVTheme.cardBorder : STVTheme.accentLine }
         return contrast == .increased ? STVTheme.secondary.opacity(0.5) : STVTheme.hairline
     }
 
     var body: some View {
         label
             .dsFont(small ? 12.5 : 13.5, on ? .bold : .medium, relativeTo: .subheadline)
-            .foregroundStyle(on ? STVTheme.bg : (pressed ? STVTheme.text : STVTheme.secondary))
+            .foregroundStyle(fg)
             .lineLimit(1)
             .padding(.horizontal, small ? 12 : 14)
             .frame(minHeight: small ? 28 : 32)
-            .modifier(Ground(glass: floating && !onGlass && !on, on: on, neutral: neutral, fill: fill, rim: rim))
+            .modifier(Ground(glass: floating && !onGlass && (!on || visualTheme == .liquidGlass), on: on, neutral: neutral, doodle: visualTheme == .doodle, fill: fill, rim: rim))
             .contentShape(Capsule())
-            .scaleEffect(pressed ? 0.96 : 1)
+            .scaleEffect((pressed && !reduceMotion) ? 0.96 : 1)
             .opacity(enabled ? 1 : 0.38)
-            .animation(DS.press, value: pressed)
+            .animation(DS.motion(DS.press, reduce: reduceMotion), value: pressed)
     }
 
     private struct Ground: ViewModifier {
-        let glass: Bool, on: Bool, neutral: Bool
+        let glass: Bool, on: Bool, neutral: Bool, doodle: Bool
         let fill: Color, rim: Color
         func body(content: Content) -> some View {
             if glass {
@@ -407,10 +470,10 @@ private struct ToneChipBody<L: View>: View {
             } else {
                 content.background {
                     Capsule().fill(on && neutral ? AnyShapeStyle(fill.shadow(.drop(color: STVTheme.shadowThumb, radius: 3, y: 1.5))) : AnyShapeStyle(fill))
-                    if on {
-                        Capsule().strokeBorder(rim, lineWidth: 1.0)
+                    if on || !doodle {
+                        Capsule().strokeBorder(rim, lineWidth: on ? 1.0 : 0.8)
                     } else {
-                        Capsule().strokeBorder(rim, style: StrokeStyle(lineWidth: 1.0, lineCap: .round, dash: [4.5, 3.5]))
+                        Capsule().strokeBorder(rim, style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [4.5, 3.5]))
                     }
                 }
             }
@@ -441,13 +504,14 @@ struct ChipRow<T: Hashable>: View {
     var small = false
     var leading: CGFloat = 16
     var idPrefix = "chip"
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 // Lazy: a dimension can carry 40+ options and several rows sit in one panel.
                 LazyHStack(spacing: 8) {
                     ForEach(items, id: \.self) { it in
-                        Button { DS.tick(); withAnimation(DS.select) { selection = it } } label: { Text(label(it)) }
+                        Button { DS.tick(); withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { selection = it } } label: { Text(label(it)) }
                             .buttonStyle(ToneChipStyle(on: it == selection, neutral: neutral(it), small: small))
                             .id(it)
                             .accessibilityIdentifier("\(idPrefix).\(label(it))")
@@ -462,7 +526,7 @@ struct ChipRow<T: Hashable>: View {
             .compatScrollBounceBasedOnSize(axes: .horizontal)
             .mask { if fade { FadeMask() } else { Color.black } }
             .padding(.vertical, -6)
-            .compatOnChange(of: selection) { it in withAnimation(DS.select) { proxy.scrollTo(it, anchor: .center) } }
+            .compatOnChange(of: selection) { it in withAnimation(DS.motion(DS.select, reduce: reduceMotion)) { proxy.scrollTo(it, anchor: .center) } }
         }
     }
 }
@@ -504,6 +568,7 @@ struct CapsuleLabel: View {
     var icon: String? = nil
     var trailingIcon: String? = nil
     @Environment(\.onGlass) private var onGlass
+    @Environment(\.appVisualTheme) private var visualTheme
     var body: some View {
         let label = HStack(spacing: 6) {
             if let icon { Image(systemName: icon).font(.system(size: 13, weight: .semibold)).foregroundStyle(STVTheme.secondary) }
@@ -517,7 +582,7 @@ struct CapsuleLabel: View {
                 .background(Capsule().fill(STVTheme.glass))
                 .overlay(Capsule().strokeBorder(STVTheme.hairline, style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [5, 3.5])))
         } else {
-            label.background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+            label.ymControlSurface(Capsule(style: .continuous), floating: true)
         }
     }
 }
@@ -573,27 +638,29 @@ struct PillButtonPlain: View {
 /// Scales to 0.97 while pressed (spec "按下").
 struct PressScale: ButtonStyle {
     var scale: CGFloat = 0.96
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? scale : 1)
+            .scaleEffect((configuration.isPressed && !reduceMotion) ? scale : 1)
             .opacity(configuration.isPressed ? 0.85 : 1)
-            .animation(DS.press, value: configuration.isPressed)
+            .animation(DS.motion(DS.press, reduce: reduceMotion), value: configuration.isPressed)
     }
 }
 
 /// Press feedback for buttons whose label is interactive Liquid Glass. The system material already lights up and stretches
 /// under the finger on iOS 26; fading or squeezing it hard on top of that would flatten the glass.
 struct GlassPress: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         if #available(iOS 26.0, *) {
             configuration.label
-                .scaleEffect(configuration.isPressed ? 0.98 : 1)
-                .animation(DS.press, value: configuration.isPressed)
+                .scaleEffect((configuration.isPressed && !reduceMotion) ? 0.98 : 1)
+                .animation(DS.motion(DS.press, reduce: reduceMotion), value: configuration.isPressed)
         } else {
             configuration.label
-                .scaleEffect(configuration.isPressed ? 0.95 : 1)
+                .scaleEffect((configuration.isPressed && !reduceMotion) ? 0.95 : 1)
                 .opacity(configuration.isPressed ? 0.85 : 1)
-                .animation(DS.press, value: configuration.isPressed)
+                .animation(DS.motion(DS.press, reduce: reduceMotion), value: configuration.isPressed)
         }
     }
 }
@@ -693,6 +760,7 @@ struct DSBarLabel: View {
     var systemName: String? = nil
     var tint: Color? = nil
     @Environment(\.onGlass) private var onGlass
+    @Environment(\.appVisualTheme) private var visualTheme
     var body: some View {
         let label = Group {
             if let systemName { Image(systemName: systemName).font(.system(size: 16, weight: .semibold)) }
@@ -705,9 +773,15 @@ struct DSBarLabel: View {
         if onGlass {
             label
                 .background(Capsule().fill(STVTheme.glass))
-                .overlay(Capsule().strokeBorder(STVTheme.hairline, style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [5, 3.5])))
+                .overlay {
+                    if systemName != nil {
+                        Capsule().strokeBorder(STVTheme.hairline, lineWidth: 0.8)
+                    } else {
+                        Capsule().strokeBorder(STVTheme.hairline, style: StrokeStyle(lineWidth: 0.9, lineCap: .round, dash: [5, 3.5]))
+                    }
+                }
         } else {
-            label.background(YMControlSurface(shape: Capsule(style: .continuous), floating: true))
+            label.ymControlSurface(Capsule(style: .continuous), floating: true)
         }
     }
 }
@@ -719,7 +793,7 @@ private struct DSNavigation<T: View>: ViewModifier {
     @Environment(\.dismiss) private var dismiss
     func body(content: Content) -> some View {
         content
-            .liquidTopBar {
+            .liquidTopBar(collapsible: false) {
                 DSNavBar(title: title) {
                     DSBackButton { if let back { back() } else { dismiss() } }
                 } trailing: { trailing() }
@@ -856,6 +930,7 @@ struct DSProgressBar: View {
     var height: CGFloat = 3
     var track: Color = STVTheme.glassBorder
     var tint: Color = STVTheme.accent
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         Capsule().fill(track)
             .overlay(alignment: .leading) {
@@ -863,7 +938,7 @@ struct DSProgressBar: View {
             }
             .clipShape(Capsule())
             .frame(height: height)
-            .animation(.easeOut(duration: 0.3), value: value)
+            .animation(DS.motion(.easeOut(duration: 0.3), reduce: reduceMotion), value: value)
             .accessibilityElement()
             .accessibilityValue("\(Int((min(max(value.isFinite ? value : 0, 0), 1) * 100).rounded()))%")
     }
@@ -986,7 +1061,7 @@ struct PosterCellView: View {
     var body: some View {
         NavigationLink(value: Route.series(series)) {
             VStack(alignment: .leading, spacing: 0) {
-                PosterArt(series: series, rank: rank).zoomSource(series.id, ns)
+                PosterArt(series: series, rank: rank).continuityZoomSource(series.id, in: ns)
                 Text(series.title).font(.system(size: 14, weight: .semibold)).foregroundStyle(STVTheme.text).lineLimit(1)
                     .padding(.top, 7)
                 let sub = subtitle ?? DS.heat(series)
@@ -1012,7 +1087,7 @@ struct RankListRow: View {
                 Text("\(rank)").font(.system(size: 20, weight: .heavy)).italic()
                     .foregroundStyle(STVTheme.rankColor(rank)).frame(width: 26)
                     .minimumScaleFactor(0.6).lineLimit(1)
-                CoverView(url: series.cover, corner: 9, maxPixelSize: CoverPixels.thumb).frame(width: 62, height: 84).zoomSource(series.id, ns)
+                CoverView(url: series.cover, corner: 9, maxPixelSize: CoverPixels.thumb).frame(width: 62, height: 84).continuityZoomSource(series.id, in: ns)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(series.title).font(.system(size: 16, weight: .semibold)).foregroundStyle(STVTheme.text).lineLimit(1)
                     let tags = Array((series.tags + (series.isNew ? ["新剧"] : [])).prefix(3))
@@ -1043,4 +1118,48 @@ struct RankListRow: View {
 /// Hairline separator (`+ .row { border-top }`).
 struct Hairline: View {
     var body: some View { STVTheme.hairline.frame(height: 1) }
+}
+
+// MARK: - Continuity Zoom Transition Helpers (iOS 18+ with iOS 16-17 & Reduce Motion fallback)
+
+private struct ContinuityZoomSourceModifier: ViewModifier {
+    let id: String
+    let namespace: Namespace.ID?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *), let namespace, !reduceMotion {
+            content.matchedTransitionSource(id: id, in: namespace)
+        } else {
+            content
+        }
+    }
+}
+
+private struct ContinuityZoomDestinationModifier: ViewModifier {
+    let id: String
+    let namespace: Namespace.ID?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *), let namespace, !reduceMotion {
+            content.navigationTransition(.zoom(sourceID: id, in: namespace))
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    /// Marks a poster or actor card as a continuity zoom source on iOS 18+, gracefully falling back on iOS 16–17 and under Reduce Motion.
+    func continuityZoomSource(_ id: String, in namespace: Namespace.ID?) -> some View {
+        modifier(ContinuityZoomSourceModifier(id: id, namespace: namespace))
+    }
+
+    /// Binds a detail destination to its zoom source on iOS 18+, gracefully falling back on iOS 16–17 and under Reduce Motion.
+    func continuityZoomDestination(_ id: String, in namespace: Namespace.ID?) -> some View {
+        modifier(ContinuityZoomDestinationModifier(id: id, namespace: namespace))
+    }
 }

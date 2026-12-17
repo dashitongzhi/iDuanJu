@@ -5,34 +5,19 @@ import Foundation
 /// on our side instead: the loopback proxy (`LocalHLSProxy`) serves HLS segments / MP4 ranges from a disk
 /// cache and a per-stream prefetcher fills that cache ahead of the playhead until the configured bytes.
 enum BufferSettings {
-    static let options = [0, 200, 500, 750, 1000]
+    static let options = [0, 128, 256, 500, 1000]
     static let key = "stv.buffer.longVideoMB"
-    /// Long-video sources default to 500 MB. 短剧 keep the existing 3–4 episode warm-up instead.
+    /// Long-video sources default to 128 MB to keep radio / thermal draw moderate. 短剧 keep local next-episode warm-up.
     static var megabytes: Int {
-        get { UserDefaults.standard.object(forKey: key) as? Int ?? 500 }
+        get { UserDefaults.standard.object(forKey: key) as? Int ?? 128 }
         set { UserDefaults.standard.set(newValue, forKey: key) }
     }
-    static func effectiveBudget(configuredMB: Int, freeBytes: Int64) -> Int {
-        guard configuredMB > 0, freeBytes >= lowStorage else { return 0 }
-        let headroom = freeBytes - lowStorage
-        let maxBySpace = max(64 * 1_048_576, Int(min(Int64(Int.max), headroom / 4)))
-        return min(configuredMB * 1_048_576, maxBySpace)
-    }
-
-    static func effectiveCacheCap(freeBytes: Int64) -> Int64 {
-        guard freeBytes >= lowStorage else { return 0 }
-        let headroom = freeBytes - lowStorage
-        return min(cacheCap, max(256 * 1_048_576, headroom / 2))
-    }
-
-    static func budget(for source: DramaSource) -> Int {
-        source.isLongVideo ? effectiveBudget(configuredMB: megabytes, freeBytes: PrefetchStore.recentFreeSpace()) : 0
-    }
+    static func budget(for source: DramaSource) -> Int { (source.isLongVideo && !source.isLivePlugin) ? megabytes * 1_048_576 : 0 }
     static func label(_ mb: Int) -> String { mb == 0 ? "关" : "\(mb)MB" }
     /// Total on-disk cap across streams (LRU), and the free-space floor below which we stop and purge.
     static let cacheCap: Int64 = 2 * 1_073_741_824
     static let lowStorage: Int64 = 1_073_741_824
-    static let concurrency = 4
+    static let concurrency = 2
     static let mp4Chunk = 2 * 1_048_576
 }
 
@@ -311,7 +296,7 @@ final class Prefetcher: @unchecked Sendable {
         guard let open, unit.range == nil else { return nil }
         lock.lock()
         if stopped { lock.unlock(); return nil }
-        if let f = feeds[unit.key] { lock.unlock(); return f }
+        if let f = feeds[unit.key], !f.hasFailed { lock.unlock(); return f }
         let feed = open(unit, headers)
         feeds[unit.key] = feed
         let i = index[unit.key]
@@ -345,49 +330,16 @@ final class Prefetcher: @unchecked Sendable {
     /// Serve a unit: cache → in-flight download → fresh download (stored either way).
     func data(for key: String, fallback: PrefetchUnit) async throws -> Data {
         if let d = cached(key) { return d }
-        // One download per unit: a caller that arrives before the prefetcher started this unit
-        // joins (and starts) that unit's download instead of fetching the same bytes twice.
-        var runningTask: Task<Data, Error>?
         lock.lock()
-        if let i = index[key] {
-            if let existing = inFlight[i] {
-                runningTask = existing
-            } else if !stopped {
-                runningTask = enqueueLocked(index: i, unit: units.indices.contains(i) ? units[i] : fallback)
-            }
-        }
+        let i = index[key]
+        let running = i.flatMap { inFlight[$0] }
         lock.unlock()
-        if let runningTask {
-            return try await runningTask.value
-        }
+        if let running, let d = try? await running.value { return d }
         let d = try await fetch(fallback, headers)
         store.put(token, key, d)
-        lock.lock(); if let i = index[key] { sizes[i] = d.count }; lock.unlock()
+        lock.lock(); if let i { sizes[i] = d.count }; lock.unlock()
         pump()
         return d
-    }
-
-    private func enqueueLocked(index i: Int, unit u: PrefetchUnit) -> Task<Data, Error> {
-        let token = self.token, store = self.store, fetch = self.fetch, headers = self.headers
-        let task = Task { [weak self] in
-            var ok = false
-            defer { self?.finish(i, ok: ok) }
-            if let d = store.get(token, u.key) { self?.record(i, d.count); ok = true; return d }
-            let d: Data
-            if let feed = self?.follow(u) {
-                d = try await feed.data()      // `follow` stores it
-                try Task.checkCancellation()
-            } else {
-                d = try await fetch(u, headers)
-                try Task.checkCancellation()
-                store.put(token, u.key, d)
-            }
-            self?.record(i, d.count)
-            ok = true
-            return d
-        }
-        inFlight[i] = task
-        return task
     }
 
     private func pump() {
@@ -403,7 +355,25 @@ final class Prefetcher: @unchecked Sendable {
                                          budget: budget, concurrency: BufferSettings.concurrency, estimate: estimate,
                                          skip: Set(failures.filter { $0.value >= 2 }.keys))
         for i in picks {
-            _ = enqueueLocked(index: i, unit: units[i])
+            let u = units[i]
+            let token = self.token, store = self.store, fetch = self.fetch, headers = self.headers
+            inFlight[i] = Task { [weak self] in
+                var ok = false
+                defer { self?.finish(i, ok: ok) }
+                if let d = store.get(token, u.key) { self?.record(i, d.count); ok = true; return d }
+                let d: Data
+                if let feed = self?.follow(u) {
+                    d = try await feed.data()      // `follow` stores it
+                    try Task.checkCancellation()
+                } else {
+                    d = try await fetch(u, headers)
+                    try Task.checkCancellation()
+                    store.put(token, u.key, d)
+                }
+                self?.record(i, d.count)
+                ok = true
+                return d
+            }
         }
         lock.unlock()
     }
@@ -416,7 +386,7 @@ final class Prefetcher: @unchecked Sendable {
         inFlight[i] = nil
         if !ok && !cancelled { failures[i, default: 0] += 1 }
         lock.unlock()
-        store.trimIfDue(to: BufferSettings.effectiveCacheCap(freeBytes: PrefetchStore.recentFreeSpace()))
+        store.trimIfDue(to: BufferSettings.cacheCap)
         pump()
     }
 }

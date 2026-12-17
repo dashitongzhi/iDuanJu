@@ -93,13 +93,11 @@ actor CoverStore {
         return cache
     }()
     private var images: [String: CoverFlight<UIImage>] = [:]
-    private var bodies: [String: CoverFlight<Data>] = [:]
+    private var bodies: [String: CoverFlight<PluginMedia.DisplayPayload>] = [:]
     private var trimmed = false
     private let session: URLSession = {
         let c = URLSessionConfiguration.default
-        c.timeoutIntervalForRequest = 15
-        c.timeoutIntervalForResource = 45
-        c.httpMaximumConnectionsPerHost = 10
+        c.timeoutIntervalForRequest = 20
         // Covers are kept (decrypted) in `diskDir`; a second copy in URLCache only costs disk and memory.
         c.urlCache = nil
         return URLSession(configuration: c)
@@ -218,29 +216,41 @@ actor CoverStore {
         }
         try Task.checkCancellation()
         // One raw file on disk per URL, persisted only after ImageIO validates the bytes.
-        let data = try await body(url: url, headers: headers)
-        let img = try await Self.offMain { try Self.decode(data: data, px: px, maxWidth: maxWidth) }
-        Task.detached(priority: .utility) {
-            if !FileManager.default.fileExists(atPath: disk.path) {
-                try? data.write(to: disk, options: .atomic)
+        let payload = try await body(url: url, headers: headers)
+        switch payload {
+        case .data(let data):
+            let img = try await Self.offMain { try Self.decode(data: data, px: px, maxWidth: maxWidth) }
+            Task.detached(priority: .utility) {
+                if !FileManager.default.fileExists(atPath: disk.path) {
+                    try? data.write(to: disk, options: .atomic)
+                }
             }
+            return img
+        case .image(let unscrambled):
+            let img = try await Self.offMain { Self.downsample(image: unscrambled, px: px, maxWidth: maxWidth) }
+            Task.detached(priority: .utility) {
+                if !FileManager.default.fileExists(atPath: disk.path),
+                   let bytes = unscrambled.jpegData(compressionQuality: 0.90) {
+                    try? bytes.write(to: disk, options: .atomic)
+                }
+            }
+            return img
         }
-        return img
     }
 
-    /// Downloaded (and decrypted) bytes; disk caching happens after decode validation in `load`.
-    private func body(url: String, headers: [String: String]) async throws -> Data {
-        let flight: CoverFlight<Data>
+    /// Downloaded (and decrypted) bytes or directly unscrambled display image; disk caching happens asynchronously.
+    private func body(url: String, headers: [String: String]) async throws -> PluginMedia.DisplayPayload {
+        let flight: CoverFlight<PluginMedia.DisplayPayload>
         if let running = bodies[url] {
             flight = running
         } else {
             let session = session
             flight = CoverFlight(Task.detached(priority: .userInitiated) {
                 if url.hasPrefix(PluginMedia.scheme) {
-                    // Plugin images: allow-list + per-plugin cookies + native transforms (PluginMedia).
-                    return try await PluginMedia.load(url)
+                    // Plugin images: allow-list + per-plugin cookies + bounded native transforms (PluginMedia).
+                    return try await PluginMedia.loadForDisplay(url)
                 } else {
-                    return try await Self.download(url: url, headers: headers, session: session)
+                    return .data(try await Self.download(url: url, headers: headers, session: session))
                 }
             })
             bodies[url] = flight
@@ -254,58 +264,68 @@ actor CoverStore {
 
     private static func download(url: String, headers: [String: String], session: URLSession) async throws -> Data {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, var u = URL(string: trimmed) ?? trimmed.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed).flatMap(URL.init(string:)), u.scheme == "http" || u.scheme == "https" else {
+        guard !trimmed.isEmpty,
+              var u = URL(string: trimmed) ?? trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).flatMap(URL.init(string:)),
+              u.scheme == "http" || u.scheme == "https" else {
             throw ProviderError.invalid("empty cover")
         }
         // ATS: hongguo CDNs (fqnovelpic / douyinpic …) serve the same object over https.
         if u.scheme == "http", let h = u.host, h.hasSuffix("fqnovelpic.com") || h.hasSuffix("douyinpic.com") || h.hasSuffix("byteimg.com"),
            let up = URL(string: "https" + trimmed.dropFirst(4)) { u = up }
-        func fetch(_ targetStr: String, _ targetURL: URL) async throws -> Data {
-            var req = URLRequest(url: targetURL)
-            // Some cover CDNs stall on HTTP/3; ask for HTTP/2 instead.
-            req.assumesHTTP3Capable = false
-            req.setValue(HuangguoClient.userAgent, forHTTPHeaderField: "User-Agent")
-            let kind = CoverCrypto.kind(for: targetStr)
-            var hdrs = CoverHeaders.for(url: targetStr).merging(headers) { _, given in given }
-            if kind == .legacyXOR {
-                hdrs["Referer"] = hdrs["Referer"] ?? HuangguoClient.frontendURL + "/"
-                hdrs["Origin"] = hdrs["Origin"] ?? HuangguoClient.frontendURL
-            }
-            for (k, v) in hdrs { req.setValue(v, forHTTPHeaderField: k) }
-            for attempt in 0..<2 {
-                do {
-                    let (data, resp) = try await session.data(for: req)
-                    let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                    if attempt == 0, [502, 503, 504].contains(code) {
-                        try? await Task.sleep(for: .milliseconds(300))
-                        try Task.checkCancellation()
-                        continue
-                    }
-                    guard (200..<300).contains(code), !data.isEmpty else {
-                        throw ProviderError.upstream(data.isEmpty && code == 200 ? "cover empty body" : "cover HTTP \(code)")
-                    }
-                    return try CoverCrypto.decrypt(data, kind: kind)
-                } catch let e as URLError where attempt == 0 && [.timedOut, .networkConnectionLost, .cannotConnectToHost, .secureConnectionFailed, .dnsLookupFailed, .cannotFindHost].contains(e.code) {
-                    try? await Task.sleep(for: .milliseconds(300))
-                    try Task.checkCancellation()
-                }
-            }
-            throw ProviderError.upstream("cover HTTP 0")
+        var req = URLRequest(url: u)
+        req.setValue(HuangguoClient.userAgent, forHTTPHeaderField: "User-Agent")
+        let kind = CoverCrypto.kind(for: url)
+        var hdrs = CoverHeaders.for(url: url).merging(headers) { _, given in given }
+        if kind == .legacyXOR {
+            hdrs["Referer"] = hdrs["Referer"] ?? HuangguoClient.frontendURL + "/"
+            hdrs["Origin"] = hdrs["Origin"] ?? HuangguoClient.frontendURL
         }
-        // The missav cover CDN answers with an empty body for some objects; the same object
-        // is served under the second host.
-        do {
-            return try await fetch(url, u)
-        } catch {
-            guard u.host?.lowercased() == "fourhoi.mrstcdn.store",
-                  var comps = URLComponents(url: u, resolvingAgainstBaseURL: false) else { throw error }
-            comps.host = "fourhoi.com"
-            guard let fallbackURL = comps.url else { throw error }
-            return try await fetch(fallbackURL.absoluteString, fallbackURL)
-        }
+        for (k, v) in hdrs { req.setValue(v, forHTTPHeaderField: k) }
+        let (data, resp) = try await session.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(code), !data.isEmpty else { throw ProviderError.upstream(data.isEmpty && code == 200 ? "cover empty body" : "cover HTTP \(code)") }
+        return try CoverCrypto.decrypt(data, kind: kind)
     }
 
     // MARK: Decode (decode queue only)
+
+    /// Downsamples an already-decoded `CGImage` directly without re-encoding to JPEG and decoding a second time.
+    private static func downsample(image: UIImage, px: Int?, maxWidth: Int? = nil) -> UIImage {
+        guard let cg = image.cgImage else { return image }
+        let w = cg.width, h = cg.height
+        let full = max(w, h)
+        let effectivePx: Int?
+        if let px {
+            effectivePx = px
+        } else if let maxWidth, w > 0, h > 0 {
+            if w > maxWidth {
+                effectivePx = min(8192, max(maxWidth, Int((Double(full) * Double(maxWidth) / Double(w)).rounded())))
+            } else if full > 8192 {
+                effectivePx = 8192
+            } else {
+                effectivePx = nil
+            }
+        } else {
+            effectivePx = nil
+        }
+        guard let limit = effectivePx, full > limit, w > 0, h > 0 else { return image }
+        let scale = Double(limit) / Double(full)
+        let tw = max(1, Int((Double(w) * scale).rounded()))
+        let th = max(1, Int((Double(h) * scale).rounded()))
+        guard let ctx = CGContext(
+            data: nil,
+            width: tw,
+            height: th,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return image }
+        ctx.interpolationQuality = .high
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: tw, height: th))
+        guard let scaled = ctx.makeImage() else { return image }
+        return UIImage(cgImage: scaled, scale: 1, orientation: .up)
+    }
 
     private static func decode(file: URL, px: Int?, maxWidth: Int? = nil) throws -> UIImage {
         guard FileManager.default.fileExists(atPath: file.path), let source = CGImageSourceCreateWithURL(file as CFURL, nil) else {
@@ -408,15 +428,6 @@ actor CoverStore {
             guard total > 300 << 20 else { return }
             list.sort { $0.2 < $1.2 }
             for (f, size, _) in list where total > 240 << 20 { try? fm.removeItem(at: f); total -= size }
-        }
-    }
-
-    nonisolated static func diskBytes() -> Int64 {
-        let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(at: Self.diskDir, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else { return 0 }
-        return files.reduce(Int64(0)) { acc, u in
-            let v = try? u.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-            return acc + (v?.isRegularFile == true ? Int64(v?.fileSize ?? 0) : 0)
         }
     }
 
